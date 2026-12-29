@@ -4,9 +4,36 @@ export type MessageType =
 
 export type MessageStatus = "sending" | "sent" | "delivered" | "read" | "failed";
 
+/** 链接卡片模板：由主机按站点/内容选择，桌面端按 kind 渲染。 */
+export type LinkCardKind = "web" | "ai" | "video" | "repo" | "music" | "social" | "discord";
+
+/** 链接卡片数据（contract v1.3.0；无图/缺 favicon 时前端用品牌色徽标兜底）。 */
+export interface LinkCard {
+  url: string;
+  domain: string;
+  siteId?: string;
+  siteName?: string;
+  kind?: LinkCardKind;
+  title?: string;
+  description?: string;
+  author?: string;
+  duration?: string;
+  stats?: string[];
+  imageMediaId?: string | null;
+  avatarMediaId?: string | null;
+  faviconMediaId?: string | null;
+}
+
+/** 一条文字消息里的分段：文字段 + 链接卡片段按原顺序排列。 */
+export type MessageSegment =
+  | { type: "text"; text: string }
+  | { type: "link"; card: LinkCard };
+
 export interface Payload {
   type: MessageType;
   text?: string;
+  /** 主机生成：有链接卡片时出现，按序替换 text 渲染；旧客户端忽略并显示 text。 */
+  segments?: MessageSegment[];
   mediaId?: string;
   width?: number;
   height?: number;
@@ -113,6 +140,8 @@ export interface Prefs {
   calendarMorningEnabled?: boolean;
   /** 日历：早报时间 HH:mm（默认 08:00） */
   calendarMorningTime?: string;
+  /** 聊天：网址自动抓取成微信风链接卡片（默认开；关闭后新消息不抓取、按普通文字发送） */
+  linkCards?: boolean;
   [key: string]: unknown;
 }
 

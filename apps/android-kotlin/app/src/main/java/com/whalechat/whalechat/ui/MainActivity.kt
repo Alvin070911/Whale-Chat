@@ -2078,13 +2078,19 @@ private fun BubbleSurface(
             "video", "file" -> FileBubble(context, client, message, mine, ink)
             "sticker" -> StickerBubble(client, message, context)
             else -> {
-                val scale = Whale.prefs.fontScale
-                Text(
-                    message.text(),
-                    color = ink,
-                    fontSize = (14f * scale).sp,
-                    lineHeight = (21f * scale).sp,
-                )
+                // 链接卡片：新消息的 text payload.segments 按序渲染（文字/卡片/文字同一气泡）；旧消息无 segments 走原文本。
+                val segments = if (message.type == "text") message.segments() else null
+                if (segments != null) {
+                    LinkSegmentsBubble(segments, client, ink)
+                } else {
+                    val scale = Whale.prefs.fontScale
+                    Text(
+                        message.text(),
+                        color = ink,
+                        fontSize = (14f * scale).sp,
+                        lineHeight = (21f * scale).sp,
+                    )
+                }
             }
         }
     }

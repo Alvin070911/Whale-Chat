@@ -8,9 +8,9 @@
   屋里还住着一条叫「大肥鱼」的 AI 鲸鱼：会聊天、会写日记，也会帮你记日程和提醒。</p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-1.2.0-fb7299" alt="version" />
+    <img src="https://img.shields.io/badge/version-1.3.0-fb7299" alt="version" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%C2%B7%20Android%2010%2B-3d7dff" alt="platform" />
-    <img src="https://img.shields.io/badge/tests-246%20unit%20%2B%2057%20smoke-37b24d" alt="tests" />
+    <img src="https://img.shields.io/badge/tests-307%20unit%20%2B%2057%20smoke-37b24d" alt="tests" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="license: Apache 2.0" /></a>
   </p>
 
@@ -38,7 +38,7 @@
 - 主机跑在你自己电脑上，所以 **AI 也能住进来**：DSH（DeepSeek Harness）插件让大肥鱼收发消息、
   发表情、说话、唱歌、写日记，也会帮你记日程、任务和提醒
 
-v1.0.0 是第一个正式版，v1.1.0 加入日历 / 任务 / 提醒，v1.2.0 让大肥鱼会发文件、并显示他正在干什么。协议 v1、数据结构与端口保持固定，1.x 之内升级不会丢聊天记录；桌面端直接覆盖安装即可，Android 升级时的签名说明见 [Release v1.2.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.2.0)。
+v1.0.0 是第一个正式版，v1.1.0 加入日历 / 任务 / 提醒，v1.2.0 让大肥鱼会发文件、并显示他正在干什么，v1.3.0 让聊天里的网址自动变成微信风链接卡片、直链文件/图片/视频直接到聊天。协议 v1、数据结构与端口保持固定，1.x 之内升级不会丢聊天记录；桌面端直接覆盖安装即可，Android 升级时的签名说明见 [Release v1.3.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.3.0)。
 
 ## 能做什么
 
@@ -69,6 +69,7 @@ v1.0.0 是第一个正式版，v1.1.0 加入日历 / 任务 / 提醒，v1.2.0 �
 | 会说话 | [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio) 负责合成，桥接把语音发送到聊天里（写 `[说:要念的话]` 触发） |
 | 会发文件 | 让大肥鱼把电脑上的文件发给你时，它用 DSH 的 `present` 提交交付物；插件自动上传并以大肥鱼身份发成文件消息（docx / pdf / 图片 / 压缩包等，单文件 ≤ 200MB，一轮最多 5 个）。v1.2.0 起（需插件 0.3.1+，随 v1.2.0 的 0.3.2 已含） |
 | 会汇报进度 | 和翻唱一样，输入框上方任务条显示大肥鱼正在干什么：`正在想…` / `正在配音…`（提示可能要等 10~40 秒）/ `正在画图…` / `正在发文件…`；文字回复发完即收起，配音/画图/文件完成后显示 8 秒 `配音好了` 等。v1.2.0 起 |
+| 会认链接、发卡片 | 聊天里发网址（带协议 / `www.` / 裸域名）自动变微信风卡片：B站、GitHub、网易云、YouTube、X、Discord、ChatGPT、Claude、Grok、Gemini、WorkBuddy 定制/品牌卡 + 通用网页；文字-卡片-文字同一条消息；文件直链自动下载成文件消息，图片/视频直链成图片卡/视频卡；默认开，设置里可关。v1.3.0 起 |
 | 可以不回 | 输出 `[Skip]` 这一轮一条都不发，不硬接话 |
 | 会记日历 | 聊天里说「提醒我明天 9 点开会 / 周五交周报」就写进日历；问「明天有什么安排」会照 7 天清单回答，不瞎编 |
 | 会提醒 | 到点发固定文案（不调模型，手机也能收到）或 AI 生成一句（失败/离线回退固定文案）；每天早报 08:00；只在客户端开着时 |
@@ -84,7 +85,7 @@ v1.0.0 是第一个正式版，v1.1.0 加入日历 / 任务 / 提醒，v1.2.0 �
 
 ### 日历 · 任务 · 提醒
 
-> 日历 / 任务 / 提醒从 **v1.1.0** 起正式提供；玩法与 AI 指令格式见 [docs/日历.md](docs/日历.md)。
+> 日历 / 任务 / 提醒从 **v1.1.0** 起正式提供；玩法与 AI 指令格式见 [docs/日历.md](docs/日历.md)。链接卡片（v1.3.0 起）见 [docs/链接卡片.md](docs/链接卡片.md)。
 
 - 原「日记」页升级成「日历」：月历看每天有没有日记/日程/任务/提醒，点一天看当天安排 + 那天日记；不再单独有日记入口
 - 三类条目：**日程**（起止时间）、**任务**（待办，可不带日期/时间）、**提醒**（内容 + 时间）；可新建/编辑/删除/标完成
@@ -187,7 +188,7 @@ node plugins/dsh-whale-chat-plugin/asr/setup.mjs
 | 协议 | v1：明文 `hello` 握手 → X25519 → HKDF-SHA256 → 64B 会话密钥 → AES-256-GCM 信封 |
 | 端口 | WS `47800` / 媒体 HTTP `47801` / 本机 API `47802`（仅 127.0.0.1 + token） |
 | 存储 | SQLite（node:sqlite，WAL）+ 媒体目录；协议两端逐字节兼容 |
-| 测试 | 246 个单元测试（协议 16 / 主机 100 / 插件 130）+ 57 项冒烟（`npm run test:smoke`，需主机在跑） |
+| 测试 | 307 个单元测试（协议 19 / 主机 153 / 插件 135）+ 57 项冒烟（`npm run test:smoke`，需主机在跑）；Android 另加 5 个单测 |
 | 发布 | 打 `v*` 标签 → GitHub Actions 自动测试、打 exe/APK、生成 `latest.json` 并挂 Release |
 
 ## 目录结构
@@ -234,7 +235,7 @@ cd apps/android-kotlin
 3. 提交后打标签并推送：
 
    ```bash
-   git tag v1.2.0 && git push origin v1.2.0
+   git tag v1.3.0 && git push origin v1.3.0
    ```
 
 CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Release。
@@ -267,7 +268,8 @@ Android 正式签名通过仓库 Secrets 提供：`ANDROID_KEYSTORE_BASE64`、`A
 - **不做群聊、不做语音/视频通话**（1 对 1 + 住在里面的 AI 就是全部）
 - **提醒依赖客户端**：电脑端提醒只在鲸聊运行时触发（关窗口到托盘算运行）；完全退出后只在下一次打开时补看错过的，不会补发系统通知/聊天；Android 有本地闹钟，电脑没开时手机仍会响（最多最近 100 条）。
 - **聊天里创建/查询日历依赖 DSH 插件**：插件离线时手动日历/本地提醒照常，但聊天提醒会退回固定文案；不会自动从普通聊天里识别日程（避免误记和额外 token）。
-- **Android 签名**：v1.1.0 起 APK 使用正式签名；v1.1.0 / v1.2.0 之间可直接覆盖升级。如果装过 v1.0.0 Release 或更早的 debug 签名包，需要先卸载一次再装 v1.1.0+（聊天记录都在电脑上，重新扫码配对即可）；之后 1.x 可直接覆盖升级。
+- **链接卡片**：只处理新消息，旧消息不补；最多 3 个 URL/条；直链文件/视频 ≤ 80MB、图片 ≤ 15MB、最多等 25 秒；YouTube/X 直连失败时会用 noembed / fxtwitter 第三方公开接口兜底（不接受可在设置关闭链接卡片）；详见 [docs/链接卡片.md](docs/链接卡片.md)。
+- **Android 签名**：v1.1.0 起 APK 使用正式签名；v1.1.0 / v1.2.0 / v1.3.0 之间可直接覆盖升级。如果装过 v1.0.0 Release 或更早的 debug 签名包，需要先卸载一次再装 v1.1.0+（聊天记录都在电脑上，重新扫码配对即可）；之后 1.x 可直接覆盖升级。
 - Windows 只提供 x64；手机端最低 Android 10
 
 ## 文档
@@ -292,7 +294,7 @@ Android 正式签名通过仓库 Secrets 提供：`ANDROID_KEYSTORE_BASE64`、`A
 
 ## 版本历史
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.2.0**（2026-12-27）。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.3.0**（2026-12-27）。
 
 ## 致谢
 

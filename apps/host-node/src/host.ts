@@ -43,6 +43,7 @@ import { handleSpace } from "./space-service.js";
 import { handleDeco } from "./deco-service.js";
 import { checkHello, checkPairRequest, createPairingSession, pairingUriOf, randomToken } from "./pairing-service.js";
 import { applyAck, type ReceiptDeps } from "./receipts-service.js";
+import { LinkPreviewer } from "./link-preview.js";
 import {
   DecoCatalog,
   DecoSelection,
@@ -107,6 +108,8 @@ export const SETTINGS_DEFAULT = {
   calendarMorningEnabled: true,
   /** 每天早报时间（HH:mm，本地时区）；默认 08:00，超过 12:00 不补发。 */
   calendarMorningTime: "08:00",
+  /** 聊天里的网址自动变成链接卡片 / 直链文件自动下载（默认开）。 */
+  linkCards: true,
 };
 
 export function newMessageId(): string {
@@ -137,6 +140,17 @@ export interface HostEvents {
   event: { type: string; data?: unknown };
 }
 
+export interface HostServiceOptions {
+  /** 测试用：替换链接抓取用的 fetch（外网 mock） */
+  linkPreviewFetch?: typeof fetch;
+  /** 测试用：允许抓本机/内网 fixture */
+  linkPreviewAllowPrivate?: boolean;
+  linkPreviewCardDeadlineMs?: number;
+  linkPreviewResourceTimeoutMs?: number;
+  linkPreviewCacheTtlMs?: number;
+  linkPreviewLog?: (message: string) => void;
+}
+
 export class HostService extends EventEmitter {
   static readonly defaultWsPort = 47800;
   static readonly defaultMediaPort = 47801;
@@ -149,6 +163,7 @@ export class HostService extends EventEmitter {
 
   readonly paths: HostPaths;
   readonly store: MessageStore;
+  private readonly linkPreviewer: LinkPreviewer;
   identity: WhaleIdentity;
 
   state: HostState = "stopped";
@@ -200,7 +215,7 @@ export class HostService extends EventEmitter {
   private mediaServer: MediaHttpServer | null = null;
   private apiServer: LocalApiServer | null = null;
 
-  constructor(paths: HostPaths) {
+  constructor(paths: HostPaths, options: HostServiceOptions = {}) {
     super();
     this.paths = paths;
     this.store = MessageStore.open(paths.dbPath);
@@ -210,6 +225,15 @@ export class HostService extends EventEmitter {
     this.catalog = loadCatalog(this.decoDir);
     this.loadCustomDeco();
     this.loadPrefs();
+    this.linkPreviewer = new LinkPreviewer({
+      saveMedia: (bytes, name, mime) => this.saveMedia(bytes, name, mime),
+      fetchImpl: options.linkPreviewFetch,
+      allowPrivate: options.linkPreviewAllowPrivate,
+      cardDeadlineMs: options.linkPreviewCardDeadlineMs,
+      resourceTimeoutMs: options.linkPreviewResourceTimeoutMs,
+      cacheTtlMs: options.linkPreviewCacheTtlMs,
+      log: options.linkPreviewLog ?? ((message) => log(this.paths, "链接卡片：" + message)),
+    });
     this.runStartupChecks();
     this.calendar = new CalendarService({
       store: this.store,
@@ -956,6 +980,7 @@ export class HostService extends EventEmitter {
     if (typeof this.prefs.calendarMorningEnabled !== "boolean") this.prefs.calendarMorningEnabled = true;
     if (typeof this.prefs.calendarPopup !== "boolean") this.prefs.calendarPopup = true;
     if (typeof this.prefs.calendarWindowsNotify !== "boolean") this.prefs.calendarWindowsNotify = true;
+    if (typeof this.prefs.linkCards !== "boolean") this.prefs.linkCards = true;
   }
 
   async savePrefs(patch: HostPrefs): Promise<HostPrefs> {
@@ -1594,18 +1619,28 @@ export class HostService extends EventEmitter {
     return this.addOutgoing({ type: "sticker", stickerId }, {});
   }
 
-  async addOutgoing(
+  /** 文字消息进 link preview；返回一条或多条（资源直链会变成原生消息，文字在两侧各自成条）。 */
+  private async enrichPayloads(payload: MessagePayload): Promise<MessagePayload[]> {
+    if (payload.type !== "text") return [payload];
+    if (this.prefs.linkCards === false) return [payload];
+    try {
+      const result = await this.linkPreviewer.enrich(payload.text);
+      return result.length ? result : [payload];
+    } catch (error) {
+      log(this.paths, "链接卡片处理失败，按纯文本发送：" + String(error).slice(0, 200));
+      return [payload];
+    }
+  }
+
+  private insertOutgoingMessage(
     payload: MessagePayload,
-    options: { replyTo?: string; sender?: string; senderId?: string; chatId?: string; reasoning?: string } = {},
-  ): Promise<WhaleMessage> {
-    // sender 只认 pc / mobile / dsh：写错或漏写一律当电脑发的（AI 的消息必须显式传 dsh）
-    const sender =
-      options.sender === "dsh" || options.sender === "mobile" ? options.sender : "pc";
+    options: { sender: string; senderId: string; chatId: string; replyTo?: string; reasoning?: string },
+  ): WhaleMessage {
     const message: WhaleMessage = {
       id: newMessageId(),
-      chatId: options.chatId ?? this.activeChatId,
-      sender,
-      senderId: options.senderId ?? sender,
+      chatId: options.chatId,
+      sender: options.sender,
+      senderId: options.senderId,
       ts: Date.now(),
       seq: ++this.maxSeq,
       replyTo: options.replyTo,
@@ -1621,6 +1656,30 @@ export class HostService extends EventEmitter {
     this.publish("message", message);
     this.send({ type: "msg", message });
     return message;
+  }
+
+  async addOutgoing(
+    payload: MessagePayload,
+    options: { replyTo?: string; sender?: string; senderId?: string; chatId?: string; reasoning?: string } = {},
+  ): Promise<WhaleMessage> {
+    // sender 只认 pc / mobile / dsh：写错或漏写一律当电脑发的（AI 的消息必须显式传 dsh）
+    const sender =
+      options.sender === "dsh" || options.sender === "mobile" ? options.sender : "pc";
+    const senderId = options.senderId ?? sender;
+    const chatId = options.chatId ?? this.activeChatId;
+    const payloads = await this.enrichPayloads(payload);
+    let first: WhaleMessage | null = null;
+    for (let index = 0; index < payloads.length; index += 1) {
+      const message = this.insertOutgoingMessage(payloads[index]!, {
+        sender,
+        senderId,
+        chatId,
+        replyTo: index === 0 ? options.replyTo : undefined,
+        reasoning: index === 0 ? options.reasoning : undefined,
+      });
+      if (!first) first = message;
+    }
+    return first!;
   }
 
   /** 媒体文件落盘（内容寻址，同内容只存一份）。 */
@@ -1643,21 +1702,31 @@ export class HostService extends EventEmitter {
 
   private async onIncomingMessage(incoming: WhaleMessage, deviceId?: string): Promise<void> {
     if (incoming.sender !== "mobile") return;
-    const stored: WhaleMessage = {
-      ...incoming,
-      senderId: deviceId ?? incoming.senderId ?? "mobile",
-      chatId: incoming.chatId || "chat",
-      seq: ++this.maxSeq,
-      status: "delivered",
-    };
-    this.store.insert(stored);
-    this.store.touchConversation(stored.chatId, stored.ts);
-    this.messages.push(stored);
+    const senderId = deviceId ?? incoming.senderId ?? "mobile";
+    const chatId = incoming.chatId || "chat";
+    const payloads = await this.enrichPayloads(incoming.payload);
     this.unread += 1;
-    this.unreadByChat[stored.chatId] = (this.unreadByChat[stored.chatId] ?? 0) + 1;
-    this.publish("message", stored);
-    this.send({ type: "msg", message: stored });
-    this.send({ type: "ack", messageId: stored.id, status: "delivered" });
+    this.unreadByChat[chatId] = (this.unreadByChat[chatId] ?? 0) + 1;
+    for (let index = 0; index < payloads.length; index += 1) {
+      const stored: WhaleMessage = {
+        ...incoming,
+        id: index === 0 ? incoming.id : newMessageId(),
+        senderId,
+        chatId,
+        seq: ++this.maxSeq,
+        status: "delivered",
+        payload: payloads[index]!,
+        replyTo: index === 0 ? incoming.replyTo : undefined,
+        reasoning: index === 0 ? incoming.reasoning : undefined,
+      };
+      this.store.insert(stored);
+      this.store.touchConversation(stored.chatId, stored.ts);
+      this.messages.push(stored);
+      this.publish("message", stored);
+      this.send({ type: "msg", message: stored });
+    }
+    // 回执对应用户发出去的那条（第一条保留原 id）；额外拆出来的资源消息不需要再回执
+    this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
   }
 
   /** 收发相关的依赖包，给 receipts-service 用（保持消息数组引用不变）。 */

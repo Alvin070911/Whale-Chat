@@ -234,6 +234,8 @@ export default function SettingsDialog({
     prefs.calendarChatMode === "fixed" || prefs.calendarChatMode === "off" ? prefs.calendarChatMode : "ai",
   );
   const [calendarMorningEnabled, setCalendarMorningEnabled] = useState(prefs.calendarMorningEnabled !== false);
+  // 链接卡片：旧 settings.json 没这个字段时默认开启（主机端 prefs.linkCards 同步）
+  const [linkCards, setLinkCards] = useState(prefs.linkCards !== false);
   const [calendarMorningTime, setCalendarMorningTime] = useState(
     typeof prefs.calendarMorningTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(prefs.calendarMorningTime)
       ? prefs.calendarMorningTime
@@ -375,6 +377,7 @@ export default function SettingsDialog({
         calendarChatMode,
         calendarMorningEnabled,
         calendarMorningTime: morningTime,
+        linkCards,
       } as Prefs);
       const root = document.documentElement;
       root.style.setProperty("--image-max-width", (result?.prefs?.imageMaxWidth ?? imageMaxWidth) + "px");
@@ -462,6 +465,21 @@ export default function SettingsDialog({
               <div className="field">
                 <label>表情包大小：{stickerSize}px</label>
                 <NumberField label="表情包大小" value={stickerSize} min={32} max={256} step={8} unit="px" onChange={setStickerSize} />
+              </div>
+              <div className="dress-title" style={{ marginTop: 10 }}>链接卡片</div>
+              <div className="row between">
+                <div>
+                  <div style={{ fontSize: 13 }}>网址自动变成卡片</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                    聊天里的网址自动抓取标题、摘要和缩略图，显示成微信风卡片；关闭后新消息不再抓取、按普通文字发送（已有卡片照旧显示）
+                  </div>
+                </div>
+                <button
+                  className={"switch" + (linkCards ? " on" : "")}
+                  onClick={() => setLinkCards(!linkCards)}
+                  aria-label="链接卡片"
+                  aria-pressed={linkCards}
+                />
               </div>
             </>
           )}

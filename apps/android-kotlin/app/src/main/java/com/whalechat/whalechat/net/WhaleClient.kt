@@ -18,6 +18,7 @@ import com.whalechat.whalechat.protocol.SecureChannel
 import com.whalechat.whalechat.protocol.Wire
 import com.whalechat.whalechat.protocol.calBool
 import com.whalechat.whalechat.protocol.calString
+import com.whalechat.whalechat.protocol.textMayContainLink
 import com.whalechat.whalechat.ui.deco.DecoParser
 import com.whalechat.whalechat.ui.deco.DecoSelection
 import com.whalechat.whalechat.ui.deco.DecoState
@@ -1023,13 +1024,20 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         val stored = if (ok) message else message.copy(status = "failed")
         store.upsert(stored)
         _messages.value = _messages.value + stored
-        if (ok) watchAck(message.id)
+        if (ok) watchAck(message.id, ackTimeoutMs(message))
     }
 
-    /** 10 秒还没收到回执就当失败，让用户能点重发。 */
-    private fun watchAck(messageId: String) {
+    /**
+     * 收不到回执多久判失败：纯文字 10 秒；带 URL 的文本可能触发主机抓卡片/下载文件/视频（最多约 25 秒），
+     * 放宽到 35 秒，避免文件还没下完就变「发送失败」。
+     */
+    private fun ackTimeoutMs(message: ChatMessage): Long =
+        if (message.type == "text" && textMayContainLink(message.text())) 35_000L else 10_000L
+
+    /** 10 秒（带 URL 的文本 35 秒）还没收到回执就当失败，让用户能点重发。 */
+    private fun watchAck(messageId: String, timeoutMs: Long = 10_000L) {
         scope.launch {
-            delay(10_000)
+            delay(timeoutMs)
             val current = _messages.value.firstOrNull { it.id == messageId } ?: return@launch
             if (current.status == "sending") update(messageId, current.copy(status = "failed"))
         }
@@ -1041,6 +1049,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         update(message.id, sending)
         if (!sendOrFalse(Wire.message(sending).toString())) {
             update(message.id, sending.copy(status = "failed"))
+        } else {
+            watchAck(message.id, ackTimeoutMs(sending))
         }
     }
 

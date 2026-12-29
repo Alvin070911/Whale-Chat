@@ -1050,12 +1050,17 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     if (!row) return null;
     const payload = JSON.parse(text(row, "payload")) as Record<string, unknown>;
     payload.text = body;
+    // 改了文字后原来的链接卡片分段就过期了：退回纯文本（编辑不重新抓取），避免显示旧卡片
+    delete payload.segments;
     const editedAt = Date.now();
     this.db
       .prepare("UPDATE messages SET payload = ?, edited_at = ? WHERE id = ?")
       .run(JSON.stringify(payload), editedAt, id);
     const current = rowToMessage(row);
-    return { ...current, payload: { ...current.payload, text: body } as typeof current.payload, editedAt };
+    const nextPayload = { ...(current.payload as unknown as Record<string, unknown>) };
+    nextPayload.text = body;
+    delete nextPayload.segments;
+    return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt };
   }
 
   recent(limit = 200): WhaleMessage[] {

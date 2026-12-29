@@ -11,6 +11,7 @@ import { AvatarPhoto } from "../deco/AvatarPhoto";
 import { FramedAvatar } from "../deco/AvatarFrame";
 import { DecoBubble } from "../deco/BubbleBox";
 import { PendantLayer } from "../deco/Pendant";
+import { MessageSegments, hasLinkSegments } from "./LinkCardView";
 
 function reasoningTitle(text: string): string {
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? "";
@@ -164,6 +165,11 @@ function bubbleInner(message: WhaleMessage, onPreview: (url: string) => void, st
   }
   if (kind === "voice") {
     return <VoicePlayer message={message} />;
+  }
+  if (kind === "text" && hasLinkSegments(payload.segments)) {
+    // 有链接卡片：按 segments 原顺序渲染（文字-卡片-文字同气泡），忽略兜底 text；
+    // 旧消息没有 segments，仍走下面原来的文本渲染。
+    return <MessageSegments segments={payload.segments} renderText={renderMentions} />;
   }
   if (kind === "file") {
     const file = payload as { mediaId?: string; name?: string; mimeType?: string };

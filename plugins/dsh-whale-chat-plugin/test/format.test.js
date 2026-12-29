@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatOutgoing } from "../index.js";
+import { formatLinkOutgoing, formatOutgoing, hasUrl } from "../index.js";
 
 describe("发送格式（对齐《NapCat 拟人化》的硬规则）", () => {
   it("抹掉 Markdown 标记", () => {
@@ -47,5 +47,27 @@ describe("发送格式（对齐《NapCat 拟人化》的硬规则）", () => {
 
   it("空内容返回空数组", () => {
     expect(formatOutgoing("   \n  ")).toEqual([]);
+  });
+});
+
+describe("带网址的回复（链接消息）", () => {
+  it("识别网址/裸域名，不把版本号当网址", () => {
+    expect(hasUrl("看 https://example.com/a")).toBe(true);
+    expect(hasUrl("看 example.com/a")).toBe(true);
+    expect(hasUrl("看 www.bilibili.com/video/BV1xx")).toBe(true);
+    expect(hasUrl("版本 1.2.0 发布了")).toBe(false);
+    expect(hasUrl("你好呀")).toBe(false);
+  });
+
+  it("整段不拆条；文字-URL-文字留在同一条；markdown 链接保留 URL", () => {
+    expect(formatLinkOutgoing("看看这个 https://example.com/a 挺有意思")).toBe("看看这个 https://example.com/a 挺有意思");
+    expect(formatLinkOutgoing("**推荐** [示例文章](https://example.com/a) 很好")).toBe("推荐 示例文章 https://example.com/a 很好");
+    expect(formatLinkOutgoing("（笑）看 https://example.com/a")).toBe("看 https://example.com/a");
+    expect(formatLinkOutgoing("看 https://example.com/a，笑死")).toBe("看 https://example.com/a，笑死");
+    expect(formatLinkOutgoing("链接在（https://example.com/a）里")).toContain("https://example.com/a");
+  });
+
+  it("普通 formatOutgoing 也保留 markdown 链接里的 URL", () => {
+    expect(formatOutgoing("[示例](https://example.com/a)", { maxBubbles: 4 })).toEqual(["示例", "https://example.com/a"]);
   });
 });

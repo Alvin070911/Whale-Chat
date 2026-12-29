@@ -496,8 +496,8 @@ describe("e2e：聊天里创建日历 + 查询注入", () => {
       },
     });
     await h.waitOnline();
-    // 版本 0.3.2：hello 里要带上
-    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.3.2" });
+    // 版本 0.3.3：hello 里要带上
+    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.3.3" });
 
     h.sendUserText("ai:default", "明天有什么安排？顺便提醒我明天晚上九点吃药");
     const firstPrompt = await h.waitPrompt((p) => p.index === 0);
@@ -1063,5 +1063,33 @@ describe("e2e：AI 正在干什么（任务条）", () => {
     expect(voiceStage.note).toMatch(/语音/);
     expect(posts.find((p) => p.status === "done")).toMatchObject({ label: "配音好了", percent: 100 });
     expect(h.sentMedia()[0]).toMatchObject({ kind: "voice", sender: "dsh", chatId: "ai:default" });
+  }, 15000);
+});
+
+describe("e2e：大肥鱼回复里的链接", () => {
+  it("文字-URL-文字整段一条回复，不按空格拆散、不改字", async () => {
+    const h = await createHarness();
+    await h.waitOnline();
+    h.sendUserText("ai:default", "发个链接看看");
+    const call = await h.waitPrompt((p) => p.index === 0);
+    call.respond("看看这个 https://example.com/a 挺有意思");
+    await h.waitFor(() => h.replies().length === 1, "链接回复");
+    expect(h.replies()).toHaveLength(1);
+    expect(h.replies()[0]).toMatchObject({ chatId: "ai:default", text: "看看这个 https://example.com/a 挺有意思" });
+  }, 15000);
+
+  it("markdown 链接也只发一条，URL 保留给主机做卡片", async () => {
+    const h = await createHarness();
+    await h.waitOnline();
+    h.sendUserText("ai:default", "推荐篇文章");
+    const call = await h.waitPrompt((p) => p.index === 0);
+    call.respond("**推荐** [示例文章](https://example.com/a) 很好");
+    await h.waitFor(() => h.replies().length === 1, "markdown 链接回复");
+    expect(h.replies()).toHaveLength(1);
+    const text = h.replies()[0].text;
+    expect(text).toContain("推荐");
+    expect(text).toContain("示例文章");
+    expect(text).toContain("https://example.com/a");
+    expect(text).toContain("很好");
   }, 15000);
 });

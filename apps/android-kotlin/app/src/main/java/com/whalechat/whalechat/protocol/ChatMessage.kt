@@ -30,6 +30,9 @@ data class ChatMessage(
     fun durationMs(): Long = payload["durationMs"]?.jsonPrimitive?.long ?: 0L
     fun mimeType(): String = payload["mimeType"]?.jsonPrimitive?.contentOrNull ?: "application/octet-stream"
 
+    /** 链接卡片分段（text payload.segments）；只有至少一张合法卡片才返回，否则走旧文本渲染。 */
+    fun segments(): List<MessageSegment>? = parseMessageSegments(payload)
+
     fun toJson(): JsonObject = buildJsonObject {
         put("id", JsonPrimitive(id))
         put("chatId", JsonPrimitive(chatId))

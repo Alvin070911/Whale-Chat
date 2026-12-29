@@ -1,5 +1,5 @@
 import { ProtocolError } from "./errors.js";
-import { Json, optInt, optString, reqInt, reqNonEmptyString, reqString } from "./util.js";
+import { Json, asObject, optInt, optString, reqInt, reqNonEmptyString, reqString } from "./util.js";
 
 /** 消息类型，与 Dart 端 wireName 完全一致。 */
 export type MessageType =
@@ -36,7 +36,39 @@ export function toMessageType(value: unknown): MessageType {
 
 export const MAX_TEXT_LENGTH = 100000;
 
-export interface TextPayload { type: "text"; text: string }
+/** 链接卡片的展示风格；具体模板由客户端按 kind 渲染。 */
+export type LinkCardKind = "web" | "video" | "repo" | "music" | "social" | "discord" | "ai";
+
+/**
+ * 网页链接卡片（放在 text 消息的 segments 里）。
+ * 所有图片/图标都是主机 media 存储里的 mediaId，客户端走现有 media 加载，不直接请求外网。
+ */
+export interface LinkCardData {
+  /** 点击卡片要打开的 URL（http/https） */
+  url: string;
+  /** 展示用域名（去掉 www） */
+  domain: string;
+  /** 已知站点标识；通用网页为空 */
+  siteId?: string;
+  /** 展示用站点名（品牌名 / og:site_name / 域名） */
+  siteName: string;
+  kind: LinkCardKind;
+  title?: string;
+  description?: string;
+  author?: string;
+  duration?: string;
+  stats?: string[];
+  imageMediaId?: string;
+  avatarMediaId?: string;
+  faviconMediaId?: string;
+}
+
+/** text 消息里的有序分段：文字 + 链接卡片按原顺序排（旧客户端只读 text 兜底）。 */
+export type RichSegment =
+  | { type: "text"; text: string }
+  | { type: "link"; card: LinkCardData };
+
+export interface TextPayload { type: "text"; text: string; segments?: RichSegment[] }
 export interface ImagePayload {
   type: "image"; mediaId: string; width?: number; height?: number;
   size?: number; mimeType?: string; caption?: string;
@@ -74,10 +106,39 @@ export type MessagePayload =
   | TextPayload | ImagePayload | VideoPayload | VoicePayload
   | FilePayload | StickerPayload | SystemPayload | CallPayload;
 
+const LINK_CARD_KINDS: LinkCardKind[] = ["web", "video", "repo", "music", "social", "discord", "ai"];
+
+function linkCardToJson(card: LinkCardData): Json {
+  return compact({
+    url: card.url,
+    domain: card.domain,
+    siteId: card.siteId,
+    siteName: card.siteName,
+    kind: card.kind,
+    title: card.title,
+    description: card.description,
+    author: card.author,
+    duration: card.duration,
+    stats: card.stats && card.stats.length ? card.stats : undefined,
+    imageMediaId: card.imageMediaId,
+    avatarMediaId: card.avatarMediaId,
+    faviconMediaId: card.faviconMediaId,
+  });
+}
+
+function segmentsToJson(segments: RichSegment[]): Json[] {
+  return segments.map((segment) =>
+    segment.type === "text" ? { type: "text", text: segment.text } : { type: "link", card: linkCardToJson(segment.card) },
+  );
+}
+
 export function payloadToJson(payload: MessagePayload): Json {
   switch (payload.type) {
     case "text":
-      return { text: payload.text };
+      return compact({
+        text: payload.text,
+        segments: payload.segments && payload.segments.length ? segmentsToJson(payload.segments) : undefined,
+      });
     case "image":
       return compact({
         mediaId: payload.mediaId, width: payload.width, height: payload.height,
@@ -122,12 +183,57 @@ export function payloadFromJson(type: MessageType, json: Json): MessagePayload {
   return payload;
 }
 
+function decodeLinkCard(json: Json): LinkCardData {
+  const kind = reqString(json, "kind");
+  if (!(LINK_CARD_KINDS as string[]).includes(kind)) {
+    throw new ProtocolError("未知链接卡片类型: " + kind, "card.kind");
+  }
+  const statsRaw = json.stats;
+  let stats: string[] | undefined;
+  if (statsRaw !== undefined && statsRaw !== null) {
+    if (!Array.isArray(statsRaw) || statsRaw.some((item) => typeof item !== "string")) {
+      throw new ProtocolError("card.stats 应为字符串数组", "card.stats");
+    }
+    stats = (statsRaw as string[]).slice(0, 8);
+  }
+  return {
+    url: reqNonEmptyString(json, "url"),
+    domain: reqNonEmptyString(json, "domain"),
+    siteId: optString(json, "siteId"),
+    siteName: reqNonEmptyString(json, "siteName"),
+    kind: kind as LinkCardKind,
+    title: optString(json, "title"),
+    description: optString(json, "description"),
+    author: optString(json, "author"),
+    duration: optString(json, "duration"),
+    stats,
+    imageMediaId: optString(json, "imageMediaId"),
+    avatarMediaId: optString(json, "avatarMediaId"),
+    faviconMediaId: optString(json, "faviconMediaId"),
+  };
+}
+
 function decode(type: MessageType, json: Json): MessagePayload {
   switch (type) {
     case "text": {
       const text = reqString(json, "text");
       if (text.length > MAX_TEXT_LENGTH) throw new ProtocolError("文本过长", "text");
-      return { type, text };
+      const rawSegments = json.segments;
+      if (rawSegments === undefined || rawSegments === null) return { type, text };
+      if (!Array.isArray(rawSegments)) throw new ProtocolError("segments 应为数组", "segments");
+      if (rawSegments.length > 20) throw new ProtocolError("segments 过多", "segments");
+      const segments: RichSegment[] = rawSegments.map((item, index) => {
+        const segment = asObject(item, "segments[" + index + "]");
+        if (segment.type === "text") {
+          return { type: "text", text: reqString(segment, "text") };
+        }
+        if (segment.type === "link") {
+          const rawCard = asObject(segment.card, "segments[" + index + "].card");
+          return { type: "link", card: decodeLinkCard(rawCard) };
+        }
+        throw new ProtocolError("未知分段类型", "segments[" + index + "].type");
+      });
+      return { type, text, segments };
     }
     case "image":
       return {

@@ -858,6 +858,39 @@ export function planOutgoing(raw) {
 }
 
 /** 从正文里摘出 [说:…] / [图:…] / [表情:…]，返回清理后的文字。 */
+/** 文本里有没有网址（带协议、www 或常见后缀裸域名）。 */
+export function hasUrl(raw) {
+  const text = String(raw ?? "");
+  return /https?:\/\/|www\.[a-z0-9-]+\.[a-z]{2,}|(?:^|[^a-z0-9@._-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|cn|net|org|io|dev|app|ai|co|me|tv|cc|xyz|top|info|biz|edu|gov|gg|ly|to|link|site|online|shop|store|work|fun|live|club|pro|vip|art|blog|wiki|news|design|tech|cloud|mobi|asia|hk|tw|jp|kr|uk|de|fr|ru|us|ca|au|in|sg)(?![a-z0-9-])/i.test(text);
+}
+
+/**
+ * 带网址的回复：整段发一条（不按空格拆），URL 原样交给主机做卡片。
+ * 不能把 URL 当错字改掉、也不能发出去又撤回——不然卡片还没生成就被撤回了。
+ */
+export function formatLinkOutgoing(raw) {
+  let text = String(raw ?? "");
+  // 保留代码块里的 URL：只去掉围栏标记
+  text = text.replace(/```[a-zA-Z0-9_-]*\n?/g, " ");
+  text = text.replace(/^\s{0,3}#{1,6}\s*/gm, "");
+  text = text.replace(/^\s{0,3}>\s?/gm, "");
+  text = text.replace(/^\s{0,3}[-*+]\s+/gm, "");
+  text = text.replace(/^\s{0,3}\d{1,2}[.、)]\s+/gm, "");
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1 $2");
+  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 $2");
+  text = text.replace(/\*\*|__|~~/g, "");
+  text = text.replace(/`/g, "");
+  text = text.replace(/\*[^*\n]{1,24}\*/g, " ");
+  // 括号/方括号里的动作描写删掉；但里面有 URL 就保留，避免误删链接
+  text = text.replace(/[（(]([^）)\n]{1,60})[）)]/g, (whole, inner) => (/https?:\/\//i.test(inner) ? whole : " "));
+  text = text.replace(/\[([^\]\n]{1,16})\]/g, (whole, inner) => (/https?:\/\//i.test(inner) ? whole : " "));
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s{2,}/g, " ").trim())
+    .filter(Boolean);
+  return lines.join("\n").trim();
+}
+
 /**
  * 发送格式：对齐《NapCat 拟人化》里那套「用具体杀死抽象」的做法。
  *
@@ -880,7 +913,8 @@ export function formatOutgoing(raw, options = {}) {
   text = text.replace(/^\s{0,3}>\s?/gm, '');
   text = text.replace(/^\s{0,3}[-*+]\s+/gm, '');
   text = text.replace(/^\s{0,3}\d{1,2}[.、)]\s+/gm, '');
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1');
+  // 保留 markdown 链接的 URL（主机能把 URL 做成卡片；只有文字也还能读）
+  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 $2');
   text = text.replace(/\*\*|__|~~/g, '');
   text = text.replace(/`/g, '');
   // 再清动作 / 旁白：*摇头* （小声） [叹气]
@@ -1896,10 +1930,16 @@ export function start(ctx, config = {}) {
 
   async function reply(chatId, text) {
     const live = (await currentBehavior(chatId)) ?? {};
-    const bubbles = formatOutgoing(text, {
-      maxBubbles: Number(live.maxBubbles ?? maxBubbles),
-      maxChars: Number(live.maxChars ?? maxChars),
-    });
+    // 带网址的回复整段发一条：文字-卡片-文字要留在同一条消息里，不能按空格拆成多个气泡；
+    // 也不故意打错字、不撤回，否则 URL 可能被改坏或卡片刚生成就被撤回。
+    const linkMode = hasUrl(text);
+    const linkText = linkMode ? formatLinkOutgoing(text) : '';
+    const bubbles = linkMode
+      ? (linkText ? [linkText] : [String(text ?? '').trim()].filter(Boolean))
+      : formatOutgoing(text, {
+          maxBubbles: Number(live.maxBubbles ?? maxBubbles),
+          maxChars: Number(live.maxChars ?? maxChars),
+        });
     const typo = Number(live.typoRate ?? typoRate);
     const recall = Number(live.recallRate ?? recallRate);
     const gapMin = Number(live.gapMinMs ?? gapMinMs);
@@ -1907,16 +1947,16 @@ export function start(ctx, config = {}) {
     for (let index = 0; index < bubbles.length; index += 1) {
       // 打字是需要时间的：条与条之间留 1.2~3 秒，别一次性糊出去
       if (index > 0) await sleep(gapMin + Math.random() * Math.max(200, gapMax - gapMin));
-      // 故意打错一个字：完美的文字本身就是破绽
-      const outgoing = applyTypo(bubbles[index], typo);
-      if (outgoing !== bubbles[index]) logLine('手滑：' + bubbles[index] + ' -> ' + outgoing);
+      // 故意打错一个字：完美的文字本身就是破绽（链接消息不改 URL）
+      const outgoing = linkMode ? bubbles[index] : applyTypo(bubbles[index], typo);
+      if (!linkMode && outgoing !== bubbles[index]) logLine('手滑：' + bubbles[index] + ' -> ' + outgoing);
       const sent = await json('/reply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chatId, text: outgoing }),
       });
-      // 发出去又撤回来
-      if (shouldRecall(recall) && sent?.message?.id) {
+      // 发出去又撤回来（链接消息不撤回，避免卡片/附件还没落地就被删）
+      if (!linkMode && shouldRecall(recall) && sent?.message?.id) {
         const waitRecall = 700 + Math.random() * 1400;
         await sleep(waitRecall);
         try {
@@ -2991,7 +3031,7 @@ export function start(ctx, config = {}) {
     const response = await apiFetch(api + '/plugin/hello', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.3.2' }),
+      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.3.3' }),
     });
     if (!response.ok) throw new Error('hello ' + response.status);
     return response.json();
