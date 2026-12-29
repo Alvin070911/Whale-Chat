@@ -1998,6 +1998,13 @@ export class HostService extends EventEmitter {
     return task;
   }
 
+  /** 插件收掉一个临时任务（例如 AI 正在想 / 正在配音的状态），界面立即移除。 */
+  removeTask(id: string): boolean {
+    if (!this.tasks.delete(id)) return false;
+    this.publish("task", { removed: id });
+    return true;
+  }
+
   tasksSnapshot(): Array<ReturnType<HostService["taskJson"]>> {
     const now = Date.now();
     for (const [id, task] of this.tasks) {

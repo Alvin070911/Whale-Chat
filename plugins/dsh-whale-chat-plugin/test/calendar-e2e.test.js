@@ -37,6 +37,26 @@ afterEach(async () => {
 async function createHarness(options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "whale-cal-e2e-"));
   const logFile = join(dir, "plugin.log");
+  const fakeVoicePath = join(dir, "fake-voice.wav");
+  if (options.voiceTool) writeFileSync(fakeVoicePath, Buffer.alloc(1024));
+  const fakeTools = options.voiceTool
+    ? {
+        get(name) {
+          if (name !== "voice_studio") return null;
+          return {
+            async execute(args) {
+              if (args?.action === "voices") {
+                return { voices: [{ id: "qiong", engine: "gpt", name: "琼", available: true }] };
+              }
+              if (args?.action === "synthesize") {
+                return { file: fakeVoicePath, duration: 1.5, sampleRate: 48000 };
+              }
+              return {};
+            },
+          };
+        },
+      }
+    : null;
   const token = "test-token-" + Math.random().toString(36).slice(2);
   const tokenFile = join(dir, "api-token");
   writeFileSync(tokenFile, token);
@@ -68,13 +88,15 @@ async function createHarness(options = {}) {
   const failCalendarTitles = new Set(options.failCalendarTitles ?? []);
   let calendarSeq = 0;
   let messageSeq = 0;
+  let uploadSeq = 0;
 
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", async () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
+      const rawBytes = Buffer.concat(chunks);
+      const raw = rawBytes.toString("utf8");
       let body = null;
       if (raw) {
         try {
@@ -146,6 +168,23 @@ async function createHarness(options = {}) {
           messageSeq += 1;
           return send(200, { ok: true, message: { id: "msg-" + messageSeq } });
         }
+        if (req.method === "POST" && url.pathname === "/upload") {
+          uploadSeq += 1;
+          return send(200, {
+            id: "media-" + uploadSeq,
+            name: url.searchParams.get("name") ?? "file",
+            size: rawBytes.length,
+            mime: url.searchParams.get("mime") ?? "application/octet-stream",
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/send-media") {
+          messageSeq += 1;
+          return send(200, { message: { id: "msg-" + messageSeq, ...body } });
+        }
+        if (req.method === "POST" && url.pathname === "/task") {
+          if (body?.removed === true) return send(200, { ok: true, removed: body.id ?? null });
+          return send(200, { ok: true, task: { id: body?.id, ...body } });
+        }
         if (req.method === "POST" && url.pathname === "/message/delete") return send(200, { ok: true });
         return send(404, { error: "not found " + url.pathname });
       } catch (error) {
@@ -204,6 +243,11 @@ async function createHarness(options = {}) {
               data: { message: { content: [{ type: "text", text }] } },
             });
           call.emitTurnEnd = () => emit(payload.sessionId, { type: "turn/end" });
+          call.emitPresented = (files) =>
+            emit(payload.sessionId, {
+              type: "deliverables/presented",
+              data: { turn: 1, callId: "call-present", files },
+            });
           call.respond = (text) => {
             if (text) call.emitText(text);
             call.emitTurnEnd();
@@ -237,7 +281,8 @@ async function createHarness(options = {}) {
       return () => {};
     },
     inject() {},
-    get() {
+    get(name) {
+      if (name === "tools") return fakeTools;
       return null;
     },
   };
@@ -315,6 +360,12 @@ async function createHarness(options = {}) {
   };
   const replies = () =>
     requests.filter((r) => r.method === "POST" && r.path === "/reply").map((r) => r.body);
+  const uploads = () =>
+    requests.filter((r) => r.method === "POST" && r.path === "/upload").map((r) => r);
+  const sentMedia = () =>
+    requests.filter((r) => r.method === "POST" && r.path === "/send-media").map((r) => r.body);
+  const taskPosts = () =>
+    requests.filter((r) => r.method === "POST" && r.path === "/task").map((r) => r.body);
   const calendarPosts = () =>
     requests.filter((r) => r.method === "POST" && r.path === "/calendar").map((r) => r.body);
   const claims = () =>
@@ -368,6 +419,9 @@ async function createHarness(options = {}) {
     sendUserText,
     closeSse,
     replies,
+    uploads,
+    sentMedia,
+    taskPosts,
     calendarPosts,
     claims,
     calendarGets,
@@ -442,8 +496,8 @@ describe("e2e：聊天里创建日历 + 查询注入", () => {
       },
     });
     await h.waitOnline();
-    // 版本 0.3.0：hello 里要带上
-    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.3.0" });
+    // 版本 0.3.2：hello 里要带上
+    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.3.2" });
 
     h.sendUserText("ai:default", "明天有什么安排？顺便提醒我明天晚上九点吃药");
     const firstPrompt = await h.waitPrompt((p) => p.index === 0);
@@ -869,6 +923,8 @@ describe("e2e：超时 / 空文本 / 异常都回退 fixedText", () => {
     h.pushCalendarChat(dueEvent("b-timeout", fixed1));
     await h.waitPrompt((p) => p.index === 0);
     await h.waitFor(() => h.replies().some((r) => r.text === fixed1), "超时回退");
+    // 回退日志是在 reply 的 HTTP 响应之后才写，等日志出现再断言，避免 CI 上抢跑
+    await h.waitFor(() => h.readLog().includes("超时（300ms）"), "超时日志");
     expect(h.readLog()).toContain("超时（300ms）");
     await h.waitFor(() => h.cancels.length >= 1, "超时取消 session");
 
@@ -878,6 +934,7 @@ describe("e2e：超时 / 空文本 / 异常都回退 fixedText", () => {
     const emptyCall = await h.waitPrompt((p) => p.index === 1);
     emptyCall.respond("");
     await h.waitFor(() => h.replies().some((r) => r.text === fixed2), "空文本回退");
+    await h.waitFor(() => h.readLog().includes("模型没有返回文本"), "空文本日志");
     expect(h.readLog()).toContain("模型没有返回文本");
     await h.waitFor(() => h.cancels.length >= 2, "空文本取消 session");
 
@@ -887,9 +944,16 @@ describe("e2e：超时 / 空文本 / 异常都回退 fixedText", () => {
     const errorCall = await h.waitPrompt((p) => p.index === 2);
     errorCall.reject(new Error("mock 模型挂了"));
     await h.waitFor(() => h.replies().some((r) => r.text === fixed3), "异常回退");
+    await h.waitFor(() => h.readLog().includes("模型调用异常"), "异常日志");
     expect(h.readLog()).toContain("模型调用异常");
     await h.waitFor(() => h.cancels.length >= 3, "异常取消 session");
-
+    await h.waitFor(
+      () =>
+        h.readLog().includes("batch=b-timeout") &&
+        h.readLog().includes("batch=b-empty") &&
+        h.readLog().includes("batch=b-error"),
+      "回退日志",
+    );
     await sleep(120);
     expect(h.replies().map((r) => r.text)).toEqual([fixed1, fixed2, fixed3]);
     expect(h.replies().map((r) => r.chatId)).toEqual(["ai:default", "ai:default", "ai:default"]);
@@ -900,4 +964,104 @@ describe("e2e：超时 / 空文本 / 异常都回退 fixedText", () => {
     expect(h.readLog()).toContain("batch=b-empty");
     expect(h.readLog()).toContain("batch=b-error");
   }, 25000);
+});
+
+describe("e2e：大肥鱼发文件（DSH present 交付物）", () => {
+  it("present 的文件自动上传，以 dsh 身份发成文件消息；先发文字再发文件", async () => {
+    const h = await createHarness();
+    await h.waitOnline();
+    const file = join(h.dir, "日本語发音表.docx");
+    writeFileSync(file, "fake-docx-content");
+    h.sendUserText("ai:default", "帮我把这个文件发给我\"" + file + "\"");
+    const call = await h.waitPrompt((p) => p.index === 0);
+    const promptText = call.payload.content[0].text;
+    expect(promptText).toContain("【发文件】");
+    expect(promptText).toContain("present");
+    expect(promptText).toContain("绝对路径");
+
+    call.emitPresented([{ path: file, description: "日本語发音表" }]);
+    call.respond("给，你把日本語发音表收好");
+
+    await h.waitFor(() => h.sentMedia().length === 1, "文件消息");
+    expect(h.replies().map((r) => r.text)).toEqual(["给，你把日本語发音表收好"]);
+    expect(h.replies().map((r) => r.chatId)).toEqual(["ai:default"]);
+    expect(h.uploads()).toHaveLength(1);
+    expect(h.uploads()[0].query.name).toBe("日本語发音表.docx");
+    expect(h.uploads()[0].query.mime).toBe("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    expect(h.sentMedia()[0]).toMatchObject({
+      chatId: "ai:default",
+      sender: "dsh",
+      mediaId: "media-1",
+      kind: "file",
+      name: "日本語发音表.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const replyAt = h.requests.findIndex((r) => r.path === "/reply");
+    const mediaAt = h.requests.findIndex((r) => r.path === "/send-media");
+    expect(replyAt).toBeGreaterThanOrEqual(0);
+    expect(mediaAt).toBeGreaterThan(replyAt);
+    expect(h.readLog()).toContain("发文件：日本語发音表.docx");
+  }, 15000);
+
+  it("present 重复同一个文件只发一次；没有文字也能发文件", async () => {
+    const h = await createHarness();
+    await h.waitOnline();
+    const file = join(h.dir, "report.pdf");
+    writeFileSync(file, "%PDF-fake");
+    h.sendUserText("ai:default", "把报告发我");
+    const call = await h.waitPrompt((p) => p.index === 0);
+    call.emitPresented([{ path: file }]);
+    call.emitPresented([{ path: file }, { path: file }]);
+    call.emitTurnEnd();
+    call.resolve({ ok: true });
+
+    await h.waitFor(() => h.sentMedia().length === 1, "文件消息");
+    expect(h.sentMedia()).toHaveLength(1);
+    expect(h.replies()).toHaveLength(0);
+    expect(h.sentMedia()[0]).toMatchObject({
+      kind: "file",
+      name: "report.pdf",
+      sender: "dsh",
+      chatId: "ai:default",
+    });
+    expect(h.readLog()).toContain("发文件：report.pdf");
+  }, 15000);
+});
+
+describe("e2e：AI 正在干什么（任务条）", () => {
+  it("普通文字回复：正在想 → 正在回复 → 发完收起，不残留", async () => {
+    const h = await createHarness();
+    await h.waitOnline();
+    h.sendUserText("ai:default", "你好");
+    const call = await h.waitPrompt((p) => p.index === 0);
+    await h.waitFor(() => h.taskPosts().some((p) => p.label === "正在想…"), "正在想");
+    call.respond("在呢");
+    await h.waitFor(() => h.taskPosts().some((p) => p.removed === true), "任务收起");
+    expect(h.taskPosts().filter((p) => !p.removed).map((p) => p.label)).toEqual(["正在想…", "正在回复…"]);
+    expect(h.taskPosts().find((p) => p.removed === true)).toMatchObject({
+      id: expect.any(String),
+      chatId: "ai:default",
+      removed: true,
+    });
+    expect(h.replies().map((r) => r.text)).toEqual(["在呢"]);
+  }, 15000);
+
+  it("配音：显示正在配音和等待提示，完成后显示配音好了", async () => {
+    const h = await createHarness({ voiceTool: true });
+    await h.waitOnline();
+    h.sendUserText("ai:default", "说句话来听听");
+    const call = await h.waitPrompt((p) => p.index === 0);
+    call.respond("来啦，听好 [说:主人主人，大肥鱼在这儿呢，今天想聊点什么呀]");
+    await h.waitFor(() => h.sentMedia().some((m) => m.kind === "voice"), "语音消息");
+    await h.waitFor(() => h.taskPosts().some((p) => p.status === "done"), "配音完成");
+
+    const posts = h.taskPosts().filter((p) => !p.removed);
+    expect(posts.map((p) => p.label)).toEqual(["正在想…", "正在回复…", "正在配音…", "配音好了"]);
+    const voiceStage = posts.find((p) => p.stage === "voice");
+    expect(voiceStage).toMatchObject({ label: "正在配音…", status: "running" });
+    expect(voiceStage.note).toContain("10~40");
+    expect(voiceStage.note).toMatch(/语音/);
+    expect(posts.find((p) => p.status === "done")).toMatchObject({ label: "配音好了", percent: 100 });
+    expect(h.sentMedia()[0]).toMatchObject({ kind: "voice", sender: "dsh", chatId: "ai:default" });
+  }, 15000);
 });

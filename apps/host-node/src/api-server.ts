@@ -175,6 +175,12 @@ export class LocalApiServer {
         this.json(response, 400, { error: "id 和 chatId 必填" });
         return;
       }
+      // 临时任务（AI 正在想 / 配音）做完后可以立刻收掉，不用等 8 秒
+      if (body.removed === true) {
+        const removed = this.host.removeTask(id);
+        this.json(response, 200, { ok: true, removed: removed ? id : null });
+        return;
+      }
       const status =
         body.status === "done" || body.status === "failed" ? (body.status as "done" | "failed") : "running";
       const task = this.host.setTask({

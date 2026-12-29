@@ -9,8 +9,8 @@ function clock(seconds: number): string {
 }
 
 /**
- * 输入框上面的任务条：翻唱（分离 → 换声 → 混音）这种几分钟起步的活，
- * 插件把阶段和百分比报给主机，这里显示进度和已用时间。
+ * 输入框上面的任务条：翻唱（分离 → 换声 → 混音）和 AI 正在干的事（想 / 配音 / 画图 / 发文件）。
+ * 插件把阶段、提示和百分比报给主机，这里显示进度和已用时间。
  */
 export function TaskBar({ tasks }: { tasks: TaskInfo[] }) {
   const [now, setNow] = useState(() => Date.now());
@@ -42,6 +42,7 @@ export function TaskBar({ tasks }: { tasks: TaskInfo[] }) {
                 </span>
                 <span className="task-time">{done ? "完成" : failed ? "失败" : "已用 " + clock(seconds)}</span>
               </div>
+              {task.note ? <div className="task-note">{task.note}</div> : null}
               <div className={"task-track" + (known ? "" : " indet") + (done ? " full" : "")}>
                 <span className="task-fill" style={known ? { width: percent + "%" } : undefined} />
               </div>

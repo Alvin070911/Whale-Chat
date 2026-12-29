@@ -123,6 +123,20 @@ const MIME_BY_EXT = {
   '.wav': 'audio/wav',
   '.mp3': 'audio/mpeg',
   '.m4a': 'audio/mp4',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.doc': 'application/msword',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xls': 'application/vnd.ms-excel',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.zip': 'application/zip',
+  '.rar': 'application/vnd.rar',
+  '.7z': 'application/x-7z-compressed',
+  '.json': 'application/json',
 };
 
 function logLine(message) {
@@ -761,12 +775,24 @@ export function voiceRuleLine() {
   );
 }
 
-/** 每轮都提醒：这里是鲸聊的聊天窗口，能发的东西只有这几种。 */
+/** 每轮都提醒：这里是鲸聊的聊天窗口，能发的东西有这几种（文件走 DSH 的 present，插件自动转发）。 */
 export function channelRuleLine() {
   return (
-    '【在哪儿说话】这是鲸聊的聊天窗口，不是 QQ。能发出去的东西只有：直接写文字、[表情:名字]、' +
-    '[说:要念的话]（语音）、[图:一句话描述]（现画一张）。' +
+    '【在哪儿说话】这是鲸聊的聊天窗口，不是 QQ。能发出去的东西有：直接写文字、[表情:名字]、' +
+    '[说:要念的话]（语音）、[图:一句话描述]（现画一张），以及用 present 工具提交的文件（会自动发进鲸聊）。' +
     '不要用 QQ、分享、作品登记之类的工具往外发，那些送不到这个聊天里，只会白等。'
+  );
+}
+
+/**
+ * 每轮都提醒：主人让发电脑上的文件时，用 DSH 的 present 把文件提交成交付物；
+ * 插件监听 deliverables/presented，会自动上传并以大肥鱼身份发到鲸聊（桌面/手机都能收）。
+ */
+export function deliverableRuleLine() {
+  return (
+    '【发文件】主人让你把电脑上的某个文件发给他时，先确认路径存在，再用 present 工具把文件提交为交付物：' +
+    'files 里写完整的绝对路径（可以一次多个，最多 5 个）。present 的文件会自动发进鲸聊，你只需要再回一句短话；' +
+    '不要只说「发给你了」，也不要用 QQ、分享之类的工具。'
   );
 }
 
@@ -1334,6 +1360,50 @@ export function start(ctx, config = {}) {
     return response.json();
   }
 
+  /**
+   * AI 正在干什么：和翻唱一样报给主机 /task，界面在输入框上面显示任务条。
+   * 同一任务按顺序发请求（想 → 回复 → 配音/画图/发文件 → 完成/收起），避免更新乱序。
+   * 不支持 removed 的旧主机：remove 会自动退回 done，让任务条 8 秒后消失。
+   */
+  function startAiTask(chatId, initialLabel = '正在想…') {
+    const id = 'ai-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    const startedAt = Date.now();
+    let chain = Promise.resolve();
+    let closed = false;
+    const send = (patch) => {
+      chain = chain.then(async () => {
+        try {
+          return await json('/task', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id, chatId, kind: 'ai', startedAt, ...patch }),
+          });
+        } catch {
+          return null;
+        }
+      });
+      return chain;
+    };
+    void send({ stage: 'thinking', label: initialLabel, note: '', percent: -1, status: 'running' });
+    const update = async (patch) => {
+      if (closed) return;
+      await send({ ...patch, status: 'running' });
+    };
+    const stop = async (status, label, note = '') => {
+      if (closed) return;
+      closed = true;
+      await send({ status, label, note, percent: status === 'done' ? 100 : -1 });
+    };
+    const remove = async (fallbackLabel = '回复好了') => {
+      if (closed) return;
+      closed = true;
+      const response = await send({ removed: true });
+      // 旧主机不认识 removed：退回 done，8 秒后自动消失，别留一条卡住的任务
+      if (!response?.removed) await send({ status: 'done', label: fallbackLabel, note: '', percent: 100 });
+    };
+    return { update, stop, remove, close: () => remove() };
+  }
+
   async function ensureSession(chat) {
     const existing = sessions.get(chat.id);
     if (existing) return existing;
@@ -1358,6 +1428,22 @@ export function start(ctx, config = {}) {
       if (event?.type === 'assistant/message') {
         const text = textOfContent(event.data?.message?.content);
         if (text) bucket.text += text;
+      } else if (event?.type === 'deliverables/presented') {
+        // DSH 的 present 工具：模型把文件当交付物提交；插件记下来，回合结束后发到鲸聊
+        const files = Array.isArray(event.data?.files) ? event.data.files : [];
+        if (files.length > 0) {
+          if (!Array.isArray(bucket.files)) bucket.files = [];
+          for (const item of files) {
+            const rawPath = typeof item?.path === 'string' ? item.path.trim() : '';
+            if (!rawPath) continue;
+            if (bucket.files.length >= 5) break;
+            if (bucket.files.some((one) => String(one.path).toLowerCase() === rawPath.toLowerCase())) continue;
+            bucket.files.push({
+              path: rawPath,
+              description: typeof item?.description === 'string' ? item.description.trim() : '',
+            });
+          }
+        }
       } else if (event?.type === 'turn/end') {
         bucket.done = true;
       }
@@ -2586,6 +2672,7 @@ export function start(ctx, config = {}) {
     const replyLine = replyRuleLine();
     const channelLine = channelRuleLine();
     const voiceLine = voiceRuleLine();
+    const deliverableLine = deliverableRuleLine();
     // 日记随时能写：主人说「写日记」就直接记到对应日期，不用等晚上
     const diaryRule = diaryRuleLine();
     // 对方提到某一天，就把那天的日记一起给模型
@@ -2611,7 +2698,9 @@ export function start(ctx, config = {}) {
     if (extra.autoKey) bindAutoSession(extra.autoKey, sessionId);
     const bucket = { text: '', done: false };
     turns.set(sessionId, bucket);
+    let aiTask = null;
     try {
+      if (!extra.autoKey) aiTask = startAiTask(chat.id);
       await ctx.sessionController.prompt(
         {
           requestId: 'whale-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000),
@@ -2627,6 +2716,7 @@ export function start(ctx, config = {}) {
                 (replyLine ? replyLine + '\n' : '') +
                 (channelLine ? channelLine + '\n' : '') +
                 (voiceLine ? voiceLine + '\n' : '') +
+                (deliverableLine ? deliverableLine + '\n' : '') +
                 (diaryRule ? diaryRule + '\n' : '') +
                 (diaryLine ? diaryLine + '\n\n' : '') +
                 (calendarRule ? calendarRule + '\n' : '') +
@@ -2658,7 +2748,9 @@ export function start(ctx, config = {}) {
         logLine('自动发言超时（' + Math.round(turnTimeoutMs / 1000) + ' 秒），已取消生成：' + chat.id);
         return;
       }
-      if (!bucket.text.trim()) {
+      const deliveredFiles = Array.isArray(bucket.files) ? bucket.files : [];
+      const hasDeliverables = deliveredFiles.length > 0;
+      if (!bucket.text.trim() && !hasDeliverables) {
         logLine('这一轮没有收到文本：' + sessionId);
         return;
       }
@@ -2706,19 +2798,28 @@ export function start(ctx, config = {}) {
         const speakable =
           preview.parts.some((part) => part.kind === 'sticker' || String(part.text ?? '').trim()) ||
           preview.voice.length > 0 ||
-          preview.image.length > 0;
-        if (shouldSkipReply(modelText) || !speakable) {
+          preview.image.length > 0 ||
+          hasDeliverables;
+        if ((shouldSkipReply(modelText) || !speakable) && !hasDeliverables) {
           await reply(chat.id, '记下了');
           return;
         }
       }
       // 模型决定这轮不说话：什么都不发
-      if (shouldSkipReply(modelText)) {
+      if (shouldSkipReply(modelText) && !hasDeliverables) {
         logLine('这一轮跳过不回复：[Skip]');
         return;
       }
+      // 模型只写了 [Skip] 但用 present 交了文件：只发文件，不把 [Skip] 当文字发出去
+      if (shouldSkipReply(modelText) && hasDeliverables) modelText = '';
       // 文字和表情包按模型写的顺序发：写在句首就先发，句尾就后发，中间就夹在两条之间
       const plan = planOutgoing(modelText);
+      const hasVoiceAction = plan.voice.length > 0;
+      const hasImageAction = plan.image.length > 0;
+      const hasFileAction = deliveredFiles.length > 0;
+      const hasActions = hasVoiceAction || hasImageAction || hasFileAction;
+      let actionSent = 0;
+      if (aiTask) await aiTask.update({ stage: 'replying', label: '正在回复…', note: '' });
       // 文字段和表情包段交替发；段与段之间留一点打字时间
       let sentAny = false;
       for (const part of plan.parts) {
@@ -2731,6 +2832,13 @@ export function start(ctx, config = {}) {
         await reply(chat.id, part.text);
         sentAny = true;
       }
+      if (aiTask && hasVoiceAction) {
+        await aiTask.update({
+          stage: 'voice',
+          label: '正在配音…',
+          note: '语音合成要出声音，可能要等 10~40 秒，先别急',
+        });
+      }
       for (const line of plan.voice) {
         try {
           const { tmpdir } = process.getBuiltinModule('node:os');
@@ -2740,6 +2848,7 @@ export function start(ctx, config = {}) {
             const media = await uploadFile(made.file);
             media.durationMs = voiceDurationMs(made, media.size);
             await sendMedia(chat.id, media, 'voice');
+            actionSent += 1;
             continue;
           }
           const file = join(tmpdir(), 'whale-tts-' + Date.now() + '.wav');
@@ -2756,10 +2865,14 @@ export function start(ctx, config = {}) {
             const media = await uploadFile(file);
             media.durationMs = Math.round((media.size - 44) / 88200 * 1000);
             await sendMedia(chat.id, media, 'voice');
+            actionSent += 1;
           }
         } catch (error) {
           logLine('发语音失败：' + String(error));
         }
+      }
+      if (aiTask && hasImageAction) {
+        await aiTask.update({ stage: 'image', label: '正在画图…', note: '现画一张，通常几秒' });
       }
       for (const line of plan.image) {
         try {
@@ -2767,9 +2880,95 @@ export function start(ctx, config = {}) {
           const { join } = process.getBuiltinModule('node:path');
           const file = join(tmpdir(), 'whale-pic-' + Date.now() + '.jpg');
           const ok = await makeImage(line, file);
-          if (ok) await sendMedia(chat.id, await uploadFile(file), 'image');
+          if (ok) {
+            await sendMedia(chat.id, await uploadFile(file), 'image');
+            actionSent += 1;
+          }
         } catch (error) {
           logLine('发图失败：' + String(error));
+        }
+      }
+      // DSH 的 present 交付物：上传并以「大肥鱼」名义发成鲸聊文件消息（桌面/手机都能收）
+      if (aiTask && hasFileAction) {
+        await aiTask.update({
+          stage: 'file',
+          label: '正在发文件…',
+          note: deliveredFiles.length > 1 ? '正在发 ' + deliveredFiles.length + ' 个文件' : '正在上传文件',
+        });
+      }
+      if (deliveredFiles.length > 0) {
+        const { statSync } = process.getBuiltinModule('node:fs');
+        const { resolve, isAbsolute, join } = process.getBuiltinModule('node:path');
+        const { homedir } = process.getBuiltinModule('node:os');
+        let fileNoticeSent = false;
+        let fileSentCount = 0;
+        for (const item of deliveredFiles.slice(0, 5)) {
+          try {
+            let target = String(item?.path ?? '').trim();
+            if (/^["'“”‘’]/.test(target)) target = target.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
+            if (target.startsWith('~')) target = join(homedir(), target.slice(1));
+            if (!target || !isAbsolute(target)) {
+              logLine('发文件跳过（不是绝对路径）：' + String(item?.path ?? ''));
+              continue;
+            }
+            target = resolve(target);
+            const stat = statSync(target);
+            if (!stat.isFile()) {
+              logLine('发文件跳过（不是文件）：' + target);
+              continue;
+            }
+            if (stat.size > 200 * 1024 * 1024) {
+              logLine('发文件跳过（超过 200MB）：' + target);
+              if (!fileNoticeSent) {
+                fileNoticeSent = true;
+                await reply(chat.id, '文件太大了，发不出去');
+              }
+              continue;
+            }
+            const media = await uploadFile(target);
+            if (sentAny) await sleep(180 + Math.random() * 320);
+            await sendMedia(chat.id, media, 'file');
+            sentAny = true;
+            fileSentCount += 1;
+            actionSent += 1;
+            logLine('发文件：' + media.name + '（' + media.size + ' 字节）');
+          } catch (error) {
+            logLine('发文件失败：' + String(item?.path ?? '') + ' ' + String(error));
+            if (!fileNoticeSent) {
+              fileNoticeSent = true;
+              try {
+                await reply(chat.id, '文件没发出去，等会儿再试试');
+              } catch {
+                // 通知也失败就算了，日志里有
+              }
+            }
+          }
+        }
+        if (fileSentCount === 0 && !fileNoticeSent) {
+          try {
+            await reply(chat.id, '文件没发出去，等会儿再试试');
+          } catch {
+            // 通知也失败就算了，日志里有
+          }
+        }
+      }
+      if (aiTask) {
+        if (hasActions) {
+          if (actionSent > 0) {
+            const doneLabel =
+              hasVoiceAction && !hasImageAction && !hasFileAction
+                ? '配音好了'
+                : hasFileAction
+                  ? '发好了'
+                  : hasImageAction
+                    ? '画好了'
+                    : '回复好了';
+            await aiTask.stop('done', doneLabel);
+          } else {
+            await aiTask.stop('failed', '没做成');
+          }
+        } else {
+          await aiTask.remove();
         }
       }
       // 主人是用语音说的：文字发完再补一条语音（不挡后面消息）
@@ -2783,6 +2982,7 @@ export function start(ctx, config = {}) {
     } finally {
       turns.delete(sessionId);
       if (extra.autoKey) untrackAuto(extra.autoKey);
+      if (aiTask) await aiTask.close();
     }
   }
 
@@ -2791,7 +2991,7 @@ export function start(ctx, config = {}) {
     const response = await apiFetch(api + '/plugin/hello', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.3.0' }),
+      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.3.2' }),
     });
     if (!response.ok) throw new Error('hello ' + response.status);
     return response.json();
