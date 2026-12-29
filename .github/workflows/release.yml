@@ -88,9 +88,28 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
           ./gradlew --version
-      - name: 构建 APK（release 无 keystore 时自动用 debug 签名）
+      - name: 写入 Android 正式签名（配置了 Secrets 才启用）
+        working-directory: apps/android-kotlin
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > whalechat-release.jks
+            printf 'storeFile=whalechat-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$ANDROID_KEYSTORE_PASSWORD" "${ANDROID_KEY_ALIAS:-whalechat}" "$ANDROID_KEY_PASSWORD" > keystore.properties
+            echo "已写入 Android 正式签名 keystore"
+          else
+            echo "未配置 Android 签名 Secrets，APK 将退回 debug 签名（不能覆盖升级）"
+          fi
+      - name: 构建 APK
         working-directory: apps/android-kotlin
         run: ./gradlew assembleRelease --no-daemon --stacktrace
+      - name: 查看签名配置（确认 release 用了正式 keystore）
+        working-directory: apps/android-kotlin
+        run: ./gradlew :app:signingReport --console=plain --no-daemon
       - name: 收集产物
         run: |
           mkdir -p dist
@@ -107,12 +126,15 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
+      # 要拿仓库里的 RELEASE_NOTES.md 当 Release 正文，所以 publish 也必须 checkout
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
         with:
+          name: 鲸聊 WhaleChat ${{ github.ref_name }}
           files: |
             artifacts/windows-setup/WhaleChatSetup-*.exe
             artifacts/windows-setup/latest.json

@@ -103,6 +103,16 @@ export interface Prefs {
   decor?: { theme?: string; bubble?: string; ring?: boolean; wallpaper?: string };
   quiet?: { from?: string; to?: string };
   updateFeed?: string;
+  /** 日历：到点时在应用内弹提醒（窗口在托盘时也会弹出来） */
+  calendarPopup?: boolean;
+  /** 日历：到点时发 Windows 静音系统通知（普通消息仍不弹） */
+  calendarWindowsNotify?: boolean;
+  /** 日历：到点聊天提醒方式（AI 生成 / 固定文案 / 不发） */
+  calendarChatMode?: "ai" | "fixed" | "off";
+  /** 日历：每天早报开关 */
+  calendarMorningEnabled?: boolean;
+  /** 日历：早报时间 HH:mm（默认 08:00） */
+  calendarMorningTime?: string;
   [key: string]: unknown;
 }
 
@@ -180,4 +190,77 @@ export interface SpaceNote {
 export interface HostEvent {
   type: string;
   data?: unknown;
+}
+
+// ---------- 日历 / 任务 / 提醒 ----------
+
+export type CalendarKind = "event" | "task" | "reminder";
+export type CalendarRepeat = "none" | "daily" | "weekly" | "monthly";
+export type CalendarAuthor = "pc" | "mobile" | "dsh";
+export type CalendarScope = "single" | "future";
+
+/** 与主机 REST / SSE 的 CalendarItem 一致；空值显式输出 null */
+export interface CalendarItem {
+  id: string;
+  seriesId: string | null;
+  kind: CalendarKind;
+  title: string;
+  note: string;
+  /** YYYY-MM-DD；仅无日期任务为 null */
+  date: string | null;
+  /** HH:mm */
+  startTime: string | null;
+  endTime: string | null;
+  /** -1 不提醒；0/5/10/15/30 分钟；提醒固定 0 */
+  remindBefore: number;
+  remindAt: number | null;
+  repeat: CalendarRepeat;
+  done: boolean;
+  doneAt: number | null;
+  remindedAt: number | null;
+  snoozeUntil: number | null;
+  author: CalendarAuthor;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 新建条目入参 */
+export interface CalendarCreateInput {
+  kind: CalendarKind;
+  title: string;
+  note?: string;
+  date?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  remindBefore?: number;
+  repeat?: CalendarRepeat;
+  author?: CalendarAuthor;
+}
+
+/** 编辑条目入参（PATCH；scope 缺省 single） */
+export interface CalendarUpdateInput {
+  id: string;
+  scope?: CalendarScope;
+  title?: string;
+  note?: string;
+  date?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  remindBefore?: number;
+  repeat?: CalendarRepeat;
+}
+
+/** 主机 calendar-due 事件载荷（UI 专用） */
+export interface CalendarDueBatch {
+  batchId: string;
+  missed: boolean;
+  at: number;
+  items: CalendarItem[];
+}
+
+/** 系统通知点击后主进程发回的定位信息 */
+export interface ReminderOpenPayload {
+  title?: string;
+  body?: string;
+  date?: string;
 }

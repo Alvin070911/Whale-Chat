@@ -4,6 +4,7 @@ import {
 } from "@whale/protocol";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
+import type { CalendarAuthor, CalendarKind, CalendarRepeat, CalendarRow } from "./calendar.js";
 
 export interface Peer {
   deviceId: string;
@@ -164,6 +165,75 @@ function nullableInt(row: Row, key: string): number | undefined {
   return undefined;
 }
 
+// ---------- 日历行映射 ----------
+
+const CALENDAR_KINDS: CalendarKind[] = ["event", "task", "reminder"];
+const CALENDAR_REPEATS: CalendarRepeat[] = ["none", "daily", "weekly", "monthly"];
+const CALENDAR_AUTHORS: CalendarAuthor[] = ["pc", "mobile", "dsh"];
+
+/** 可空字符串列：空串也当 null，避免老数据/手改数据把空日期当成有效日期。 */
+function nullableStr(row: Row, key: string): string | null {
+  const value = row[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** 可空整数列：null/undefined 保留 null（0 不是有效的提醒时间，但别把它吞成 null）。 */
+function nullableNum(row: Row, key: string): number | null {
+  const value = row[key];
+  if (value === null || value === undefined) return null;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return null;
+}
+
+function calendarRowFromDb(row: Row): CalendarRow {
+  const kind = text(row, "kind");
+  const repeat = text(row, "repeat");
+  const author = text(row, "author");
+  return {
+    id: text(row, "id"),
+    seriesId: nullableStr(row, "series_id"),
+    kind: (CALENDAR_KINDS.includes(kind as CalendarKind) ? kind : "event") as CalendarKind,
+    title: text(row, "title"),
+    note: text(row, "note"),
+    date: nullableStr(row, "date"),
+    startTime: nullableStr(row, "start_time"),
+    endTime: nullableStr(row, "end_time"),
+    remindBefore: int(row, "remind_before"),
+    remindAt: nullableNum(row, "remind_at"),
+    repeat: (CALENDAR_REPEATS.includes(repeat as CalendarRepeat) ? repeat : "none") as CalendarRepeat,
+    anchorDate: nullableStr(row, "anchor_date"),
+    done: int(row, "done") !== 0,
+    doneAt: nullableNum(row, "done_at"),
+    remindedAt: nullableNum(row, "reminded_at"),
+    snoozeUntil: nullableNum(row, "snooze_until"),
+    author: (CALENDAR_AUTHORS.includes(author as CalendarAuthor) ? author : "pc") as CalendarAuthor,
+    createdAt: int(row, "created_at"),
+    updatedAt: int(row, "updated_at"),
+  };
+}
+
+/** 对外字段名 → SQLite 列名（PATCH 只更新传了的字段）。 */
+const CALENDAR_COLUMNS: Record<string, string> = {
+  seriesId: "series_id",
+  kind: "kind",
+  title: "title",
+  note: "note",
+  date: "date",
+  startTime: "start_time",
+  endTime: "end_time",
+  remindBefore: "remind_before",
+  remindAt: "remind_at",
+  repeat: "repeat",
+  anchorDate: "anchor_date",
+  done: "done",
+  doneAt: "done_at",
+  remindedAt: "reminded_at",
+  snoozeUntil: "snooze_until",
+  author: "author",
+  updatedAt: "updated_at",
+};
+
 /** 会话里存的 JSON 单元格：解析失败一律当没填。 */
 function parseJsonCell(raw: unknown): Record<string, unknown> | null {
   if (typeof raw !== "string" || raw.trim() === "") return null;
@@ -202,6 +272,9 @@ export class MessageStore {
     private readonly db: DatabaseSync,
     private readonly dbPath: string,
   ) {}
+
+  /** 事务嵌套深度：calendar 的系列写操作会包一层事务，内部再调用 insert/update 不会重复 BEGIN。 */
+  private txDepth = 0;
 
   static open(dbPath: string): MessageStore {
     mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -411,6 +484,39 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       // 已经有了
     }
     db.exec("CREATE INDEX IF NOT EXISTS idx_diaries_date ON diaries(date);");
+    // ---- 日历 / 任务 / 提醒 ----
+    // 老库自动补表：只新增，不动已有表的数据
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS calendar_items (
+        id TEXT PRIMARY KEY,
+        series_id TEXT,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        date TEXT,
+        start_time TEXT,
+        end_time TEXT,
+        remind_before INTEGER NOT NULL DEFAULT 0,
+        remind_at INTEGER,
+        repeat TEXT NOT NULL DEFAULT 'none',
+        anchor_date TEXT,
+        done INTEGER NOT NULL DEFAULT 0,
+        done_at INTEGER,
+        reminded_at INTEGER,
+        snooze_until INTEGER,
+        author TEXT NOT NULL DEFAULT 'pc',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_calendar_date ON calendar_items(date);
+      CREATE INDEX IF NOT EXISTS idx_calendar_remind ON calendar_items(remind_at);
+      CREATE INDEX IF NOT EXISTS idx_calendar_series ON calendar_items(series_id);
+      CREATE TABLE IF NOT EXISTS calendar_skips (
+        series_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        PRIMARY KEY (series_id, date)
+      );
+    `);
     return new MessageStore(db, dbPath);
   }
 
@@ -646,6 +752,207 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   removeDiary(id: string): boolean {
     const info = this.db.prepare("DELETE FROM diaries WHERE id = ?").run(id);
     return Number(info.changes) > 0;
+  }
+
+  /** 某个日期区间的日记（日历页/Android 只读展示用），按日期和时间正序。 */
+  diariesBetween(from: string, to: string): DiaryRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, date, author, text, media, mood, created_at FROM diaries " +
+          "WHERE date >= ? AND date <= ? ORDER BY date ASC, created_at ASC, id ASC",
+      )
+      .all(from, to) as DiaryRowRaw[];
+    return rows.map(diaryRow);
+  }
+
+  // ---------- 日历 / 任务 / 提醒 ----------
+
+  /** 事务包装：要么全成要么全不成（SQLite 同步 API，失败会抛出）。 */
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // 回滚失败就别掩盖原始错误
+      }
+      throw error;
+    } finally {
+      this.txDepth -= 1;
+    }
+  }
+
+  /** 区间内（含两端）的日历条目，排序：date ASC、startTime ASC（空最后）、createdAt ASC。 */
+  calendarBetween(from: string, to: string): CalendarRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM calendar_items WHERE date IS NOT NULL AND date >= ? AND date <= ? " +
+          "ORDER BY date ASC, (start_time IS NULL) ASC, start_time ASC, created_at ASC, id ASC",
+      )
+      .all(from, to) as Row[];
+    return rows.map(calendarRowFromDb);
+  }
+
+  /** 无日期任务（含已完成），按创建时间正序。 */
+  calendarUndated(): CalendarRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM calendar_items WHERE date IS NULL ORDER BY created_at ASC, id ASC")
+      .all() as Row[];
+    return rows.map(calendarRowFromDb);
+  }
+
+  /** 某一天的全部条目（含已完成），按开始时间（空的最后）再按创建时间。 */
+  calendarItemsOnDate(date: string): CalendarRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM calendar_items WHERE date = ? " +
+          "ORDER BY (start_time IS NULL) ASC, start_time ASC, created_at ASC, id ASC",
+      )
+      .all(date) as Row[];
+    return rows.map(calendarRowFromDb);
+  }
+
+  calendarGet(id: string): CalendarRow | null {
+    const row = this.db.prepare("SELECT * FROM calendar_items WHERE id = ?").get(id) as Row | undefined;
+    return row ? calendarRowFromDb(row) : null;
+  }
+
+  calendarInsert(row: CalendarRow): void {
+    this.calendarInsertMany([row]);
+  }
+
+  /** 批量插入（系列展开可能一次几百上千行），包在事务里。 */
+  calendarInsertMany(rows: CalendarRow[]): void {
+    if (rows.length === 0) return;
+    this.transaction(() => {
+      const statement = this.db.prepare(
+        "INSERT OR REPLACE INTO calendar_items(id, series_id, kind, title, note, date, start_time, end_time, " +
+          "remind_before, remind_at, repeat, anchor_date, done, done_at, reminded_at, snooze_until, author, created_at, updated_at) " +
+          "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      for (const row of rows) {
+        statement.run(
+          row.id,
+          row.seriesId,
+          row.kind,
+          row.title,
+          row.note,
+          row.date,
+          row.startTime,
+          row.endTime,
+          row.remindBefore,
+          row.remindAt,
+          row.repeat,
+          row.anchorDate,
+          row.done ? 1 : 0,
+          row.doneAt,
+          row.remindedAt,
+          row.snoozeUntil,
+          row.author,
+          row.createdAt,
+          row.updatedAt,
+        );
+      }
+    });
+  }
+
+  /** 按字段局部更新（只更新 patch 里出现且非 undefined 的字段），返回更新后的行。 */
+  calendarUpdate(id: string, patch: Partial<Omit<CalendarRow, "id" | "createdAt">>): CalendarRow | null {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) continue;
+      const column = CALENDAR_COLUMNS[key];
+      if (!column) continue;
+      sets.push(column + " = ?");
+      if (typeof value === "boolean") values.push(value ? 1 : 0);
+      else values.push(value as string | number | null);
+    }
+    if (sets.length > 0) {
+      this.db.prepare("UPDATE calendar_items SET " + sets.join(", ") + " WHERE id = ?").run(...values, id);
+    }
+    return this.calendarGet(id);
+  }
+
+  calendarDelete(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM calendar_items WHERE id = ?").run(id);
+    return Number(info.changes) > 0;
+  }
+
+  /** 同系列的全部行，按日期正序。 */
+  calendarSeries(seriesId: string): CalendarRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM calendar_items WHERE series_id = ? " +
+          "ORDER BY (date IS NULL) ASC, date ASC, created_at ASC, id ASC",
+      )
+      .all(seriesId) as Row[];
+    return rows.map(calendarRowFromDb);
+  }
+
+  /** 库里所有系列 id（扩写 horizon 用）。 */
+  calendarSeriesIds(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT series_id FROM calendar_items WHERE series_id IS NOT NULL")
+      .all() as { series_id: string }[];
+    return rows.map((row) => row.series_id).filter((id) => typeof id === "string" && id.length > 0);
+  }
+
+  /** 系列里日期最新的一行（扩写 horizon 的基准）。 */
+  calendarLatestInSeries(seriesId: string): CalendarRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM calendar_items WHERE series_id = ? AND date IS NOT NULL ORDER BY date DESC LIMIT 1")
+      .get(seriesId) as Row | undefined;
+    return row ? calendarRowFromDb(row) : null;
+  }
+
+  /** 删掉系列里 date >= fromDate 的所有行，返回删了几行。 */
+  calendarDeleteSeriesFrom(seriesId: string, fromDate: string): number {
+    const info = this.db
+      .prepare("DELETE FROM calendar_items WHERE series_id = ? AND date IS NOT NULL AND date >= ?")
+      .run(seriesId, fromDate);
+    return Number(info.changes);
+  }
+
+  /** 系列删除后，剩下的历史行脱离系列（保留 repeat 展示，但以后不再扩写）。 */
+  calendarDetachSeriesBefore(seriesId: string, beforeDate: string): number {
+    const info = this.db
+      .prepare("UPDATE calendar_items SET series_id = NULL WHERE series_id = ? AND date IS NOT NULL AND date < ?")
+      .run(seriesId, beforeDate);
+    return Number(info.changes);
+  }
+
+  calendarAddSkip(seriesId: string, date: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO calendar_skips(series_id, date) VALUES(?, ?)").run(seriesId, date);
+  }
+
+  calendarRemoveSkip(seriesId: string, date: string): void {
+    this.db.prepare("DELETE FROM calendar_skips WHERE series_id = ? AND date = ?").run(seriesId, date);
+  }
+
+  calendarSkips(seriesId: string): Set<string> {
+    const rows = this.db.prepare("SELECT date FROM calendar_skips WHERE series_id = ?").all(seriesId) as {
+      date: string;
+    }[];
+    return new Set(rows.map((row) => row.date));
+  }
+
+  /** 到期候选：未完成、到点、且（稍后时间到了 或 还没提醒过）。 */
+  calendarDue(now: number): CalendarRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM calendar_items WHERE done = 0 AND remind_at IS NOT NULL AND remind_at <= ? " +
+          "AND ((snooze_until IS NOT NULL AND snooze_until <= ?) OR (snooze_until IS NULL AND reminded_at IS NULL)) " +
+          "ORDER BY remind_at ASC, created_at ASC, id ASC",
+      )
+      .all(now, now) as Row[];
+    return rows.map(calendarRowFromDb);
   }
 
   /** 用户上传的自定义装饰（内置条目之外）。 */

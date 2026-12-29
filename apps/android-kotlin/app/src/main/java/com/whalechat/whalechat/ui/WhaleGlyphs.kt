@@ -46,6 +46,10 @@ fun ChevronLeftIcon(size: Dp = 18.dp, color: Color = Color.Unspecified) =
     Glyph(R.drawable.ic_chevron_left, size, color)
 
 @Composable
+fun ChevronRightIcon(size: Dp = 18.dp, color: Color = Color.Unspecified) =
+    Glyph(R.drawable.ic_chevron_right, size, color)
+
+@Composable
 fun SparkIcon(size: Dp = 14.dp, color: Color = Color.Unspecified) = Glyph(R.drawable.ic_spark, size, color)
 
 @Composable

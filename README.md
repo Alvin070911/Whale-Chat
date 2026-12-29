@@ -5,12 +5,12 @@
 
   <p><strong>一间只属于你们的聊天室。</strong><br />
   电脑是主机，手机是客户端；消息端到端加密；<br />
-  屋里还住着一条叫「大肥鱼」的 AI 鲸鱼。</p>
+  屋里还住着一条叫「大肥鱼」的 AI 鲸鱼：会聊天、会写日记，也会帮你记日程和提醒。</p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-1.0.0-fb7299" alt="version" />
+    <img src="https://img.shields.io/badge/version-1.1.0-fb7299" alt="version" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%C2%B7%20Android%2010%2B-3d7dff" alt="platform" />
-    <img src="https://img.shields.io/badge/tests-98%20unit%20%2B%2040%20smoke-37b24d" alt="tests" />
+    <img src="https://img.shields.io/badge/tests-238%20unit%20%2B%2057%20smoke-37b24d" alt="tests" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="license: Apache 2.0" /></a>
   </p>
 
@@ -36,9 +36,9 @@
 - 消息用 **X25519 → HKDF-SHA256 → AES-256-GCM** 加密
 - 没有账号、没有遥测；聊天记录就是电脑上的一个 SQLite 文件
 - 主机跑在你自己电脑上，所以 **AI 也能住进来**：DSH（DeepSeek Harness）插件让大肥鱼收发消息、
-  发表情、说话、唱歌、写日记
+  发表情、说话、唱歌、写日记，也会帮你记日程、任务和提醒
 
-v1.0.0 是第一个正式版：协议 v1、数据结构与端口固定，1.x 之内升级不会丢记录，也不会让已配对的手机连不上。
+v1.0.0 是第一个正式版，v1.1.0 加入日历 / 任务 / 提醒。协议 v1、数据结构与端口保持固定，1.x 之内升级不会丢聊天记录；桌面端直接覆盖安装即可，Android 升级时的签名说明见 [Release v1.1.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.1.0)。
 
 ## 能做什么
 
@@ -58,6 +58,8 @@ v1.0.0 是第一个正式版：协议 v1、数据结构与端口固定，1.x 之
 
 跑在电脑上的 **DSH 插件** 里，不是调云端 API。每个 AI 会话都可以有自己的人设、拟人参数和音色。
 
+> 插件只在鲸聊客户端开着时工作：鲸聊关了就休眠（不主动开口、不写日记、不查音色、不做到点 AI 提醒/早报），只低频等重连，不会在后台偷偷调模型。
+
 | 能力 | 说明 |
 |---|---|
 | 人格 | 九段编辑器（开头三句 / 硬格式 / 称呼 / 怎么说话 / 不许说 / 情绪 / 底线 / 短语库 / 示例），可导入导出 `.md` |
@@ -66,6 +68,8 @@ v1.0.0 是第一个正式版：协议 v1、数据结构与端口固定，1.x 之
 | 会画图 | 画图插件负责画，桥接把生成好的图转发到聊天里（写 `[图:一句话]` 触发） |
 | 会说话 | [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio) 负责合成，桥接把语音发送到聊天里（写 `[说:要念的话]` 触发） |
 | 可以不回 | 输出 `[Skip]` 这一轮一条都不发，不硬接话 |
+| 会记日历 | 聊天里说「提醒我明天 9 点开会 / 周五交周报」就写进日历；问「明天有什么安排」会照 7 天清单回答，不瞎编 |
+| 会提醒 | 到点发固定文案（不调模型，手机也能收到）或 AI 生成一句（失败/离线回退固定文案）；每天早报 08:00；只在客户端开着时 |
 
 ### 语音
 
@@ -76,12 +80,24 @@ v1.0.0 是第一个正式版：协议 v1、数据结构与端口固定，1.x 之
 | 翻唱 | 说「翻唱」→ UVR5 分离人声 → 换成你选的 RVC 音色（「本对话设置」下拉框里只列本机真有的）→ 混回伴奏；输入框上方有真实进度条 |
 | 失败可重试 | 引擎重启/超时不会甩报错，说「重试」接着来 |
 
+### 日历 · 任务 · 提醒
+
+> 日历 / 任务 / 提醒从 **v1.1.0** 起正式提供；玩法与 AI 指令格式见 [docs/日历.md](docs/日历.md)。
+
+- 原「日记」页升级成「日历」：月历看每天有没有日记/日程/任务/提醒，点一天看当天安排 + 那天日记；不再单独有日记入口
+- 三类条目：**日程**（起止时间）、**任务**（待办，可不带日期/时间）、**提醒**（内容 + 时间）；可新建/编辑/删除/标完成
+- **重复**：每天/每周/每月；**提前** 5/10/15/30 分钟；**稍后** 5/10 分钟；**错过补看**（只补看、不补调 AI）
+- **到点**：应用内弹窗（窗口在托盘时也会叫出来）+ Windows 静音系统通知；普通消息仍然不弹系统通知
+- **大肥鱼**：聊天里创建/查询日程任务提醒；到点聊天提醒（固定文案不调模型，或 AI 生成；失败/离线回退固定文案）；每天早上播报当天安排（默认 08:00，仅当天有安排、12:00 前可补发）
+- **手机**：Android 新增「日历」tab，可看/建/改/完成/删除；日记只读；本地闹钟在电脑没开时也能响（最多最近 100 条，静音高优先级通知）
+- 设置 → 日历：弹窗/Windows 通知开关、到点聊天提醒（AI / 固定 / 不发）、早报开关与时间
+- 详细玩法、AI 指令格式、限制见 [docs/日历.md](docs/日历.md)
+
 ### 日记
 
-- 独立「日记」页：左边按日期索引、右边读正文，两个人写的都在里面
-- **每日心情**：开心 / 平静 / 想你 / 累 / 困 / 难过 / 生气 / 兴奋；可以只记心情不写字
-- **随时写、补哪天都行**：选日期写进那天，支持「补一篇」
-- **大肥鱼每天写**：22:30 自动写，先读当天聊天记录再写「今天做了什么」；凌晨开机补昨天
+- 日记搬进「日历」页：点哪天就写哪天、看哪天；每天可记心情（开心 / 平静 / 想你 / 累 / 困 / 难过 / 生气 / 兴奋），可以只记心情不写字
+- 支持图片 / 表情包 / 文件；两个人的日记都在里面
+- **大肥鱼每天写**：22:30 自动写，先读当天聊天记录再写「今天做了什么」；只在鲸聊客户端开着时写（关了不会在后台生成），凌晨打开补昨天
 - **实时记录**：聊天里说「记一下 / 写日记 / 把昨天的记下来」就记进日记本，只回一句「记下了」
 - 提到的某天会翻出那天的日记再回答，不瞎编
 
@@ -96,7 +112,7 @@ v1.0.0 是第一个正式版：协议 v1、数据结构与端口固定，1.x 之
 - **聊天背景**：内置渐变 + 自定义上传（附模板），可下载当前背景
 - **显示装扮**总开关；动效强度（跟随系统「减少动画」/ 全开 / 减弱）
 - 主题：深浅色、强调色、气泡圆角、字号、图片 / 表情包尺寸
-- **47 个图标全部手绘**（24×24 画布、1.5 线宽、圆头圆角），桌面 SVG 与安卓 VectorDrawable 同一份几何
+- **56 个图标全部手绘**（24×24 画布、1.5 线宽、圆头圆角），桌面 SVG 与安卓 VectorDrawable 同一份几何
 
 ### 数据与安全
 
@@ -169,7 +185,7 @@ node plugins/dsh-whale-chat-plugin/asr/setup.mjs
 | 协议 | v1：明文 `hello` 握手 → X25519 → HKDF-SHA256 → 64B 会话密钥 → AES-256-GCM 信封 |
 | 端口 | WS `47800` / 媒体 HTTP `47801` / 本机 API `47802`（仅 127.0.0.1 + token） |
 | 存储 | SQLite（node:sqlite，WAL）+ 媒体目录；协议两端逐字节兼容 |
-| 测试 | 98 个单元测试（协议 15 / 主机 12 / 插件 71）+ 40 项冒烟（`npm run test:smoke`，需主机在跑） |
+| 测试 | 238 个单元测试（协议 16 / 主机 98 / 插件 124）+ 57 项冒烟（`npm run test:smoke`，需主机在跑） |
 | 发布 | 打 `v*` 标签 → GitHub Actions 自动测试、打 exe/APK、生成 `latest.json` 并挂 Release |
 
 ## 目录结构
@@ -177,7 +193,7 @@ node plugins/dsh-whale-chat-plugin/asr/setup.mjs
 ```text
 whale-chat/
 ├─ apps/
-│  ├─ host-node/          主机服务（WebSocket / 媒体 / 本地 API / SQLite / 装扮 / 空间）
+│  ├─ host-node/          主机服务（WebSocket / 媒体 / 本地 API / SQLite / 装扮 / 空间 / 日历提醒）
 │  ├─ desktop-ui/         桌面界面（Electron + React + Vite）与打包脚本
 │  └─ android-kotlin/     安卓客户端（Kotlin + Compose）
 ├─ packages/
@@ -216,11 +232,13 @@ cd apps/android-kotlin
 3. 提交后打标签并推送：
 
    ```bash
-   git tag v1.0.0 && git push origin v1.0.0
+   git tag v1.1.0 && git push origin v1.1.0
    ```
 
 CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Release。
 桌面端「检查更新」读的就是这个 `latest.json`。
+
+Android 正式签名通过仓库 Secrets 提供：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；没有配置时自动退回 debug 签名（只适合本地调试，不能覆盖升级）。
 
 ## 数据、日志与备份
 
@@ -245,6 +263,9 @@ CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Rele
 - **AI 依赖 DSH**：没装 DSH Desktop / 插件时 AI 会话不会回复
 - **语音依赖模型**：说话 / 翻唱需要 [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio) 与模型权重；冷启 10~40 秒
 - **不做群聊、不做语音/视频通话**（1 对 1 + 住在里面的 AI 就是全部）
+- **提醒依赖客户端**：电脑端提醒只在鲸聊运行时触发（关窗口到托盘算运行）；完全退出后只在下一次打开时补看错过的，不会补发系统通知/聊天；Android 有本地闹钟，电脑没开时手机仍会响（最多最近 100 条）。
+- **聊天里创建/查询日历依赖 DSH 插件**：插件离线时手动日历/本地提醒照常，但聊天提醒会退回固定文案；不会自动从普通聊天里识别日程（避免误记和额外 token）。
+- **Android 签名**：v1.1.0 起 APK 使用正式签名；如果装过 v1.0.0 Release 或更早的 debug 签名包，需要先卸载一次再装 v1.1.0（聊天记录都在电脑上，重新扫码配对即可）；之后 1.x 可直接覆盖升级。
 - Windows 只提供 x64；手机端最低 Android 10
 
 ## 文档
@@ -257,10 +278,11 @@ CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Rele
 | [docs/DSH-插件桥接.md](docs/DSH-插件桥接.md) | 插件怎么把 DSH 接进鲸聊、装/配/排查 |
 | [docs/会话设置.md](docs/会话设置.md) | 全局设置 vs 单对话设置（含音色下拉） |
 | [docs/语音理解.md](docs/语音理解.md) | 听写 / 说话 / 翻唱（插件分工） |
-| [docs/日记.md](docs/日记.md) | 每日心情、实时记录、自动日记 |
+| [docs/日历.md](docs/日历.md) | 日历 / 日程 / 任务 / 提醒、AI 提醒与早报、Android 本地闹钟 |
+| [docs/日记.md](docs/日记.md) | 每日心情、实时记录、自动日记（已并入日历页） |
 | [docs/手机连不上.md](docs/手机连不上.md) | 手机连不上电脑排查 |
 | [docs/装扮与动效-实现说明.md](docs/装扮与动效-实现说明.md) | 头像 / 背景 / 动效现状 |
-| [docs/图标清单.md](docs/图标清单.md) | 47 个手绘图标清单 |
+| [docs/图标清单.md](docs/图标清单.md) | 56 个手绘图标清单 |
 | [docs/插件端口.md](docs/插件端口.md) | 本机 API 与事件流 |
 | [docs/多设备与性能.md](docs/多设备与性能.md) | 多设备配对与性能参考 |
 | [docs/构建说明-APK.md](docs/构建说明-APK.md) | 安卓构建 |
@@ -268,7 +290,13 @@ CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Rele
 
 ## 版本历史
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.0.0**。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.1.0**（2026-12-26）。
+
+## 致谢
+
+- **DeepSeek Harness（DSH）** —— AI 的运行时
+- [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio) —— 说话与翻唱的音色引擎
+- Electron / React / Vite / Kotlin / Jetpack Compose / SQLite 等开源项目
 
 ## 许可
 
@@ -278,9 +306,6 @@ CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Rele
 - 第三方组件与数据仍适用各自许可；
 - 署名：Copyright (c) 2026 Alvin070911（<https://github.com/Alvin070911>）。
 
-## 致谢
-
-- **DeepSeek Harness（DSH）** —— AI 的运行时
-- [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio) —— 说话与翻唱的音色引擎
-- Electron / React / Vite / Kotlin / Jetpack Compose / SQLite 等开源项目
+> 声音模型与音色（RVC / GPT-SoVITS 权重等）不随本项目分发，使用与再分发时请遵守各模型卡的许可；
+> 说话 / 翻唱需要另外安装 [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio)。
 

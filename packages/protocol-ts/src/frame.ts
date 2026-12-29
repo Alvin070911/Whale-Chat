@@ -161,6 +161,8 @@ export interface ConversationCreatedFrame extends FrameBase {
 export interface SpaceFrame extends FrameBase { type: "space"; op: string; payload: Json }
 /** 装扮：同样用 op + payload，op 有 set / get / catalog / state。 */
 export interface DecoFrame extends FrameBase { type: "deco"; op: string; payload: Json }
+/** 日历 / 任务 / 提醒：与 space/deco 同构，op 用短名（get / save / complete / snooze / delete / state / refresh / saved / error）。 */
+export interface CalendarFrame extends FrameBase { type: "calendar"; op: string; payload: Json }
 export interface PingFrame extends FrameBase { type: "ping" }
 export interface PongFrame extends FrameBase { type: "pong" }
 export interface ErrorFrame extends FrameBase { type: "error"; code: string; message: string }
@@ -168,7 +170,7 @@ export interface ErrorFrame extends FrameBase { type: "error"; code: string; mes
 export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
   | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | ConversationsFrame
-  | DeleteFrame | DeletionsFrame | CallFrame | SpaceFrame | DecoFrame | PingFrame | PongFrame | ErrorFrame
+  | DeleteFrame | DeletionsFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
   | ConversationCreateFrame | ConversationCreatedFrame;
 
 export function frameToJson(frame: WireFrame): Json {
@@ -224,6 +226,7 @@ function bodyToJson(frame: WireFrame): Json {
       return { ids: frame.ids };
     case "space":
     case "deco":
+    case "calendar":
       return { op: frame.op, payload: frame.payload };
     case "ping":
     case "pong":
@@ -346,6 +349,7 @@ export function frameFromJson(json: Json): WireFrame {
     }
     case "space":
     case "deco":
+    case "calendar":
       return {
         ...base,
         type,

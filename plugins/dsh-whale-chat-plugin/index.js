@@ -127,10 +127,24 @@ const MIME_BY_EXT = {
 
 function logLine(message) {
   try {
-    const { appendFileSync } = process.getBuiltinModule('node:fs');
+    const fs = process.getBuiltinModule('node:fs');
     const { homedir } = process.getBuiltinModule('node:os');
-    const { join } = process.getBuiltinModule('node:path');
-    appendFileSync(join(homedir(), '.dsh', 'whale-chat-plugin.log'), new Date().toISOString() + ' ' + message + '\n');
+    const { join, dirname } = process.getBuiltinModule('node:path');
+    // 测试 / 隔离联调可以用 WHALE_PLUGIN_LOG_FILE 把日志指到临时文件，或设成 off 关闭，避免碰真实插件日志
+    const override = process.env.WHALE_PLUGIN_LOG_FILE;
+    let file = '';
+    if (override !== undefined) {
+      if (override === '' || override === 'off') return;
+      file = override;
+      try {
+        fs.mkdirSync(dirname(file), { recursive: true });
+      } catch {
+        // 目录建不出来就交给 appendFileSync 报错
+      }
+    } else {
+      file = join(homedir(), '.dsh', 'whale-chat-plugin.log');
+    }
+    fs.appendFileSync(file, new Date().toISOString() + ' ' + message + '\n');
   } catch {
     // 日志失败不影响主流程
   }
@@ -287,6 +301,442 @@ export function diaryBlock(diaries) {
   return (
     lines.join('\n\n') +
     '\n（这是你自己那天写的日记。对方提到那天的事，就用里面的细节回应，别编造日记里没有的事。）'
+  );
+}
+
+/* ---------------- 日历：聊天里记日程 / 任务 / 提醒 ---------------- */
+
+const CALENDAR_KINDS = new Set(['event', 'task', 'reminder']);
+const CALENDAR_KIND_LABEL = { event: '日程', task: '任务', reminder: '提醒' };
+const CALENDAR_WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+/** 指令里「重复=…」的写法 → 数据模型里的 repeat */
+const CALENDAR_REPEAT_TEXT = {
+  每天: 'daily',
+  每日: 'daily',
+  每周: 'weekly',
+  每月: 'monthly',
+  不重复: 'none',
+};
+/** 指令里「提前=…」的写法 → 数据模型里的 remindBefore */
+const CALENDAR_REMIND_TEXT = {
+  不提醒: -1,
+  0: 0,
+  5: 5,
+  10: 10,
+  15: 15,
+  30: 30,
+};
+/** 指令候选：以 [提醒 / [日程 / [任务 开头（半角/全角括号都认，冒号可省；行尾未闭合的也算候选，会被当非法指令清掉） */
+const CALENDAR_HEADER_TOKEN = /[\[［【]\s*(提醒|日程|任务)(?=\s|[:：]|[\]］】]|$)/;
+const CALENDAR_DIRECTIVE_KIND = { 提醒: 'reminder', 日程: 'event', 任务: 'task' };
+const CALENDAR_CONTEXT_LIMIT = 30;
+
+/**
+ * 主人这句话是不是在说日历（记提醒/日程/任务，或问接下来的安排）。
+ * 两级判断，省 token：
+ *   1. 显式日历词（提醒/日程/任务/待办/安排/开会/截止/帮我记…）→ 直接算；
+ *   2. 只有今天/明天/周X/几点这类日期时间词时，还得同时带「问安排 / 做计划」的意图，
+ *      免得「今天好累」这种普通聊天也注入整段【日历】规则和 7 天清单。
+ * 真正决定写不写指令的是模型；注入的清单最多 30 条。
+ */
+export function calendarIntent(text) {
+  const source = String(text ?? '').trim();
+  if (!source) return false;
+  // 1) 显式日历词
+  if (/提醒|日程|任务|待办|安排|日历|计划|几点|别忘|约会|开会|截止|行程|预约|碰头|见面|帮我记|记一下|记下来/.test(source)) {
+    return true;
+  }
+  // 2) 只有日期 / 时间词：必须同时有查询或计划意图
+  const hasDate =
+    /今天|明天|后天|大后天|今晚|明早|明晚|下周|这周|本周|上周|周末|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|日期|时间|下个?月|这个?月|本月|月底|月初/.test(
+      source,
+    ) || /\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*[日号]/.test(source);
+  const hasTime =
+    /(?:[01]?\d|2[0-3])\s*[:：]\s*[0-5]\d/.test(source) ||
+    /\d{1,2}\s*点(?:半|钟|\d{1,2}分?)?/.test(source) ||
+    /(?:上午|下午|中午|晚上|早上|凌晨|傍晚|夜里)\s*(?:\d{1,2}|[一二两三四五六七八九十]{1,2})\s*点/.test(source);
+  if (!hasDate && !hasTime) return false;
+  return /什么|啥|干嘛|干啥|做|有|要|空|忙|记得|记着|事|安排|叫我|叫醒|喊我|约|几号|哪天/.test(source);
+}
+
+function calendarPad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+/** 解析指令里的日期：YYYY-MM-DD 或 今天/明天/后天/大后天；不合法返回空串。 */
+function parseCalendarDateToken(token, now) {
+  const value = String(token ?? '').trim();
+  if (value === '今天') return localDate(now, 0);
+  if (value === '明天') return localDate(now, 1);
+  if (value === '后天') return localDate(now, 2);
+  if (value === '大后天') return localDate(now, 3);
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return '';
+  return value;
+}
+
+/** 解析 HH:mm / H:mm；不合法返回空串。 */
+function parseCalendarTimeToken(token) {
+  const match = String(token ?? '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return '';
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return '';
+  return calendarPad2(hour) + ':' + calendarPad2(minute);
+}
+
+/**
+ * 解析指令方括号里的头部（日期 / 时间 / 可选属性）。
+ * 缺省：日程提前 10；任务（有日期）提前 10、无日期 -1；提醒提前 0；重复 none。
+ * 任何一项不合法都返回 null（整条指令不认）。
+ */
+function parseCalendarHeader(kind, rawHeader, now) {
+  const raw = String(rawHeader ?? '').trim();
+  const header = raw.replace(/(重复|提前)\s*[=＝:：]\s*/g, '$1=').trim();
+  const tokens = header ? header.split(/\s+/) : [];
+  let date = '';
+  let startTime = '';
+  let endTime = '';
+  let repeat = 'none';
+  let remindBefore = null;
+  let sawRepeat = false;
+  let sawRemind = false;
+  for (const token of tokens) {
+    if (!token) continue;
+    const dateValue = parseCalendarDateToken(token, now);
+    if (dateValue) {
+      if (date) return null;
+      date = dateValue;
+      continue;
+    }
+    const range = token.match(/^(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$/);
+    if (range) {
+      if (startTime || endTime) return null;
+      const from = parseCalendarTimeToken(range[1]);
+      const to = parseCalendarTimeToken(range[2]);
+      if (!from || !to || to <= from) return null;
+      startTime = from;
+      endTime = to;
+      continue;
+    }
+    const timeValue = parseCalendarTimeToken(token);
+    if (timeValue) {
+      if (startTime || endTime) return null;
+      startTime = timeValue;
+      continue;
+    }
+    const repeatMatch = token.match(/^重复=(.+)$/);
+    if (repeatMatch) {
+      if (sawRepeat) return null;
+      const mapped = CALENDAR_REPEAT_TEXT[repeatMatch[1].trim()];
+      if (!mapped) return null;
+      repeat = mapped;
+      sawRepeat = true;
+      continue;
+    }
+    const remindMatch = token.match(/^提前=(.+)$/);
+    if (remindMatch) {
+      if (sawRemind) return null;
+      const rawValue = remindMatch[1].trim();
+      if (!(rawValue in CALENDAR_REMIND_TEXT)) return null;
+      remindBefore = CALENDAR_REMIND_TEXT[rawValue];
+      sawRemind = true;
+      continue;
+    }
+    // 认不出的 token（关键字写错、把备注混进头部等）：整条指令不认
+    return null;
+  }
+  if (kind === 'reminder') {
+    if (!date || !startTime || endTime) return null;
+    // 提醒只支持到点提醒：模型多写了「提前」也按到点处理，不因此丢掉这条提醒
+    if (remindBefore !== null && remindBefore !== 0) {
+      logLine('日历指令：提醒不支持提前（' + raw.slice(0, 40) + '），按到点提醒处理');
+    }
+    return { date, startTime, endTime: null, remindBefore: 0, repeat };
+  }
+  if (kind === 'event') {
+    if (!date) return null;
+    // 日程没写开始时间就按 host 的缺省 09:00，免得落库失败
+    if (!startTime) startTime = '09:00';
+    return {
+      date,
+      startTime,
+      endTime: endTime || null,
+      remindBefore: remindBefore === null ? 10 : remindBefore,
+      repeat,
+    };
+  }
+  // task
+  if (!date) {
+    // 无日期任务：时间 / 重复 / 提前都不适用（host 也会忽略），统一归一化
+    return { date: null, startTime: null, endTime: null, remindBefore: -1, repeat: 'none' };
+  }
+  if (endTime) return null;
+  return {
+    date,
+    startTime: startTime || null,
+    endTime: null,
+    remindBefore: remindBefore === null ? 10 : remindBefore,
+    repeat,
+  };
+}
+
+/** 从候选位置开始解析一条指令：[提醒 2026-12-27 21:00] 吃药。 */
+function parseCalendarDirectiveLine(text, now, kind) {
+  const match = String(text ?? '').match(
+    /^[\[［【]\s*(?:提醒|日程|任务)\s*(?:[:：]\s*)?([^\]］】\n]*)[\]］】](.*)$/,
+  );
+  if (!match) return null;
+  // 标题到行尾（或下一个指令前）；把模型顺手带上的 [表情:…] / [说:…] 这类聊天标记去掉
+  const title = match[2]
+    .replace(/[\[［【]\s*(?:表情包?|sticker|说|语音|图|画)[:：][^\]］】\n]*[\]］】]/gi, ' ')
+    .replace(/[\[［【]\s*(?:skip|跳过)\s*[\]］】]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+    .trim();
+  if (!title) return null;
+  const fields = parseCalendarHeader(kind, match[1], now);
+  if (!fields) return null;
+  return {
+    kind,
+    title,
+    date: fields.date,
+    startTime: fields.startTime,
+    endTime: fields.endTime,
+    remindBefore: fields.remindBefore,
+    repeat: fields.repeat,
+  };
+}
+
+/**
+ * 解析模型回复里的日历指令（独立行；半角/全角括号都认；同一行写多条也会拆开）：
+ *   [提醒 2026-12-27 21:00] 吃药
+ *   [日程 2026-12-27 14:00-15:00] 开会
+ *   [任务 2026-12-27 18:00] 交报告
+ *   [任务] 买牛奶
+ * 返回 { before, directives, cleaned }：
+ *   before     = 第一条日历指令之前的话（没有指令时就是整段）
+ *   directives = 合法的指令（非法项忽略并记日志；不抛异常）
+ *   cleaned    = 去掉指令后的文字；非法指令行也会被去掉，保证指令原文不会发到聊天里
+ * 普通方括号（[说:…]、[图:…]、[表情:…]、[日记 …] 等）原样保留。
+ */
+export function parseCalendarDirectives(raw, now = new Date()) {
+  const source = String(raw ?? '');
+  const clock = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const lines = source.split(/\r?\n/);
+  const directives = [];
+  const kept = [];
+  const beforeLines = [];
+  let closedBefore = false;
+  let sawCandidate = false;
+  for (const line of lines) {
+    // 一行里可能有多条指令：按候选位置切段，每段的标题只到下一个候选前
+    const hits = [...line.matchAll(new RegExp(CALENDAR_HEADER_TOKEN.source, 'g'))];
+    if (hits.length === 0) {
+      kept.push(line);
+      if (!closedBefore) beforeLines.push(line);
+      continue;
+    }
+    sawCandidate = true;
+    const prefix = line.slice(0, hits[0].index).replace(/\s+$/, '');
+    if (prefix) {
+      kept.push(prefix);
+      if (!closedBefore) beforeLines.push(prefix);
+    }
+    closedBefore = true;
+    for (let index = 0; index < hits.length; index += 1) {
+      const start = hits[index].index;
+      const end = index + 1 < hits.length ? hits[index + 1].index : line.length;
+      const segment = line.slice(start, end);
+      const directive = parseCalendarDirectiveLine(segment, clock, CALENDAR_DIRECTIVE_KIND[hits[index][1]]);
+      if (directive) directives.push(directive);
+      else logLine('日历指令格式不合法，已忽略：' + segment.slice(0, 100));
+    }
+  }
+  if (!sawCandidate) return { before: source.trim(), directives: [], cleaned: source.trim() };
+  const tidy = (rows) => rows.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return {
+    before: tidy(beforeLines),
+    directives,
+    cleaned: tidy(kept),
+  };
+}
+
+/** 日历规则行：只在主人这句话像在说日历时才注入 prompt，省 token。 */
+export function calendarRuleLine(now = new Date()) {
+  const clock = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const today = localDate(clock);
+  const tomorrow = localDate(clock, 1);
+  return (
+    '【日历】主人要你记日程、任务、提醒，或者问接下来有什么安排时，按这个来：\n' +
+    '先回一句短话（比如「好，记下了」），再在独立行写指令，一行一条，格式：' +
+    '[提醒 ' + tomorrow + ' 21:00] 吃药、[日程 ' + tomorrow + ' 14:00-15:00] 开会、' +
+    '[任务 ' + tomorrow + ' 18:00] 交报告、[任务] 买牛奶。\n' +
+    '今天 ' + today + '，明天 ' + tomorrow + '；日期写 YYYY-MM-DD（今天/明天/后天/大后天也认），时间用 24 小时制 HH:mm；' +
+    '提醒必须写日期和时间；日程没写时间按 09:00；任务可以不写日期（进待办），也可以只写日期不写时间。\n' +
+    '可选属性写在 ] 前、空格隔开：重复=每天|每周|每月|不重复；提前=0|5|10|15|30|不提醒' +
+    '（日程和任务默认提前 10 分钟，提醒只能到点提醒）。\n' +
+    '不确定日期或时间就先问一句，别瞎猜；不要调用任何工具；不要用 [日记] 代替日历指令；' +
+    '查接下来的安排就看【日历·接下来】，没有就直说没有，别编。'
+  );
+}
+
+function calendarDisplayTime(value) {
+  const match = String(value ?? '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return '';
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return '';
+  return calendarPad2(hour) + ':' + calendarPad2(minute);
+}
+
+function calendarItemWhen(item) {
+  const start = calendarDisplayTime(item?.startTime);
+  if (!start) return '';
+  const end = calendarDisplayTime(item?.endTime);
+  return item?.kind === 'event' && end ? start + '-' + end : start;
+}
+
+function calendarItemTitle(item, max = 40) {
+  const title = String(item?.title ?? '').trim().replace(/\s+/g, ' ');
+  if (!title) return '';
+  return title.length > max ? title.slice(0, max) + '…' : title;
+}
+
+function calendarContextLine(item) {
+  const label = CALENDAR_KIND_LABEL[item.kind] ?? '安排';
+  const title = calendarItemTitle(item);
+  const date = typeof item.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : '';
+  if (!date) return '无日期 ' + title + '（' + label + '）';
+  const [year, month, day] = date.split('-').map(Number);
+  const weekday = CALENDAR_WEEKDAYS[new Date(year, month - 1, day).getDay()] ?? '';
+  const mmdd = calendarPad2(month) + '-' + calendarPad2(day);
+  const when = calendarItemWhen(item);
+  return mmdd + ' ' + weekday + ' ' + (when ? when + ' ' : '') + title + '（' + label + '）';
+}
+
+/**
+ * 「接下来 7 天（含今天）+ 无日期待办」的紧凑清单，塞进 prompt 给模型照着回答。
+ * 格式：12-27 周日 14:00-15:00 开会（日程）；无日期 买牛奶（任务）。
+ * 已完成的不列；最多 30 条；空清单也会明确告诉模型没有，免得它瞎编。
+ */
+export function calendarContextBlock(items, now = new Date()) {
+  const clock = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const today = localDate(clock);
+  const end = localDate(clock, 6);
+  const dated = [];
+  const undated = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.done) continue;
+    if (!CALENDAR_KINDS.has(item.kind)) continue;
+    const title = calendarItemTitle(item);
+    if (!title) continue;
+    const date = typeof item.date === 'string' ? item.date : '';
+    if (!date) {
+      if (item.kind === 'task') undated.push(item);
+      continue;
+    }
+    if (!parseCalendarDateToken(date, clock)) continue;
+    if (date < today || date > end) continue;
+    dated.push(item);
+  }
+  const sortKey = (item) => {
+    const time = calendarDisplayTime(item.startTime);
+    return time || '99:99';
+  };
+  dated.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    const ta = sortKey(a);
+    const tb = sortKey(b);
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    return (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
+  });
+  undated.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+  const all = [...dated, ...undated];
+  const lines = all.slice(0, CALENDAR_CONTEXT_LIMIT).map(calendarContextLine);
+  const header = '【日历·接下来】今天 ' + today + ' 到 ' + end + ' 的安排和待办（照这个回答，别编）：';
+  if (lines.length === 0) return header + '\n（这 7 天没有安排，也没有待办）';
+  const more = all.length > CALENDAR_CONTEXT_LIMIT ? '\n（还有 ' + (all.length - CALENDAR_CONTEXT_LIMIT) + ' 条没列出）' : '';
+  return header + '\n' + lines.join('\n') + more;
+}
+
+/**
+ * 清理到点提醒 / 早报的模型输出：去掉可能的指令、标记、称呼前缀、Markdown 和包裹引号；
+ * 只留要发给主人的话，最多 500 字。清完为空就由调用方回退固定文案。
+ */
+export function cleanCalendarReply(raw) {
+  let text = String(raw ?? '');
+  // 模型万一把日历指令也写出来了：去掉，绝不把指令发到聊天里
+  text = parseCalendarDirectives(text).cleaned;
+  // 其余标记：日历/日记/自动提醒/早报/表情/说/图/Skip… 一律不往聊天里发
+  text = text.replace(
+    /[\[［【]\s*(?:日历|日记|自动提醒|早报|skip|跳过|不回复|别回|表情包?|sticker|说|语音|图|画|心情)[^\]］】\n]*[\]］】]/gi,
+    ' ',
+  );
+  // 括号里的「（系统触发）/（自动提醒）」说明也不发
+  text = text.replace(/[（(]\s*(?:系统|自动)(?:自动|的)?(?:触发|提醒|发送|生成)[^）)]*[)）]/g, ' ');
+  text = text.replace(/\x60{3}[\s\S]*?\x60{3}/g, ' ');
+  text = text.replace(/^\s{0,3}#{1,6}\s*/gm, '');
+  text = text.replace(/^\s{0,3}>\s?/gm, '');
+  text = text.replace(/^\s{0,3}[-*+]\s+/gm, '');
+  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1');
+  text = text.replace(/\*\*|__|~~|\x60/g, '');
+  text = text.trim();
+  // 多余前缀 / 包裹引号
+  text = text.replace(/^(?:大肥鱼|鲸鱼|我|系统|自动提醒|提醒|早报|回复)\s*[:：]\s*/, '');
+  text = text.replace(/^[“"「『]+/, '').replace(/[”"」』]+$/, '');
+  text = text
+    .split('\n')
+    .map((line) => line.replace(/[ \t]{2,}/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (text.length > 500) text = text.slice(0, 500).trim();
+  return text;
+}
+
+function calendarPromptItemLine(item) {
+  const label = CALENDAR_KIND_LABEL[item?.kind] ?? '安排';
+  const title = String(item?.title ?? '').trim().slice(0, 120);
+  const date = typeof item?.date === 'string' && item.date ? item.date : '无日期';
+  const when = calendarItemWhen(item);
+  const note = String(item?.note ?? '').trim().replace(/\s+/g, ' ').slice(0, 120);
+  return '- [' + label + '] ' + title + '｜' + date + (when ? ' ' + when : '') + (note ? '｜备注：' + note : '');
+}
+
+/**
+ * 到点提醒 / 早报调模型时用的 prompt（不含人设；人设由调用方在新建会话时拼在最前）。
+ * 明确告诉模型：这是系统触发，不是在和主人聊天；只输出要发的话；不调工具、不带标记。
+ */
+export function calendarChatPrompt(options = {}) {
+  const isMorning = options.kind === 'morning';
+  const clock = options.now instanceof Date && !Number.isNaN(options.now.getTime()) ? options.now : new Date();
+  const items = Array.isArray(options.items) ? options.items.filter((item) => item && typeof item === 'object') : [];
+  const nowTime = calendarPad2(clock.getHours()) + ':' + calendarPad2(clock.getMinutes());
+  const today = localDate(clock);
+  const weekday = CALENDAR_WEEKDAYS[clock.getDay()] ?? '';
+  const header = isMorning
+    ? '【早报】这是系统在早上自动触发的早报任务，不是在和主人聊天。今天是 ' + today + ' ' + weekday + '。'
+    : '【自动提醒】这是系统到点自动触发的提醒任务，不是在和主人聊天。现在是 ' + today + ' ' + weekday + ' ' + nowTime + '。';
+  const ask = isMorning
+    ? '请用大肥鱼的口吻，跟主人说说今天的安排：1~3 句，像早上刚醒跟主人说话那样自然，只提清单里的事，别编清单里没有的内容，也别像系统通知。'
+    : '请用大肥鱼的口吻，提醒主人下面清单里的事：只写 1 句自然的话，别像系统通知，别编清单里没有的内容。';
+  const lines = items.map(calendarPromptItemLine).filter(Boolean);
+  return (
+    header + '\n' +
+    ask + '\n' +
+    '只输出要发给主人的话，不要加「大肥鱼：」之类的称呼前缀，不要解释这是系统触发。\n' +
+    '不要调用任何工具（不要搜索、读写文件、运行命令、联网）。\n' +
+    '不要输出 [日历]/[日记]/[表情]/[说]/[Skip] 等任何标记。\n' +
+    '清单：\n' + (lines.length ? lines.join('\n') : '（空）')
   );
 }
 
@@ -506,6 +956,38 @@ export function shouldRecall(rate, random = Math.random) {
   return random() < Math.max(0, Math.min(0.2, Number(rate) || 0));
 }
 
+/** 客户端没开时插件只低频重连：2s → 3s → 5s，之后一直 5s 试一次，不刷日志。 */
+export function reconnectDelayMs(attempt) {
+  const steps = [2000, 3000, 5000];
+  const index = Math.max(0, Math.min(steps.length - 1, Math.floor(Number(attempt) || 0)));
+  return steps[index];
+}
+
+/**
+ * 客户端连上后要补写哪天的日记：今天已经过了写日记的点就补今天；
+ * 凌晨 5 点前（还没到当天写日记的点）补昨天；其余时间不补。
+ */
+export function diaryCatchUpDate(now = new Date(), hour = 22, minute = 30) {
+  const clock = new Date(now);
+  const h = Math.max(0, Math.min(23, Math.floor(Number(hour) || 0)));
+  const m = Math.max(0, Math.min(59, Math.floor(Number(minute) || 0)));
+  const passedToday = clock.getHours() > h || (clock.getHours() === h && clock.getMinutes() >= m);
+  if (passedToday) return localDate(clock);
+  if (clock.getHours() < 5) return localDate(clock, -1);
+  return '';
+}
+
+/**
+ * 主动开口的两个前提：客户端一直开着（onlineSince 之后），
+ * 并且从「客户端打开 / 最后一条用户消息」算起安静够久。
+ */
+export function proactiveIdleReady(now, onlineSince, lastUserAt, idleMs) {
+  const onlineAt = Number(onlineSince) || 0;
+  if (onlineAt <= 0) return false;
+  const last = Math.max(onlineAt, Number(lastUserAt) || 0);
+  return Number(now) - last >= Math.max(0, Number(idleMs) || 0);
+}
+
 /** 主动开口的当日额度。 */
 export function canSpeakProactively(state, now, options) {
   const maxPerDay = Math.max(0, Number(options.maxPerDay) || 0);
@@ -526,8 +1008,29 @@ export function apply(ctx, config = {}) {
   }
 }
 
-function start(ctx, config = {}) {
+export function start(ctx, config = {}) {
   const api = String(config.api ?? 'http://127.0.0.1:47802').replace(/\/$/, '');
+  /** 停止标记：stop() 之后 SSE 重连、自动 turn、日历队列都收手（测试 / 重载用） */
+  let stopped = false;
+  const stopController = new AbortController();
+  let resolveStreamDone;
+  const streamDone = new Promise((resolve) => {
+    resolveStreamDone = resolve;
+  });
+  /** 等一会儿，但 stop() 时立刻醒（重连退避别拖住测试结束） */
+  function pause(ms) {
+    if (stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer = null;
+      const finish = () => {
+        if (timer) clearTimeout(timer);
+        stopController.signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      timer = setTimeout(finish, Math.max(0, Number(ms) || 0));
+      stopController.signal.addEventListener('abort', finish, { once: true });
+    });
+  }
   // 主机生成的令牌：插件和界面读同一个文件
   function readApiToken() {
     try {
@@ -563,6 +1066,21 @@ function start(ctx, config = {}) {
   const diaryMinute = Math.min(59, Math.max(0, Number(config.diaryMinute ?? 30)));
   /** 日记写完之后通知界面刷新用 */
   let diaryTimer = null;
+  /** 客户端连上后等这么久再补写日记：刚打开就关掉的话不花 token。 */
+  const diaryCatchUpDelayMs = Math.max(0, Number(config.diaryCatchUpDelayMs ?? 15000));
+  /** 主动开口的检查间隔（默认 5 分钟） */
+  const proactiveCheckMs = Math.max(1000, Number(config.proactiveCheckMs ?? 5 * 60000));
+  /** 客户端（鲸聊桌面端）开着，插件才工作；没开时只低频重连、等它启动。 */
+  let hostOnline = false;
+  let onlineSince = 0;
+  let streamFailures = 0;
+  let offlineLogged = false;
+  /** 自动补写日记今天试过没有：同一天不重复自动试，省 token */
+  const autoDiaryTried = new Set();
+  let diaryWriting = false;
+  let diaryCatchUpTimer = null;
+  /** 正在进行的自动生成（主动开口 / 日记）：客户端一关就取消，别继续烧 token */
+  const autoTurns = new Map(); // key -> { controller, sessionId }
   // 发言格式：一轮最多几条、单条最多几个字、条与条之间隔多久
   const maxBubbles = Number(config.maxBubbles ?? 3);
   const maxChars = Number(config.maxChars ?? 30);
@@ -584,6 +1102,14 @@ function start(ctx, config = {}) {
   const lastUserAt = new Map();
   const showReasoning = config.showReasoning !== false;
   const turnTimeoutMs = Number(config.turnTimeoutMs ?? 120000);
+  // 到点提醒 / 早报调模型的超时：默认 25 秒、最多 30 秒；测试可以把 calendarTurnTimeoutMs 调小
+  const calendarTurnTimeoutRaw = Number(config.calendarTurnTimeoutMs ?? 25000);
+  const calendarTurnTimeoutMs = Math.max(
+    100,
+    Math.min(Number.isFinite(calendarTurnTimeoutRaw) ? calendarTurnTimeoutRaw : 25000, 30000),
+  );
+  // 主人消息撞上日历自动提醒时最多等多久（生产 8 秒；随 turn 超时等比例缩短，方便测试）
+  const calendarUserWaitMs = Math.min(8000, Math.max(100, Math.floor(calendarTurnTimeoutMs / 2)));
   // 语音：edge-tts（默认晓晓），失败退回系统 SAPI
   const voiceName = String(config.voiceName ?? 'zh-CN-XiaoxiaoNeural');
   const edgeTtsPython = String(config.edgeTtsPython ?? DEFAULT_PYTHON);
@@ -659,6 +1185,7 @@ function start(ctx, config = {}) {
   /** 把声音插件里的音色列表报给主机：桌面「本对话设置」的下拉框只列真的装了的音色（模型不上传） */
   let lastVoiceOptions = '';
   async function pushVoiceOptions() {
+    if (!hostOnline) return;
     const tool = getVoiceTool();
     if (!tool?.execute) return;
     try {
@@ -690,10 +1217,103 @@ function start(ctx, config = {}) {
     }
   }
 
+  /** 客户端连上：恢复自动行为（音色上报、补写日记、主动开口都基于 hostOnline）。 */
+  function goOnline() {
+    if (hostOnline) return;
+    hostOnline = true;
+    onlineSince = Date.now();
+    streamFailures = 0;
+    offlineLogged = false;
+    lastVoiceOptions = '';
+    logLine('客户端已连接（鲸聊已打开），插件开始工作');
+    void pushVoiceOptions();
+    scheduleDiaryCatchUp();
+  }
+
+  /** 客户端断开 / 没开：进入休眠，取消正在自动生成的内容。 */
+  function goOffline(reason = '') {
+    if (!hostOnline) return;
+    hostOnline = false;
+    onlineSince = 0;
+    if (diaryCatchUpTimer) {
+      clearTimeout(diaryCatchUpTimer);
+      diaryCatchUpTimer = null;
+    }
+    logLine('客户端已关闭（' + (reason || '事件流断开') + '），插件休眠：不主动开口、不写日记，只等重连');
+    offlineLogged = true;
+    // 离线时还没处理的日历提醒直接丢掉（主机 45 秒兜底会发固定文案）
+    calendarQueue.length = 0;
+    cancelAutonomous();
+  }
+
+  /** 取消 DSH 里还在跑的自动 turn（模型生成会继续烧 token）。 */
+  function cancelSession(sessionId) {
+    if (!sessionId) return;
+    try {
+      const pending = ctx.sessionController?.cancel?.({ sessionId });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {
+      // 没有 cancel 就算了
+    }
+  }
+
+  /** 客户端关了：正在写的日记 / 主动开口立刻取消。 */
+  function cancelAutonomous() {
+    for (const [key, item] of [...autoTurns]) {
+      try {
+        item.controller?.abort?.(new Error('客户端已关闭'));
+      } catch {
+        // 取消失败也继续
+      }
+      cancelSession(item.sessionId);
+      autoTurns.delete(key);
+    }
+  }
+
+  function trackAuto(key, controller) {
+    autoTurns.set(key, { controller, sessionId: '' });
+  }
+
+  function bindAutoSession(key, sessionId) {
+    const item = autoTurns.get(key);
+    if (item) item.sessionId = sessionId;
+  }
+
+  function untrackAuto(key) {
+    autoTurns.delete(key);
+  }
+
+  /** 打一次 /health 确认客户端真的还在；自动任务开跑前多一道保险，避免刚关掉还在烧 token。 */
+  async function hostAlive() {
+    if (!hostOnline) return false;
+    try {
+      const response = await apiFetch(api + '/health');
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
   const sessions = new Map(); // chatId -> sessionId
   const seqs = new Map(); // chatId -> 已处理到的 seq
   const seen = new Map(); // messageId -> 处理时间，防重复
   const turns = new Map(); // sessionId -> { text, done }
+  /** 日历到点 / 早报：SSE 事件串行队列、batchId 去重（最近 50 个）、正在跑的自动 turn */
+  const calendarQueue = [];
+  let calendarQueueRunning = false;
+  const calendarSeen = new Set();
+  const calendarSeenOrder = [];
+  const calendarTurns = new Map(); // chatId -> { controller, sessionId, preempted, preempt, done }
+  /** 主人消息处理中（按 chatId 计数）：日历自动提醒撞上就回退固定文案，不抢 turns 的 bucket */
+  const chatBusy = new Map();
+  function markChatBusy(chatId) {
+    chatBusy.set(chatId, (chatBusy.get(chatId) ?? 0) + 1);
+  }
+  function unmarkChatBusy(chatId) {
+    const next = (chatBusy.get(chatId) ?? 0) - 1;
+    if (next > 0) chatBusy.set(chatId, next);
+    else chatBusy.delete(chatId);
+  }
   /** 上一轮没发出去的表情包名字：下一轮提醒模型别再点它 */
   let lastStickerFailure = '';
   /** 每个会话上一次已经回过的收尾语（晚安/拜拜…），用来屏蔽来回复读 */
@@ -1320,21 +1940,22 @@ function start(ctx, config = {}) {
     }
   }
 
-  /** 读某一天的日记（两个人的都在里面）。 */
+  /** 读某一天的日记（两个人的都在里面）；读不到返回 null（客户端可能关了）。 */
   async function fetchDiaries(date) {
     try {
       const response = await apiFetch(api + '/diaries?date=' + encodeURIComponent(date));
-      if (!response.ok) return [];
+      if (!response.ok) return null;
       const data = await response.json();
       return Array.isArray(data?.diaries) ? data.diaries : [];
     } catch {
-      return [];
+      return null;
     }
   }
 
-  /** 某天写过没有（只算大肥鱼写的）：写过就不再自动补。 */
+  /** 某天写过没有（只算大肥鱼写的）：写过就不再自动补；读不到返回 null。 */
   async function hasDiaryOn(date = localDate()) {
     const list = await fetchDiaries(date);
+    if (list === null) return null;
     return list.some((item) => item.author !== 'pc');
   }
 
@@ -1368,7 +1989,7 @@ function start(ctx, config = {}) {
     if (dates.length === 0) return '';
     const found = [];
     for (const date of dates.slice(0, 3)) {
-      for (const diary of await fetchDiaries(date)) {
+      for (const diary of (await fetchDiaries(date)) ?? []) {
         if (diary?.text) found.push(diary);
       }
     }
@@ -1427,20 +2048,63 @@ function start(ctx, config = {}) {
     }
   }
 
-  /** 让模型写某天的日记（默认今天；这天写过就不再写）。 */
-  async function writeDiaryNow(targetDate = localDate()) {
+  /**
+   * 让模型写某天的日记（默认今天；这天写过就不再写）。
+   * 只在客户端开着时做；客户端关了就取消，模型不会再被叫起来生成。
+   */
+  async function writeDiaryNow(targetDate = localDate(), options = {}) {
+    const auto = options?.auto === true;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(String(targetDate)) ? String(targetDate) : localDate();
-    if (await hasDiaryOn(date)) return false;
-    const chat =
-      chatMeta.get('ai:default') ??
-      [...chatMeta.values()].find((item) => item && item.kind === 'ai') ??
-      { id: 'ai:default', kind: 'ai', title: '大肥鱼' };
-    const sessionId = await ensureSession(chat);
-    const excerpt = await diaryChatExcerpt(chat.id, date);
-    const bucket = { text: '', done: false };
-    turns.set(sessionId, bucket);
-    const isToday = date === localDate();
+    if (auto && autoDiaryTried.has(date)) return false;
+    if (!hostOnline) {
+      logLine('客户端没开，跳过写日记：' + date);
+      return false;
+    }
+    if (diaryWriting) return false;
+    // 日历自动提醒正在生成：先等它结束（最多等到 turn 超时），别互相抢 turns 的 bucket；
+    // 还占着就先不写，免得两边的回复串台
+    if (calendarTurns.size > 0) {
+      const waiting = [...calendarTurns.values()].map((entry) => entry.done);
+      await Promise.race([Promise.all(waiting), sleep(calendarTurnTimeoutMs)]);
+      if (calendarTurns.size > 0 || !hostOnline || stopped) {
+        logLine('日历提醒还在跑，这次先不写日记：' + date);
+        return false;
+      }
+    }
+    diaryWriting = true;
+    const controller = new AbortController();
+    const autoKey = 'diary';
+    trackAuto(autoKey, controller);
+    let sessionId = '';
     try {
+      const wrote = await hasDiaryOn(date);
+      if (wrote === null) {
+        logLine('读不到日记本（客户端可能关了），跳过写日记：' + date);
+        return false;
+      }
+      if (wrote) return false;
+      if (!hostOnline || controller.signal.aborted) {
+        logLine('客户端已关闭，取消写日记：' + date);
+        return false;
+      }
+      const chat =
+        chatMeta.get('ai:default') ??
+        [...chatMeta.values()].find((item) => item && item.kind === 'ai') ??
+        { id: 'ai:default', kind: 'ai', title: '大肥鱼' };
+      // 新建会话时把人设带上：否则日记会被当成一个没头没尾的代码任务，模型还可能去翻文件
+      const created = !sessions.has(chat.id);
+      const basePersona = created ? (await fetchPersona()) || config.persona || DEFAULT_PERSONA : '';
+      const excerpt = await diaryChatExcerpt(chat.id, date);
+      if (!hostOnline || controller.signal.aborted || !(await hostAlive())) {
+        logLine('客户端已关闭，取消写日记：' + date);
+        return false;
+      }
+      if (auto) autoDiaryTried.add(date);
+      sessionId = await ensureSession(chat);
+      bindAutoSession(autoKey, sessionId);
+      const bucket = { text: '', done: false };
+      turns.set(sessionId, bucket);
+      const isToday = date === localDate();
       await ctx.sessionController.prompt(
         {
           requestId: 'diary-' + Date.now().toString(36),
@@ -1450,6 +2114,10 @@ function start(ctx, config = {}) {
             {
               type: 'text',
               text:
+                (created && basePersona ? basePersona + '\n\n' : '') +
+                '【自动写日记】这是插件在后台自动触发的日记任务，不是和主人聊天。\n' +
+                '直接写日记，不要调用任何工具（不要搜索、读取或写入文件、不要运行命令、不要访问网络），不要查资料；\n' +
+                '只根据已有对话和下面给出的聊天记录写。下面没有聊天记录，就写今天很安静、没怎么聊天的心情，不要自己去找记录，也别编具体事件。\n' +
                 '写' + (isToday ? '今天' : date) + '的日记。\n' +
                 '第一行只写心情标记，比如 [心情:开心]（只能从 开心/平静/想你/累/困/难过/生气/兴奋 里挑一个最贴的）。\n' +
                 '第二行开始写正文：第一人称，60~120 字，写' + (isToday ? '今天' : '那天') +
@@ -1461,10 +2129,23 @@ function start(ctx, config = {}) {
           ],
           clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         },
-        new AbortController().signal,
+        controller.signal,
       );
       const deadline = Date.now() + turnTimeoutMs;
-      while (!bucket.done && Date.now() < deadline) await sleep(200);
+      while (!bucket.done && Date.now() < deadline) {
+        if (controller.signal.aborted || !hostOnline) break;
+        await sleep(200);
+      }
+      if (controller.signal.aborted || !hostOnline) {
+        logLine('写日记已取消（客户端关闭）：' + date);
+        return false;
+      }
+      if (!bucket.done) {
+        // 插件已经不等了，DSH 里这一轮还在跑：取消掉，别让模型继续生成
+        cancelSession(sessionId);
+        logLine('写日记超时（' + Math.round(turnTimeoutMs / 1000) + ' 秒），已取消模型生成');
+        return false;
+      }
       const raw = String(bucket.text ?? '').trim();
       if (!raw) {
         logLine('日记没写出来：模型没有返回文本');
@@ -1474,18 +2155,29 @@ function start(ctx, config = {}) {
       const directive = parseDiaryDirective(raw);
       const bodyText = directive ? directive.body : raw;
       const withMood = extractDiaryMood(bodyText);
+      if (!hostOnline || controller.signal.aborted) {
+        logLine('写日记已取消（客户端关闭）：' + date);
+        return false;
+      }
       const withMedia = await diaryMediaFrom(withMood.text);
+      if (!hostOnline || controller.signal.aborted) {
+        logLine('写日记已取消（客户端关闭）：' + date);
+        return false;
+      }
       const cleaned = formatOutgoing(withMedia.text, { maxBubbles: 8, maxChars: 200 }).join('\n');
       return Boolean(await postDiary(date, cleaned, withMedia.media, withMood.mood));
     } catch (error) {
-      logLine('写日记失败：' + String(error));
+      if (controller.signal.aborted || !hostOnline) logLine('写日记已取消（客户端关闭）：' + date);
+      else logLine('写日记失败：' + String(error));
       return false;
     } finally {
-      turns.delete(sessionId);
+      untrackAuto(autoKey);
+      diaryWriting = false;
+      if (sessionId) turns.delete(sessionId);
     }
   }
 
-  /** 每天到点写一篇；启动时如果已经过点又没写，补一篇。 */
+  /** 每天到点写一篇；客户端没开时到点也跳过，等连上后再看要不要补。 */
   function scheduleDiary() {
     if (diaryTimer) clearTimeout(diaryTimer);
     const now = new Date();
@@ -1494,7 +2186,7 @@ function start(ctx, config = {}) {
     const delay = next.getTime() - now.getTime();
     diaryTimer = setTimeout(async () => {
       try {
-        await writeDiaryNow();
+        await writeDiaryNow(undefined, { auto: true });
       } catch (error) {
         logLine('定时写日记失败：' + String(error));
       } finally {
@@ -1503,6 +2195,24 @@ function start(ctx, config = {}) {
     }, delay);
     if (typeof diaryTimer.unref === 'function') diaryTimer.unref();
     logLine('下次写日记：' + next.toLocaleString());
+  }
+
+  /** 客户端连上后稍等一会儿再补写：刚打开就关掉的话不花 token。 */
+  function scheduleDiaryCatchUp() {
+    if (diaryCatchUpTimer) clearTimeout(diaryCatchUpTimer);
+    diaryCatchUpTimer = null;
+    const date = diaryCatchUpDate(new Date(), diaryHour, diaryMinute);
+    if (!date) return;
+    diaryCatchUpTimer = setTimeout(async () => {
+      diaryCatchUpTimer = null;
+      if (!hostOnline) return;
+      try {
+        await writeDiaryNow(date, { auto: true });
+      } catch (error) {
+        logLine('补写日记失败：' + String(error));
+      }
+    }, diaryCatchUpDelayMs);
+    if (typeof diaryCatchUpTimer.unref === 'function') diaryCatchUpTimer.unref();
   }
 
   // 主机上存的人格优先：设置页改完马上生效，不用动 yml
@@ -1518,9 +2228,333 @@ function start(ctx, config = {}) {
     }
   }
 
+  /* ---------------- 日历：聊天创建 / 查询 / 到点提醒 / 早报 ---------------- */
+
+  /** 把模型给的日历指令逐条 POST /calendar（author=dsh）；失败只记日志，不抛。 */
+  async function applyCalendarDirectives(directives) {
+    let saved = 0;
+    for (const directive of directives) {
+      const body = {
+        kind: directive.kind,
+        title: directive.title,
+        date: directive.date ?? null,
+        startTime: directive.startTime ?? null,
+        endTime: directive.endTime ?? null,
+        remindBefore: directive.remindBefore,
+        repeat: directive.repeat,
+        author: 'dsh',
+      };
+      try {
+        await json('/calendar', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        saved += 1;
+        logLine('记下日历：' + directive.kind + ' ' + directive.title.slice(0, 30) + ' ' + (directive.date ?? '无日期'));
+      } catch (error) {
+        logLine('日历指令落库失败（' + directive.kind + ' ' + directive.title.slice(0, 20) + '）：' + String(error));
+      }
+    }
+    return { saved, failed: directives.length - saved };
+  }
+
+  /** 接下来 7 天（今天起）+ 无日期待办：给模型回答「接下来有什么安排」用；读不到返回 null。 */
+  async function fetchUpcomingCalendar(now = new Date()) {
+    try {
+      const from = localDate(now);
+      const to = localDate(now, 6);
+      const response = await apiFetch(
+        api + '/calendar?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to),
+      );
+      if (!response.ok) return null;
+      const data = await response.json();
+      return {
+        items: Array.isArray(data?.items) ? data.items : [],
+        undated: Array.isArray(data?.undated) ? data.undated : [],
+      };
+    } catch (error) {
+      logLine('读日历失败：' + String(error));
+      return null;
+    }
+  }
+
+  /**
+   * 日历自动提醒现在能不能开跑：主人在发消息 / 已有别的日历 turn / 会话正忙 / 正在写日记都不行。
+   * selfEntry 传自己登记的那条（登记后再复查时别把自己当「别的日历 turn」）。
+   */
+  function calendarBusyReason(chatId, selfEntry = null) {
+    if ((chatBusy.get(chatId) ?? 0) > 0) return '主人消息正在处理';
+    const active = calendarTurns.get(chatId);
+    if (active && active !== selfEntry) return '另一个日历自动提醒在跑';
+    const sessionId = sessions.get(chatId);
+    if (sessionId && turns.has(sessionId)) return '会话正在生成回复';
+    if (diaryWriting) return '正在写日记';
+    return '';
+  }
+
+  /**
+   * 主人消息要进模型前：如果这个会话正有日历自动提醒在生成，先等它结束（最多 8 秒）。
+   * 等太久就取消自动 turn，让它回退固定文案，然后主人消息先走——两边不会抢 turns 的 bucket。
+   */
+  async function waitForCalendarTurn(chatId) {
+    const active = calendarTurns.get(chatId);
+    if (!active) return;
+    logLine('日历自动提醒正在生成，等它结束再回主人消息：' + chatId);
+    const finished = await Promise.race([
+      active.done.then(() => true),
+      sleep(calendarUserWaitMs).then(() => false),
+    ]);
+    if (finished) return;
+    logLine('等日历自动提醒 ' + calendarUserWaitMs + 'ms 还没结束，取消它，主人消息先走：' + chatId);
+    try {
+      active.preempt?.();
+    } catch {
+      // 取消失败也继续让主人消息走
+    }
+    // 等它把固定文案发完、清掉 bucket；最多再等 3 秒
+    await Promise.race([active.done, sleep(3000)]);
+  }
+
+  /** SSE 收到 calendar-chat：放进串行队列，不阻塞消息流；同一时刻只跑一个日历自动 turn。 */
+  function enqueueCalendarChat(data) {
+    if (stopped) return;
+    calendarQueue.push(data);
+    void drainCalendarQueue();
+  }
+
+  async function drainCalendarQueue() {
+    if (calendarQueueRunning) return;
+    calendarQueueRunning = true;
+    try {
+      while (calendarQueue.length > 0 && !stopped) {
+        const data = calendarQueue.shift();
+        try {
+          await handleCalendarChat(data);
+        } catch (error) {
+          logLine('日历提醒处理异常：' + String(error));
+        }
+      }
+    } finally {
+      calendarQueueRunning = false;
+    }
+  }
+
+  /**
+   * 到点提醒 / 早报：主机发 calendar-chat → 先 claim 取消 45 秒兜底 → 用同一个 AI 会话生成一句自然的话；
+   * 忙 / 超时 / 空 / 异常 → 回退 host 给的 fixedText（插件不另拼一套文案）。
+   */
+  async function handleCalendarChat(data) {
+    if (!data || typeof data !== 'object') return;
+    const batchId = typeof data.batchId === 'string' ? data.batchId.trim() : '';
+    const kind = data.kind === 'morning' ? 'morning' : data.kind === 'due' ? 'due' : '';
+    const chatId = typeof data.chatId === 'string' ? data.chatId.trim() : '';
+    const items = Array.isArray(data.items) ? data.items.filter((item) => item && typeof item === 'object') : [];
+    const fixedText = typeof data.fixedText === 'string' ? data.fixedText.trim() : '';
+    if (!batchId || !kind || !chatId || items.length === 0 || !fixedText) {
+      logLine('日历提醒事件不完整，忽略：' + JSON.stringify(data).slice(0, 160));
+      return;
+    }
+    // 同一批只处理一次（SSE 重连 / 主机重发）；保留最近 50 个
+    if (calendarSeen.has(batchId)) {
+      logLine('日历提醒重复事件，忽略：' + batchId);
+      return;
+    }
+    calendarSeen.add(batchId);
+    calendarSeenOrder.push(batchId);
+    while (calendarSeenOrder.length > 50) calendarSeen.delete(calendarSeenOrder.shift());
+    if (!hostOnline || stopped) {
+      logLine('客户端没开，忽略日历提醒：' + batchId);
+      return;
+    }
+    const startedAt = Date.now();
+    const elapsed = () => Date.now() - startedAt;
+    let aiAttempted = false;
+    const fallback = async (reason) => {
+      if (!hostOnline || stopped) {
+        logLine('日历提醒不回退固定文案（客户端已关闭）：' + batchId + ' ' + reason);
+        return;
+      }
+      try {
+        await replyText(chatId, fixedText);
+        logLine(
+          '日历提醒' + (aiAttempted ? ' AI 失败' : '') + '回退固定文案（' + reason + '，' + elapsed() + 'ms）batch=' + batchId,
+        );
+      } catch (error) {
+        logLine('日历提醒回退固定文案失败（' + reason + '）：' + String(error) + ' batch=' + batchId);
+      }
+    };
+
+    const chat = chatMeta.get(chatId);
+    if (!chat || chat.kind !== 'ai') {
+      logLine('日历提醒目标不是 AI 会话（' + chatId + '），直接发固定文案：' + batchId);
+      await fallback('非 AI 会话');
+      return;
+    }
+
+    // 先 claim：主机收到后取消 45 秒兜底；claim 失败也继续尝试 AI
+    try {
+      const claimed = await json('/calendar/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ batchId }),
+      });
+      if (claimed && claimed.claimed === false) logLine('日历提醒 claim 没命中（主机可能已兜底）：' + batchId);
+    } catch (error) {
+      logLine('日历提醒 claim 失败，继续尝试 AI：' + String(error) + ' batch=' + batchId);
+    }
+    if (!hostOnline || stopped) return;
+
+    // 会话正忙：不能覆盖 turns 里的 bucket；直接回退固定文案
+    const busy = calendarBusyReason(chatId);
+    if (busy) {
+      logLine('日历提醒会话正忙（' + busy + '），回退固定文案：' + batchId);
+      await fallback('会话忙：' + busy);
+      return;
+    }
+
+    // 登记「日历自动 turn 进行中」：主人消息会等它结束，超时则 preempt（abort + cancelSession），让它回退固定文案
+    const autoKey = 'calendar:' + batchId;
+    const controller = new AbortController();
+    const entry = { controller, sessionId: '', preempted: false, preempt: () => {}, done: null };
+    let releaseDone;
+    entry.done = new Promise((resolve) => {
+      releaseDone = resolve;
+    });
+    entry.preempt = () => {
+      entry.preempted = true;
+      try {
+        controller.abort(new Error('主人消息优先'));
+      } catch {
+        // 已经停了
+      }
+      cancelSession(entry.sessionId);
+    };
+    calendarTurns.set(chatId, entry);
+    trackAuto(autoKey, controller);
+
+    let sessionId = '';
+    let bucket = null;
+    let promptStarted = false;
+    let promptError = null;
+    let failure = '';
+    let aiText = '';
+    const cancelReason = () => {
+      if (entry.preempted) return '主人消息优先，取消自动生成';
+      if (stopped) return '插件停止';
+      return '客户端已关闭';
+    };
+    try {
+      const created = !sessions.has(chatId);
+      const persona = created ? (await fetchPersona()) || config.persona || DEFAULT_PERSONA : '';
+      if (controller.signal.aborted || stopped || !hostOnline) {
+        failure = cancelReason();
+      } else {
+        const busyMid = calendarBusyReason(chatId, entry);
+        if (busyMid) {
+          failure = '会话忙：' + busyMid;
+        } else {
+          sessionId = await ensureSession(chat);
+          entry.sessionId = sessionId;
+          bindAutoSession(autoKey, sessionId);
+          if (controller.signal.aborted || stopped || !hostOnline) {
+            failure = cancelReason();
+          } else {
+            const busyAfter = calendarBusyReason(chatId, entry);
+            if (busyAfter) {
+              failure = '会话忙：' + busyAfter;
+            } else {
+              bucket = { text: '', done: false };
+              turns.set(sessionId, bucket);
+              const promptText =
+                (created && persona ? persona + '\n\n' : '') +
+                calendarChatPrompt({ kind, items, now: new Date() });
+              promptStarted = true;
+              aiAttempted = true;
+              // 不 await prompt：模型卡住时也要按超时取消 + 回退固定文案
+              void Promise.resolve()
+                .then(() =>
+                  ctx.sessionController.prompt(
+                    {
+                      requestId: 'calendar-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000),
+                      sessionId,
+                      mode: 'queue',
+                      content: [{ type: 'text', text: promptText }],
+                      clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                    },
+                    controller.signal,
+                  ),
+                )
+                .catch((error) => {
+                  promptError = error;
+                });
+              const deadline = Date.now() + calendarTurnTimeoutMs;
+              while (!bucket.done && !promptError && Date.now() < deadline) {
+                if (controller.signal.aborted || stopped || !hostOnline) break;
+                await sleep(Math.min(100, Math.max(20, deadline - Date.now())));
+              }
+              if (controller.signal.aborted || stopped || !hostOnline) {
+                failure = cancelReason();
+              } else if (promptError) {
+                failure = '模型调用异常：' + String(promptError).slice(0, 120);
+              } else if (!bucket.done) {
+                failure = '超时（' + calendarTurnTimeoutMs + 'ms）';
+              } else {
+                const raw = String(bucket.text ?? '').trim();
+                if (!raw) {
+                  failure = '模型没有返回文本';
+                } else {
+                  const cleaned = cleanCalendarReply(raw);
+                  if (!cleaned) failure = '清理后没有可发送的内容';
+                  else aiText = cleaned;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (aiText) {
+        if (controller.signal.aborted || stopped || !hostOnline) {
+          // 刚好在发送前被主人消息抢占 / 客户端关闭
+          if (promptStarted) cancelSession(sessionId);
+          await fallback(cancelReason());
+        } else {
+          try {
+            await replyText(chatId, aiText);
+            logLine('日历提醒 AI 成功（' + elapsed() + 'ms）batch=' + batchId + ' kind=' + kind);
+          } catch (error) {
+            logLine('日历提醒 AI 发送失败：' + String(error) + ' batch=' + batchId);
+            await fallback('AI 发送失败');
+          }
+        }
+      } else {
+        if (promptStarted) cancelSession(sessionId);
+        await fallback(failure || '未知原因');
+      }
+    } catch (error) {
+      if (promptStarted) cancelSession(sessionId);
+      if (!hostOnline || stopped) {
+        logLine('日历提醒已取消（客户端关闭）：' + batchId + ' ' + String(error).slice(0, 120));
+      } else {
+        logLine('日历提醒生成异常：' + String(error) + ' batch=' + batchId);
+        await fallback('异常：' + String(error).slice(0, 100));
+      }
+    } finally {
+      if (bucket && sessionId && turns.get(sessionId) === bucket) turns.delete(sessionId);
+      untrackAuto(autoKey);
+      if (calendarTurns.get(chatId) === entry) calendarTurns.delete(chatId);
+      releaseDone();
+    }
+  }
+
   async function handle(chat, message, extra = {}) {
     const content = message?.payload?.text;
     if (!content) return;
+    if (extra.signal?.aborted || (extra.autoKey && !hostOnline)) {
+      if (extra.autoKey) logLine('客户端已关闭，取消自动发言：' + chat.id);
+      return;
+    }
     if (await handleCommand(chat.id, content)) return;
 
     // 对方重复同一句收尾：上一句已经回过，这次不再回（晚安→晚安→晚安 的循环断在这里）
@@ -1556,9 +2590,25 @@ function start(ctx, config = {}) {
     const diaryRule = diaryRuleLine();
     // 对方提到某一天，就把那天的日记一起给模型
     const diaryLine = await diaryContext(content);
+    // 主人这句话像在说日历（记提醒/日程/任务，或问接下来的安排）才注入规则 + 清单，省 token；
+    // 主动开口 / 自动任务不是主人的请求，不注入
+    const wantsCalendar = !extra.autoKey && calendarIntent(content);
+    const calendarRule = wantsCalendar ? calendarRuleLine() : '';
+    let calendarList = '';
+    if (wantsCalendar) {
+      const upcoming = await fetchUpcomingCalendar();
+      if (upcoming) calendarList = calendarContextBlock([...upcoming.items, ...upcoming.undated]);
+      else logLine('读不到日历（主机可能还没升级），这轮只注入日历规则');
+    }
     const failureLine = stickerFailureLine(lastStickerFailure);
     lastStickerFailure = '';
+    // 主动开口这类自动生成：发 prompt 前再确认一次客户端还在，别对着一台已经关掉的鲸聊烧 token
+    if (extra.autoKey && (extra.signal?.aborted || !hostOnline || !(await hostAlive()))) {
+      logLine('客户端已关闭，取消自动发言：' + chat.id);
+      return;
+    }
     const sessionId = await ensureSession(chat);
+    if (extra.autoKey) bindAutoSession(extra.autoKey, sessionId);
     const bucket = { text: '', done: false };
     turns.set(sessionId, bucket);
     try {
@@ -1579,6 +2629,8 @@ function start(ctx, config = {}) {
                 (voiceLine ? voiceLine + '\n' : '') +
                 (diaryRule ? diaryRule + '\n' : '') +
                 (diaryLine ? diaryLine + '\n\n' : '') +
+                (calendarRule ? calendarRule + '\n' : '') +
+                (calendarList ? calendarList + '\n\n' : '') +
                 (stickerLine ? stickerLine + '\n' : '') +
                 (extra?.voice
                   ? '（主人发来 ' + extra.voice.seconds + ' 秒的语音，下面是机器转写，可能有个别字听错）\n'
@@ -1589,17 +2641,52 @@ function start(ctx, config = {}) {
           ],
           clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         },
-        new AbortController().signal,
+        extra.signal ?? new AbortController().signal,
       );
       // prompt 正常是整轮结束才返回，这里再兜一会儿
       const deadline = Date.now() + turnTimeoutMs;
-      while (!bucket.done && Date.now() < deadline) await sleep(200);
+      while (!bucket.done && Date.now() < deadline) {
+        if (extra.signal?.aborted || (extra.autoKey && !hostOnline)) break;
+        await sleep(200);
+      }
+      if (extra.signal?.aborted || (extra.autoKey && !hostOnline)) {
+        logLine('自动发言已取消（客户端关闭）：' + chat.id);
+        return;
+      }
+      if (!bucket.done && extra.autoKey) {
+        cancelSession(sessionId);
+        logLine('自动发言超时（' + Math.round(turnTimeoutMs / 1000) + ' 秒），已取消生成：' + chat.id);
+        return;
+      }
       if (!bucket.text.trim()) {
         logLine('这一轮没有收到文本：' + sessionId);
         return;
       }
-      // 模型自己写日记（随时都能写）：正文按日期存进日记本，不当聊天消息发出去
-      const diary = parseDiaryDirective(bucket.text);
+      // 先处理日历指令：落库、把指令行从文本里去掉，再继续日记 / 普通聊天；指令原文绝不发到聊天里
+      let modelText = bucket.text;
+      let calendarSaved = 0;
+      const calendarParsed = parseCalendarDirectives(modelText);
+      // 没有合法指令但清理后文本变了 = 模型写了日历指令但格式不对；同样不能把原文发进聊天
+      const calendarMalformed =
+        calendarParsed.directives.length === 0 && calendarParsed.cleaned !== modelText.trim();
+      if (calendarMalformed) {
+        logLine('日历指令格式都不合法，没有可落库的：' + modelText.slice(0, 80));
+        await reply(chat.id, '日历没记上，等会儿再试一次？');
+        return;
+      }
+      if (calendarParsed.directives.length > 0) {
+        const applied = await applyCalendarDirectives(calendarParsed.directives);
+        if (applied.saved === 0) {
+          logLine('日历指令全部失败：' + calendarParsed.directives.length + ' 条');
+          await reply(chat.id, '日历没记上，等会儿再试一次？');
+          return;
+        }
+        calendarSaved = applied.saved;
+        modelText = calendarParsed.cleaned;
+      }
+      // 模型自己写日记（随时都能写）：正文按日期存进日记本，不当聊天消息发出去；
+      // 与日历共存时，用去掉了日历指令的文本继续走日记流程
+      const diary = parseDiaryDirective(modelText);
       if (diary) {
         const before = diary.before;
         if (diary.body) {
@@ -1609,16 +2696,29 @@ function start(ctx, config = {}) {
           const date = diary.date || localDate();
           await postDiary(date, cleaned, withMedia.media, withMood.mood);
           if (before) await reply(chat.id, before);
+          else if (calendarSaved > 0) await reply(chat.id, '记下了');
+          return;
+        }
+      }
+      // 记了日历但模型没写别的话（只写了指令 / 只写了 [Skip] / 只剩发不出去的标记）：补一句确认
+      if (calendarSaved > 0) {
+        const preview = planOutgoing(modelText);
+        const speakable =
+          preview.parts.some((part) => part.kind === 'sticker' || String(part.text ?? '').trim()) ||
+          preview.voice.length > 0 ||
+          preview.image.length > 0;
+        if (shouldSkipReply(modelText) || !speakable) {
+          await reply(chat.id, '记下了');
           return;
         }
       }
       // 模型决定这轮不说话：什么都不发
-      if (shouldSkipReply(bucket.text)) {
+      if (shouldSkipReply(modelText)) {
         logLine('这一轮跳过不回复：[Skip]');
         return;
       }
       // 文字和表情包按模型写的顺序发：写在句首就先发，句尾就后发，中间就夹在两条之间
-      const plan = planOutgoing(bucket.text);
+      const plan = planOutgoing(modelText);
       // 文字段和表情包段交替发；段与段之间留一点打字时间
       let sentAny = false;
       for (const part of plan.parts) {
@@ -1682,6 +2782,7 @@ function start(ctx, config = {}) {
       }
     } finally {
       turns.delete(sessionId);
+      if (extra.autoKey) untrackAuto(extra.autoKey);
     }
   }
 
@@ -1690,7 +2791,7 @@ function start(ctx, config = {}) {
     const response = await apiFetch(api + '/plugin/hello', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.1.0' }),
+      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.3.0' }),
     });
     if (!response.ok) throw new Error('hello ' + response.status);
     return response.json();
@@ -2046,12 +3147,18 @@ function start(ctx, config = {}) {
             await replyText(chat.id, '没听清，你再说一遍？').catch(() => undefined);
             return;
           }
-          if (await humanPause(chat)) return;
-          await handle(
-            chat,
-            { ...message, type: 'text', payload: { ...payload, text: spoken } },
-            { voice: { seconds, name } },
-          );
+          markChatBusy(chat.id);
+          try {
+            await waitForCalendarTurn(chat.id);
+            if (await humanPause(chat)) return;
+            await handle(
+              chat,
+              { ...message, type: 'text', payload: { ...payload, text: spoken } },
+              { voice: { seconds, name } },
+            );
+          } finally {
+            unmarkChatBusy(chat.id);
+          }
           return;
         }
 
@@ -2080,33 +3187,40 @@ function start(ctx, config = {}) {
       logLine('收到 ' + chat.id + ' seq=' + message.seq + ' ' + text.slice(0, 40));
       lastUserAt.set(chat.id, Date.now());
 
-      // 指令永远立即执行，不做拟人化处理
-      if (!text.startsWith('/')) {
-        if (await humanPause(chat)) return;
-      }
-      // 「翻唱」= 拿刚发来的这段做人声替换，不要丢给模型去聊天
-      const retryCover =
-        /^(?:重试|再试一次|再试|再来一次|再来吧?)$/.test(text.trim()) &&
-        Date.now() - (lastCover.get(chat.id)?.failedAt ?? 0) < 10 * 60 * 1000;
-      const wantsCover = (/翻唱|cover/i.test(text) && !/不(?:要|用)?翻唱/.test(text)) || retryCover;
-      const coverFile = lastAudio.get(chat.id) ?? lastCover.get(chat.id)?.file;
-      if (wantsCover && coverFile) {
-        const pending = pendingAudio.get(chat.id);
-        if (pending?.timer) clearTimeout(pending.timer);
-        pendingAudio.delete(chat.id);
-        logLine('翻唱指令：' + coverFile);
-        void startCover(chat.id, coverFile, pending?.name ?? '');
-        return;
-      }
+      markChatBusy(chat.id);
+      try {
+        // 主人消息优先：日历自动提醒正在生成时先等它结束；等太久就取消它并让它回退固定文案，别互相抢回复
+        await waitForCalendarTurn(chat.id);
+        // 指令永远立即执行，不做拟人化处理
+        if (!text.startsWith('/')) {
+          if (await humanPause(chat)) return;
+        }
+        // 「翻唱」= 拿刚发来的这段做人声替换，不要丢给模型去聊天
+        const retryCover =
+          /^(?:重试|再试一次|再试|再来一次|再来吧?)$/.test(text.trim()) &&
+          Date.now() - (lastCover.get(chat.id)?.failedAt ?? 0) < 10 * 60 * 1000;
+        const wantsCover = (/翻唱|cover/i.test(text) && !/不(?:要|用)?翻唱/.test(text)) || retryCover;
+        const coverFile = lastAudio.get(chat.id) ?? lastCover.get(chat.id)?.file;
+        if (wantsCover && coverFile) {
+          const pending = pendingAudio.get(chat.id);
+          if (pending?.timer) clearTimeout(pending.timer);
+          pendingAudio.delete(chat.id);
+          logLine('翻唱指令：' + coverFile);
+          void startCover(chat.id, coverFile, pending?.name ?? '');
+          return;
+        }
 
-      // 主人上一句发的是音频文件：把转写跟这次的问题一起交给模型
-      const held = pendingAudio.get(chat.id);
-      if (held) {
-        if (held.timer) clearTimeout(held.timer);
-        pendingAudio.delete(chat.id);
-        logLine('音频跟着这句一起交给模型（' + (held.spoken ? '有转写' : '没转写') + '）');
+        // 主人上一句发的是音频文件：把转写跟这次的问题一起交给模型
+        const held = pendingAudio.get(chat.id);
+        if (held) {
+          if (held.timer) clearTimeout(held.timer);
+          pendingAudio.delete(chat.id);
+          logLine('音频跟着这句一起交给模型（' + (held.spoken ? '有转写' : '没转写') + '）');
+        }
+        await handle(chat, message, held ? { audio: held } : {});
+      } finally {
+        unmarkChatBusy(chat.id);
       }
-      await handle(chat, message, held ? { audio: held } : {});
     } catch (error) {
       logLine('处理消息失败：' + String(error));
     }
@@ -2116,9 +3230,13 @@ function start(ctx, config = {}) {
   async function streamOnce() {
     await refreshChatMeta();
     await hello();
-    const response = await apiFetch(api + '/plugin/events', { headers: { accept: 'text/event-stream' } });
+    const response = await apiFetch(api + '/plugin/events', {
+      headers: { accept: 'text/event-stream' },
+      signal: stopController.signal,
+    });
     if (!response.ok || !response.body) throw new Error('events ' + response.status);
     logLine('已连上主机事件流 ' + api + '/plugin/events');
+    goOnline();
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -2139,7 +3257,10 @@ function start(ctx, config = {}) {
             continue;
           }
           if (event.type === 'message') await onMessage(event.data);
-          else if (event.type === 'conversations') {
+          else if (event.type === 'calendar-chat') {
+            // 不 await：放进串行队列处理，别挡住后面的聊天消息
+            void enqueueCalendarChat(event.data);
+          } else if (event.type === 'conversations') {
             // 会话设置改了就更新缓存，下一条消息立刻按新的来
             const list = event.data?.conversations ?? [];
             if (Array.isArray(list)) {
@@ -2153,21 +3274,36 @@ function start(ctx, config = {}) {
   }
 
   async function streamLoop() {
-    for (;;) {
-      try {
-        await streamOnce();
-      } catch (error) {
-        logLine('事件流断开（' + String(error) + '），2 秒后重连');
+    try {
+      while (!stopped) {
+        let reason = '事件流结束';
+        try {
+          await streamOnce();
+        } catch (error) {
+          reason = String(error);
+        }
+        if (stopped) break;
+        // SSE 断了 = 客户端关了或 DSH 重启：立刻休眠，别在后台继续自动生成
+        goOffline(reason);
+        if (!offlineLogged) {
+          logLine('客户端没开（' + reason + '），等它启动后自动重连');
+          offlineLogged = true;
+        }
+        await pause(reconnectDelayMs(streamFailures));
+        streamFailures += 1;
       }
-      await sleep(2000);
+    } finally {
+      resolveStreamDone();
     }
   }
 
-  /** 主动开口：安静够久了，才可能自己说一句（有额度、有冷却）。 */
+  /** 主动开口：客户端开着、安静够久了，才可能自己说一句（有额度、有冷却）。 */
   async function proactiveLoop() {
     if (proactive.maxPerDay <= 0) return;
     for (;;) {
-      await sleep(5 * 60000);
+      await pause(proactiveCheckMs);
+      if (stopped) return;
+      if (!hostOnline) continue;
       try {
         const now = Date.now();
         const dayKey = new Date(now).toDateString();
@@ -2181,47 +3317,85 @@ function start(ctx, config = {}) {
           minGapMs: Number(live.proactiveMinGapMs ?? proactive.minGapMs),
           idleMs: Number(live.proactiveIdleMs ?? proactive.idleMs),
         };
-        if (!canSpeakProactively(proactiveState, now, settings)) continue;
+        if (!hostOnline || !canSpeakProactively(proactiveState, now, settings)) continue;
         for (const chat of chatMeta.values()) {
           if (chat.kind !== 'ai') continue;
+          if (!hostOnline) break;
+          // 安静时间从「客户端这次打开」或「最后一条用户消息」里更晚的那个算起：
+          // 客户端刚打开不算已经安静很久，免得一开就自动说话、白花 token。
           const last = lastUserAt.get(chat.id) ?? 0;
-          if (now - last < settings.idleMs) continue;
+          if (!proactiveIdleReady(now, onlineSince, last, settings.idleMs)) continue;
           // 有由头才开口：给时间节点当证据卡，没有就少说
           const clock = new Date(now);
           const hour = clock.getHours();
           const slot =
             hour >= 7 && hour < 11 ? '早上' : hour >= 12 && hour < 14 ? '中午' : hour >= 21 || hour < 1 ? '晚上' : '下午';
           const nudge =
-            '(没人说话。你可以主动开一句，' + slot + '这个由头，15 字以内，' +
+            '(没人说话。你可以主动开一句，' + slot + '这个由头，15 字以内，直接说，不要调用任何工具，' +
             '不要提这条提醒本身，不要编造没发生的事。不想说就只回一个「……」。)';
+          const controller = new AbortController();
+          const autoKey = 'proactive';
+          trackAuto(autoKey, controller);
           logLine('主动开口：' + chat.id);
-          await handle(chat, { payload: { text: nudge } });
+          markChatBusy(chat.id);
+          try {
+            await handle(chat, { payload: { text: nudge } }, { signal: controller.signal, autoKey });
+          } finally {
+            unmarkChatBusy(chat.id);
+            untrackAuto(autoKey);
+          }
           proactiveState.count += 1;
           proactiveState.lastAt = Date.now();
           break;
         }
       } catch (error) {
-        logLine('主动发言失败：' + String(error));
+        if (!hostOnline) logLine('主动开口已取消（客户端关闭）');
+        else logLine('主动发言失败：' + String(error));
       }
     }
   }
 
+  // 日记：排好每天 22:30 的定时任务；补写只在客户端连上后做（见 goOnline）
+  scheduleDiary();
   void streamLoop();
   void proactiveLoop();
-  // 音色列表：连上后先报一次，之后每 2 分钟看看有没有新增/删除（注册新音色后下拉框能自己更新）
-  void pushVoiceOptions();
+  // 音色列表：客户端连上后先报一次，之后每 2 分钟看看有没有新增/删除（注册新音色后下拉框能自己更新）
   const voiceTimer = setInterval(() => {
     void pushVoiceOptions();
   }, 120000);
   if (typeof voiceTimer.unref === 'function') voiceTimer.unref();
-  // 日记：先补今天的（如果已经过点又没写），再排明天的
-  scheduleDiary();
-  setTimeout(() => {
-    const now = new Date();
-    const passed = now.getHours() > diaryHour || (now.getHours() === diaryHour && now.getMinutes() >= diaryMinute);
-    if (passed) void writeDiaryNow();
-    // 凌晨才开电脑：昨天那篇还没写就补上（日记按日期归档，不按开机时间）
-    else if (now.getHours() < 5) void writeDiaryNow(localDate(now, -1));
-  }, 15000);
-  logLine('鲸聊插件已启动，插件端口=' + api + '（SSE /plugin/events）');
+  logLine('鲸聊插件已启动，插件端口=' + api + '；客户端没开时休眠，只等重连');
+
+  /** 停掉插件（测试 / 重载用）：取消 SSE、自动 turn、定时器；正式运行时由 DSH 管生命周期。 */
+  async function stop() {
+    if (stopped) return;
+    stopped = true;
+    try {
+      stopController.abort(new Error('插件停止'));
+    } catch {
+      // 已经停了
+    }
+    cancelAutonomous();
+    calendarQueue.length = 0;
+    if (diaryTimer) {
+      clearTimeout(diaryTimer);
+      diaryTimer = null;
+    }
+    if (diaryCatchUpTimer) {
+      clearTimeout(diaryCatchUpTimer);
+      diaryCatchUpTimer = null;
+    }
+    if (voiceTimer) clearInterval(voiceTimer);
+    for (const pending of pendingAudio.values()) {
+      if (pending?.timer) clearTimeout(pending.timer);
+    }
+    pendingAudio.clear();
+    hostOnline = false;
+    const waits = [Promise.race([streamDone, sleep(1500)])];
+    const turnWaits = [...calendarTurns.values()].map((entry) => entry.done);
+    if (turnWaits.length > 0) waits.push(Promise.race([Promise.all(turnWaits), sleep(1500)]));
+    await Promise.all(waits);
+    logLine('鲸聊插件已停止');
+  }
+  return { stop };
 }

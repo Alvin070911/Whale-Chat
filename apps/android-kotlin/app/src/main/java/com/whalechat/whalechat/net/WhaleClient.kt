@@ -4,6 +4,10 @@ import android.content.Context
 import com.whalechat.whalechat.data.AppPrefs
 import com.whalechat.whalechat.data.MessageStore
 import com.whalechat.whalechat.protocol.Base64
+import com.whalechat.whalechat.protocol.CalendarItem
+import com.whalechat.whalechat.protocol.CalendarOpResult
+import com.whalechat.whalechat.protocol.CalendarRange
+import com.whalechat.whalechat.protocol.CalendarState
 import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.ConversationInfo
 import com.whalechat.whalechat.protocol.Crypto
@@ -12,6 +16,8 @@ import com.whalechat.whalechat.protocol.PairingPayload
 import com.whalechat.whalechat.protocol.ProtocolException
 import com.whalechat.whalechat.protocol.SecureChannel
 import com.whalechat.whalechat.protocol.Wire
+import com.whalechat.whalechat.protocol.calBool
+import com.whalechat.whalechat.protocol.calString
 import com.whalechat.whalechat.ui.deco.DecoParser
 import com.whalechat.whalechat.ui.deco.DecoSelection
 import com.whalechat.whalechat.ui.deco.DecoState
@@ -27,6 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -102,6 +109,246 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     private val _decoCatalog = MutableStateFlow<JsonObject?>(null)
     val decoCatalog: StateFlow<JsonObject?> = _decoCatalog
+
+    // ---------------- 日历 / 任务 / 提醒 ----------------
+
+    private val _calendar = MutableStateFlow<CalendarState?>(null)
+    /** 日历快照：当前范围条目 + 无日期待办 + 只读日记。先读本地缓存，再等主机 calendar.state。 */
+    val calendar: StateFlow<CalendarState?> = _calendar
+
+    private val _calendarRange = MutableStateFlow<CalendarRange?>(null)
+    /** 当前日历请求/缓存的日期范围。 */
+    val calendarRange: StateFlow<CalendarRange?> = _calendarRange
+
+    private val _calendarLoading = MutableStateFlow(false)
+    /** 正在向主机拉取当前范围的日历。 */
+    val calendarLoading: StateFlow<Boolean> = _calendarLoading
+
+    private val _calendarBusy = MutableStateFlow(false)
+    /** 写操作进行中（防重复提交）。 */
+    val calendarBusy: StateFlow<Boolean> = _calendarBusy
+
+    private val _calendarOpResult = MutableStateFlow<CalendarOpResult?>(null)
+    /** 最近一次写操作结果：弹窗据此关闭或显示错误。 */
+    val calendarOpResult: StateFlow<CalendarOpResult?> = _calendarOpResult
+
+    /** 日历提示（连不上电脑 / 主机返回错误）→ 由界面弹 Toast。 */
+    var onCalendarToast: ((String) -> Unit)? = null
+
+    @Volatile private var calendarRequested: CalendarRange? = null
+    @Volatile private var calendarAwaitingSave = false
+    @Volatile private var calendarAwaitingOp = false
+    private val calendarOpSeq = java.util.concurrent.atomic.AtomicLong(0)
+    private var calendarOpTimeout: Job? = null
+    private var calendarRefreshJob: Job? = null
+
+    /** 默认范围：今天 -35 天 .. 今天 +35 天。 */
+    fun defaultCalendarRange(): CalendarRange {
+        val today = com.whalechat.whalechat.ui.todayStr()
+        return CalendarRange(
+            from = com.whalechat.whalechat.ui.addDaysStr(today, -35),
+            to = com.whalechat.whalechat.ui.addDaysStr(today, 35),
+        )
+    }
+
+    /** 启动时先读本地缓存，离线也能看上次同步到的日历。 */
+    private fun loadCalendarCache() {
+        val cached = runCatching {
+            prefs.calendarCache?.let { CalendarState.fromJson(Wire.json.parseToJsonElement(it).jsonObject) }
+        }.getOrNull() ?: return
+        _calendar.value = cached
+        _calendarRange.value = CalendarRange(cached.from, cached.to)
+    }
+
+    /**
+     * 请求某个日期区间的日历（YYYY-MM-DD 闭区间）；范围没变且已有数据时跳过。
+     * 离线时只记住范围，不发帧；重连 welcome 后会按记住的范围补拉。
+     */
+    fun requestCalendarRange(from: String, to: String, force: Boolean = false) {
+        val range = CalendarRange(from, to)
+        if (!force) {
+            val current = _calendar.value
+            if (current != null && current.from == from && current.to == to) return
+            if (calendarRequested == range) return
+        }
+        calendarRequested = range
+        _calendarRange.value = range
+        if (!connected) {
+            _calendarLoading.value = false
+            return
+        }
+        _calendarLoading.value = true
+        val sent = sendOrFalse(
+            Wire.calendar(
+                "get",
+                buildJsonObject {
+                    put("from", JsonPrimitive(from))
+                    put("to", JsonPrimitive(to))
+                },
+            ),
+        )
+        if (!sent) _calendarLoading.value = false
+    }
+
+    /** 重新拉当前范围（没有范围就用默认今天前后 35 天）。 */
+    fun calendarRefresh() {
+        val range = _calendarRange.value ?: defaultCalendarRange()
+        requestCalendarRange(range.from, range.to, force = true)
+    }
+
+    /** 收到 refresh / saved 后短延迟合并一次拉取，避免连发两次 calendar.get。 */
+    private fun scheduleCalendarRefresh(delayMs: Long = 80L) {
+        calendarRefreshJob?.cancel()
+        calendarRefreshJob = scope.launch {
+            delay(delayMs)
+            calendarRefresh()
+        }
+    }
+
+    /** welcome（含配对成功/断线重连）后按当前范围要一次日历。 */
+    private fun onCalendarConnected() {
+        val range = _calendarRange.value ?: defaultCalendarRange()
+        requestCalendarRange(range.from, range.to, force = true)
+    }
+
+    /** 结束一次写操作：清 busy、取消超时、按需发结果、失败弹 toast。 */
+    private fun finishCalendarOp(ok: Boolean, message: String? = null, toast: Boolean = true) {
+        calendarOpTimeout?.cancel()
+        calendarOpTimeout = null
+        val wasAwaiting = calendarAwaitingSave || calendarAwaitingOp
+        calendarAwaitingSave = false
+        calendarAwaitingOp = false
+        _calendarBusy.value = false
+        // 只在确实有一次操作在等结果时发结果事件，避免迟到的 saved 误关下一个弹窗
+        if (wasAwaiting) {
+            _calendarOpResult.value = CalendarOpResult(calendarOpSeq.incrementAndGet(), ok, message)
+        }
+        if (!ok && toast) onCalendarToast?.invoke(message ?: "操作没成功，请稍后再试")
+    }
+
+    private fun beginCalendarOp(save: Boolean) {
+        calendarOpTimeout?.cancel()
+        calendarAwaitingSave = save
+        calendarAwaitingOp = true
+        _calendarBusy.value = true
+        calendarOpTimeout = scope.launch {
+            delay(10_000)
+            if (calendarAwaitingSave || calendarAwaitingOp) {
+                finishCalendarOp(false, "电脑没有回应，稍后再试")
+                scheduleCalendarRefresh()
+            }
+        }
+    }
+
+    private fun ensureCalendarOnline(action: String): Boolean {
+        if (connected) return true
+        onCalendarToast?.invoke("连不上电脑，暂时不能" + action)
+        return false
+    }
+
+    /**
+     * 新建或编辑日历条目：payload 无 id = 新建（主机强制 author=mobile）；有 id = 编辑（可带 scope）。
+     * 返回是否成功把帧发出去；结果通过 calendarBusy / calendarOpResult 通知界面。
+     */
+    fun calendarSave(payload: JsonObject): Boolean {
+        if (!ensureCalendarOnline("保存")) return false
+        beginCalendarOp(save = true)
+        val sent = sendOrFalse(Wire.calendar("save", payload))
+        if (!sent) {
+            finishCalendarOp(false, "连不上电脑，暂时不能保存", toast = false)
+            onCalendarToast?.invoke("连不上电脑，暂时不能保存")
+        }
+        return sent
+    }
+
+    /** 完成 / 取消完成：只影响这一次；乐观更新勾选状态，主机 refresh 回来后以主机为准。 */
+    fun calendarComplete(id: String, done: Boolean = true): Boolean {
+        if (!ensureCalendarOnline("修改")) return false
+        val sent = sendOrFalse(
+            Wire.calendar(
+                "complete",
+                buildJsonObject {
+                    put("id", JsonPrimitive(id))
+                    put("done", JsonPrimitive(done))
+                },
+            ),
+        )
+        if (!sent) {
+            onCalendarToast?.invoke("连不上电脑，暂时不能修改")
+            return false
+        }
+        val now = System.currentTimeMillis()
+        applyCalendarItem(id) { it.copy(done = done, doneAt = if (done) now else null) }
+        beginCalendarOp(save = false)
+        return true
+    }
+
+    /** 稍后提醒（分钟，1–120）；Android 界面暂未放按钮，留给通知/后续使用。 */
+    fun calendarSnooze(id: String, minutes: Int): Boolean {
+        if (!ensureCalendarOnline("修改")) return false
+        val sent = sendOrFalse(
+            Wire.calendar(
+                "snooze",
+                buildJsonObject {
+                    put("id", JsonPrimitive(id))
+                    put("minutes", JsonPrimitive(minutes))
+                },
+            ),
+        )
+        if (!sent) {
+            onCalendarToast?.invoke("连不上电脑，暂时不能修改")
+            return false
+        }
+        beginCalendarOp(save = false)
+        return true
+    }
+
+    /** 删除：scope=single 仅这一次 / future 从这次起；成功后主机 refresh，界面自动重拉。 */
+    fun calendarDelete(id: String, scope: String = "single"): Boolean {
+        if (!ensureCalendarOnline("删除")) return false
+        val sent = sendOrFalse(
+            Wire.calendar(
+                "delete",
+                buildJsonObject {
+                    put("id", JsonPrimitive(id))
+                    put("scope", JsonPrimitive(scope))
+                },
+            ),
+        )
+        if (!sent) {
+            onCalendarToast?.invoke("连不上电脑，暂时不能删除")
+            return false
+        }
+        beginCalendarOp(save = false)
+        return true
+    }
+
+    /** 本地乐观改一条（完成勾选）：同时写回缓存，避免界面闪回旧状态。 */
+    private fun applyCalendarItem(id: String, transform: (CalendarItem) -> CalendarItem) {
+        val current = _calendar.value ?: return
+        var changed = false
+        val items = current.items.map {
+            if (it.id == id) {
+                changed = true
+                transform(it)
+            } else {
+                it
+            }
+        }
+        val undated = current.undated.map {
+            if (it.id == id) {
+                changed = true
+                transform(it)
+            } else {
+                it
+            }
+        }
+        if (!changed) return
+        val next = current.copy(items = items, undated = undated)
+        _calendar.value = next
+        prefs.calendarCache = next.toJson().toString()
+        runCatching { CalendarAlarms.schedule(context, next) }
+    }
 
     /** 发自己的装扮选择：主机存下来并回推 state。 */
     fun sendDeco(selection: DecoSelection) {
@@ -347,6 +594,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             listOf(ConversationInfo("chat", "聊天", "chat"))
         }
         _conversations.value = conversations
+        loadCalendarCache()
         scope.launch {
             runCatching {
                 val saved = prefs.master()
@@ -465,11 +713,13 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 _status.value = ClientStatus.Idle
                 _error.value = "连不上电脑：" + (t.message ?: "网络错误")
+                onCalendarDisconnected()
                 scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 _status.value = ClientStatus.Idle
+                onCalendarDisconnected()
                 scheduleReconnect()
             }
         })
@@ -493,6 +743,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         socket = null
         channel = null
         _status.value = ClientStatus.Idle
+        onCalendarDisconnected()
+    }
+
+    /** 断线时收尾：别再转圈；正在等的写操作明确告诉用户可能没成功；重连后由 welcome 重新拉取。 */
+    private fun onCalendarDisconnected() {
+        calendarRequested = null
+        _calendarLoading.value = false
+        if (calendarAwaitingSave || calendarAwaitingOp) {
+            finishCalendarOp(false, "和电脑的连接断开了，刚才的操作可能没成功")
+        }
     }
 
     // ---------------- 帧处理 ----------------
@@ -544,6 +804,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 requestDeco()
                 // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
                 sendSpace("list")
+                // 日历：按当前范围（或默认范围）补拉一次
+                onCalendarConnected()
             }
 
             "deco" -> {
@@ -635,6 +897,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 }
             }
 
+            "calendar" -> handleCalendarFrame(frame)
+
             "call" -> onCall?.invoke(frame)
 
             "ping" -> send(Wire.pong())
@@ -643,6 +907,57 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 _error.value = frame.str("message") ?: "出错了"
                 if (frame.str("code") == "unpaired") _status.value = ClientStatus.Error
             }
+        }
+    }
+
+    /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
+    private fun handleCalendarFrame(frame: Frame) {
+        val payload = frame.body["payload"] as? JsonObject ?: frame.body
+        when (frame.str("op")) {
+            "state" -> {
+                val state = CalendarState.fromJson(payload) ?: return
+                val requested = calendarRequested
+                val range = CalendarRange(state.from, state.to)
+                if (requested != null && requested != range) {
+                    // 过期响应（比如启动时默认范围的回包晚到）：忽略，别把正在看的月份覆盖掉
+                    return
+                }
+                calendarRequested = range
+                _calendar.value = state
+                _calendarRange.value = range
+                _calendarLoading.value = false
+                prefs.calendarCache = state.toJson().toString()
+                runCatching { CalendarAlarms.schedule(context, state) }
+                android.util.Log.i(
+                    "WhaleCalendar",
+                    "state " + state.from + ".." + state.to + " items=" + state.items.size + " undated=" + state.undated.size + " diaries=" + state.diaries.size,
+                )
+            }
+
+            "refresh" -> {
+                // 主机确认有改动；若正在等写操作结果，也把 refresh 当作成功信号（兼容只广播 refresh 的情况）
+                if (calendarAwaitingSave || calendarAwaitingOp) finishCalendarOp(true)
+                scheduleCalendarRefresh()
+            }
+
+            "saved" -> {
+                val ok = payload.calBool("ok") ?: true
+                if (ok) {
+                    finishCalendarOp(true)
+                    scheduleCalendarRefresh(120)
+                } else {
+                    finishCalendarOp(false, payload.calString("message") ?: "保存失败，请稍后再试")
+                }
+            }
+
+            "error" -> {
+                val message = payload.calString("message") ?: "日历操作失败，请稍后再试"
+                finishCalendarOp(false, message)
+                // 乐观更新可能和主机不一致，出错后拉一次最新状态
+                scheduleCalendarRefresh(150)
+            }
+
+            else -> android.util.Log.i("WhaleCalendar", "收到未知 calendar op=" + frame.str("op"))
         }
     }
 

@@ -29,6 +29,16 @@ import {
 
 import { HostPaths, log } from "./paths.js";
 import { MessageStore, MediaRecord, Peer } from "./store.js";
+import {
+  CALENDAR_TICK_MS,
+  CalendarError,
+  CalendarService,
+  normalizeCalendarChatMode,
+  normalizeCalendarMorningTime,
+  pickCalendarChat,
+  type CalendarChatTarget,
+  type CalendarItem,
+} from "./calendar.js";
 import { handleSpace } from "./space-service.js";
 import { handleDeco } from "./deco-service.js";
 import { checkHello, checkPairRequest, createPairingSession, pairingUriOf, randomToken } from "./pairing-service.js";
@@ -87,6 +97,16 @@ export const SETTINGS_DEFAULT = {
   decoEnabled: true,
   /** 动效强度：auto 跟随系统，full 全开，reduced 减弱。 */
   motion: "auto" as "auto" | "full" | "reduced",
+  /** 日历 / 提醒：应用内提醒弹窗（窗口在托盘时也弹）。 */
+  calendarPopup: true,
+  /** 日历 / 提醒：Windows 系统通知（静音）。 */
+  calendarWindowsNotify: true,
+  /** 到点聊天提醒：ai=插件生成一句、fixed=固定文案、off=不发；早报不受它控制。 */
+  calendarChatMode: "ai" as "ai" | "fixed" | "off",
+  /** 每天早报开关。 */
+  calendarMorningEnabled: true,
+  /** 每天早报时间（HH:mm，本地时区）；默认 08:00，超过 12:00 不补发。 */
+  calendarMorningTime: "08:00",
 };
 
 export function newMessageId(): string {
@@ -152,6 +172,13 @@ export class HostService extends EventEmitter {
 
   prefs: HostPrefs = {};
 
+  /** 是否有桌面 UI 连着 /events：决定 calendar-due 直接发还是先攒着等 UI 上线。 */
+  uiOnline = false;
+  /** 日历 / 任务 / 提醒：DB、重复展开、调度、早报、AI 兜底都在这里。 */
+  readonly calendar: CalendarService;
+  private calendarTimer: NodeJS.Timeout | null = null;
+  private calendarLoopBusy = false;
+
   /** 装扮目录（随安装包发布的静态资源清单）。 */
   catalog: DecoCatalog;
   decoDir: string;
@@ -184,6 +211,17 @@ export class HostService extends EventEmitter {
     this.loadCustomDeco();
     this.loadPrefs();
     this.runStartupChecks();
+    this.calendar = new CalendarService({
+      store: this.store,
+      publish: (type, data) => this.publish(type, data),
+      sendFromDsh: (text, chatId) => this.sendFromDsh(text, chatId),
+      pluginOnline: () => this.pluginOnline,
+      prefs: () => this.prefsJson(),
+      uiOnline: () => this.uiOnline,
+      resolveChat: () => this.resolveCalendarChat(),
+      broadcastRefresh: () => this.send({ type: "calendar", op: "refresh", payload: {} }),
+      log: (message) => log(this.paths, message),
+    });
   }
 
   /** 数据库自检 + 定期备份：静默丢数据是最难被发现的故障，启动时先兜一层。 */
@@ -343,6 +381,113 @@ export class HostService extends EventEmitter {
     const ok = this.store.removeDiary(id);
     if (ok) this.publish("diary");
     return ok;
+  }
+
+  // ---------------- 日历 / 任务 / 提醒 ----------------
+
+  /** 调度器/启动/GET 时把重复系列补到 horizon（today + 730 天）。 */
+  ensureCalendarHorizon(now = Date.now()): number {
+    return this.calendar.ensureHorizon(now);
+  }
+
+  /** GET /calendar：区间条目 + 无日期任务。 */
+  calendarList(from?: unknown, to?: unknown): { items: CalendarItem[]; undated: CalendarItem[] } {
+    return this.calendar.list(from, to);
+  }
+
+  /** WS calendar.state：区间条目 + 无日期任务 + 区间日记（只读展示）。 */
+  calendarState(from?: unknown, to?: unknown): {
+    from: string;
+    to: string;
+    items: CalendarItem[];
+    undated: CalendarItem[];
+    diaries: ReturnType<MessageStore["diariesBetween"]>;
+  } {
+    return this.calendar.state(from, to);
+  }
+
+  createCalendarItem(raw: Record<string, unknown>): { item: CalendarItem; created: number } {
+    return this.calendar.create(raw);
+  }
+
+  updateCalendarItem(raw: Record<string, unknown>): { item: CalendarItem; updated: number } {
+    return this.calendar.update(raw);
+  }
+
+  completeCalendarItem(id: unknown, done?: unknown): CalendarItem {
+    return this.calendar.complete(id, done);
+  }
+
+  snoozeCalendarItem(id: unknown, minutes: unknown): CalendarItem {
+    return this.calendar.snooze(id, minutes);
+  }
+
+  deleteCalendarItem(id: unknown, scope?: unknown): { removed: number } {
+    return this.calendar.remove(id, scope);
+  }
+
+  claimCalendarBatch(batchId: unknown): boolean {
+    return this.calendar.claim(batchId);
+  }
+
+  /** 日历区间日记（GET /diaries?from=&to= 用）。 */
+  listDiariesBetween(from: string, to: string) {
+    return this.store.diariesBetween(from, to);
+  }
+
+  /** 到点检查（测试可传固定 now）；调度器每 5 秒调一次。 */
+  async calendarTick(now = Date.now()): Promise<void> {
+    await this.calendar.tick(now);
+  }
+
+  /** 早报检查（测试可传固定 now）；调度器每个 tick 后调。 */
+  async calendarMorningCheck(now = Date.now()): Promise<void> {
+    await this.calendar.morningCheck(now);
+  }
+
+  /** 到点/早报发到哪个会话：优先 ai:default，其次第一个 AI 会话，否则主聊天（非 AI）。 */
+  resolveCalendarChat(): CalendarChatTarget {
+    const conversations = this.conversations.length > 0 ? this.conversations : this.store.conversations();
+    return pickCalendarChat(conversations);
+  }
+
+  /**
+   * UI 的 /events 连上/断开时由 api-server 调：
+   * true 时先刷出离线期间攒下的 calendar-due 批次，再立刻跑一次到点检查。
+   */
+  setUiOnline(online: boolean): void {
+    this.uiOnline = online;
+    if (!online) return;
+    this.calendar.flushPendingUiBatches();
+    void this.calendarTick().catch((error) => log(this.paths, "日历调度异常: " + String(error)));
+  }
+
+  private startCalendarScheduler(): void {
+    if (this.calendarTimer) return;
+    this.calendarTimer = setInterval(() => {
+      void this.runCalendarLoop();
+    }, CALENDAR_TICK_MS);
+    this.calendarTimer.unref?.();
+  }
+
+  private stopCalendarScheduler(): void {
+    if (this.calendarTimer) clearInterval(this.calendarTimer);
+    this.calendarTimer = null;
+    this.calendarLoopBusy = false;
+  }
+
+  /** 每个 tick 跑：到点/错过 → 早报检查（串行，避免上一轮还没跑完又进来）。 */
+  private async runCalendarLoop(): Promise<void> {
+    if (this.calendarLoopBusy) return;
+    this.calendarLoopBusy = true;
+    try {
+      await this.calendarTick();
+      await this.calendarMorningCheck();
+    } catch (error) {
+      log(this.paths, "日历调度异常: " + String(error));
+    } finally {
+      this.calendarLoopBusy = false;
+    }
   }
 
   // ---------------- 声音插件的音色列表 ----------------
@@ -801,10 +946,21 @@ export class HostService extends EventEmitter {
       // 配置坏了就用默认值
     }
     this.prefs = defaults;
+    this.normalizeCalendarPrefs();
+  }
+
+  /** 日历设置自愈：时间格式不对按 08:00、聊天模式不认识的按 ai、开关不是布尔按默认开。 */
+  private normalizeCalendarPrefs(): void {
+    this.prefs.calendarMorningTime = normalizeCalendarMorningTime(this.prefs.calendarMorningTime);
+    this.prefs.calendarChatMode = normalizeCalendarChatMode(this.prefs.calendarChatMode);
+    if (typeof this.prefs.calendarMorningEnabled !== "boolean") this.prefs.calendarMorningEnabled = true;
+    if (typeof this.prefs.calendarPopup !== "boolean") this.prefs.calendarPopup = true;
+    if (typeof this.prefs.calendarWindowsNotify !== "boolean") this.prefs.calendarWindowsNotify = true;
   }
 
   async savePrefs(patch: HostPrefs): Promise<HostPrefs> {
     this.prefs = { ...this.prefs, ...patch };
+    this.normalizeCalendarPrefs();
     try {
       writeFileSync(this.paths.settingsPath, JSON.stringify(this.prefs, null, 2), "utf8");
     } catch (error) {
@@ -821,6 +977,7 @@ export class HostService extends EventEmitter {
   }
 
   prefsJson(): HostPrefs {
+    this.normalizeCalendarPrefs();
     return { ...SETTINGS_DEFAULT, ...this.prefs };
   }
 
@@ -903,6 +1060,14 @@ export class HostService extends EventEmitter {
       this.apiPort = this.apiServer.port;
       this.state = "running";
       log(this.paths, "服务已启动 ws=" + this.wsPort + " media=" + this.mediaPort + " api=" + this.apiPort + " lan=" + this.lanIp);
+      // 日历：启动先补 horizon、跑一次到点检查；早报由调度器首个 tick 检查（留出插件重连时间，方便 AI 生成）
+      try {
+        this.ensureCalendarHorizon();
+        await this.calendarTick();
+      } catch (error) {
+        log(this.paths, "日历启动初始化失败: " + String(error));
+      }
+      this.startCalendarScheduler();
     } catch (error) {
       this.state = "failed";
       this.lastError = String(error);
@@ -913,6 +1078,9 @@ export class HostService extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    this.stopCalendarScheduler();
+    this.uiOnline = false;
+    this.calendar.shutdown();
     try {
       this.socket?.close();
     } catch {
@@ -940,6 +1108,9 @@ export class HostService extends EventEmitter {
   }
 
   dispose(): void {
+    this.stopCalendarScheduler();
+    this.calendar.shutdown();
+    this.uiOnline = false;
     this.apiServer?.stop();
     this.mediaServer?.stop();
     this.wss?.close();
@@ -1129,6 +1300,9 @@ export class HostService extends EventEmitter {
       case "deco":
         await this.onDeco(frame.op, frame.payload, socket);
         return;
+      case "calendar":
+        await this.onCalendarFrame(socket, frame.op, frame.payload);
+        return;
       case "ping":
         this.send({ type: "pong" });
         return;
@@ -1218,6 +1392,76 @@ export class HostService extends EventEmitter {
       payload,
       socket,
     );
+  }
+
+  /**
+   * 手机上的日历：一条 calendar 帧走所有读写，复用 calendar service 的同一套业务逻辑。
+   * op 用短名：get / save / complete / snooze / delete；入站也兼容 "calendar.get" 这种带前缀的写法。
+   * 成功：saved / state；失败：error { message }（只回给请求方）；写成功后 service 已广播 refresh 给所有手机。
+   */
+  private async onCalendarFrame(socket: WebSocket, rawOp: string, payload: Record<string, unknown>): Promise<void> {
+    const op = rawOp.startsWith("calendar.") ? rawOp.slice("calendar.".length) : rawOp;
+    const reply = (nextOp: string, data: Record<string, unknown>): void => {
+      this.sendToSocket(socket, { type: "calendar", op: nextOp, payload: data });
+    };
+    try {
+      switch (op) {
+        case "get": {
+          const state = this.calendarState(payload.from, payload.to);
+          this.sendToSocket(socket, { type: "calendar", op: "state", payload: state as unknown as Json });
+          return;
+        }
+        case "save": {
+          const id = payload.id;
+          if (id !== undefined && id !== null && id !== "") {
+            // 有 id = 编辑（author 不变；scope 缺省 single）
+            const { item } = this.updateCalendarItem(payload);
+            reply("saved", { ok: true, id: item.id, item });
+          } else {
+            // 无 id = 新建：author 固定 mobile（忽略客户端传的 author）
+            const { item } = this.createCalendarItem({ ...payload, author: "mobile" });
+            reply("saved", { ok: true, id: item.id, item });
+          }
+          return;
+        }
+        case "complete": {
+          const item = this.completeCalendarItem(payload.id, payload.done);
+          reply("saved", { ok: true, id: item.id, item });
+          return;
+        }
+        case "snooze": {
+          const item = this.snoozeCalendarItem(payload.id, payload.minutes);
+          reply("saved", { ok: true, id: item.id, item });
+          return;
+        }
+        case "delete": {
+          const removed = this.deleteCalendarItem(payload.id, payload.scope);
+          const id = typeof payload.id === "string" ? payload.id.trim() : "";
+          reply("saved", { ok: true, id, removed: removed.removed });
+          return;
+        }
+        default:
+          reply("error", { message: "不认识的日历操作：" + rawOp });
+      }
+    } catch (error) {
+      const message = error instanceof CalendarError ? error.message : error instanceof Error ? error.message : String(error);
+      reply("error", { message });
+    }
+  }
+
+  /** 只给某一条手机连接回帧（WS 日历的 state/保存结果/错误都按请求方定向发送）。 */
+  private sendToSocket(socket: WebSocket, frame: WireFrame): void {
+    const entry = this.connections.get(socket);
+    if (!entry) {
+      log(this.paths, "回日历帧失败：连接不在线");
+      return;
+    }
+    try {
+      const sealed: SealedFrame = entry.channel.seal(frameToJson(frame));
+      socket.send(JSON.stringify(sealed));
+    } catch (error) {
+      log(this.paths, "回日历帧失败: " + String(error));
+    }
   }
 
   private async onHello(socket: WebSocket, hello: HelloFrame): Promise<void> {
@@ -1681,6 +1925,7 @@ export class HostService extends EventEmitter {
       aiMode: "dsh-plugin",
       pluginOnline: this.pluginOnline,
       pluginName: this.pluginName,
+      uiOnline: this.uiOnline,
       lanIp: this.lanIp,
       wsPort: this.wsPort,
       mediaPort: this.mediaPort,

@@ -28,6 +28,15 @@ contextBridge.exposeInMainWorld("whale", {
     ipcRenderer.on("notify:open", listener);
     return () => ipcRenderer.removeListener("notify:open", listener);
   },
+  // 日历提醒：叫出窗口 / 发静音系统通知 / 点击通知后定位到日历日期
+  reminderPopup: (payload: { title?: string; body?: string }) => ipcRenderer.invoke("reminder:popup", payload),
+  reminderNotify: (payload: { title: string; body: string; date?: string }) =>
+    ipcRenderer.invoke("reminder:notify", payload) as Promise<boolean>,
+  onReminderOpen: (handler: (payload: { title?: string; body?: string; date?: string }) => void) => {
+    const listener = (_event: unknown, payload: { title?: string; body?: string; date?: string }) => handler(payload);
+    ipcRenderer.on("reminder:open", listener);
+    return () => ipcRenderer.removeListener("reminder:open", listener);
+  },
   onTrayMuted: (handler: (muted: boolean) => void) => {
     const listener = (_event: unknown, muted: boolean) => handler(muted);
     ipcRenderer.on("tray:muted", listener);

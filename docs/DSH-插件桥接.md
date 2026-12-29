@@ -29,13 +29,18 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
                                               └─ voice_studio（旧版叫 dfy_voice）/ 画图插件 / faster-whisper
 ```
 
+- **客户端开着才工作**：SSE 连上 = 鲸聊客户端在跑；断开或没开就休眠——不主动开口、不写日记、不查音色，只按 2s → 3s → 5s 退避重连（日志只记断开/恢复各一次）
+- 客户端关闭时，正在生成中的自动 turn 会被 `sessionController.cancel` 取消，不再继续烧 token
 - **SSE 是主通道**：新消息、会话列表变化、回执都主动推；主机每 20 秒发一次心跳保持连接
 - 收到没见过的会话 id（例如刚新建的 AI 会话）会先补拉一次 `/conversations`，再决定回不回
 - 每个鲸聊会话对应一条 DSH session；新建会话第一轮把人设拼进 prompt，之后保持上下文
 - 人格 / 行为层 / 本对话覆盖，完整规则见 [会话设置.md](会话设置.md)
 - 每轮 prompt 带几行硬规则：`[表情:名字]` 发表情包、`[说:…]` 发语音、`[图:…]` 画图、`[Skip]` 不回
-- 日记：22:30 自动写；聊天里说「记一下」实时写；提到某天会把那天的日记注入 prompt
-- **音色列表**：插件启动后调用 `voice_studio(action=voices)`（旧版插件是 `dfy_voice`，两种都认）读本机可用音色 → `POST /voice-options` 给主机 →
+- 日记：22:30 自动写，**仅客户端开着时**；客户端没开就跳过，重新打开后约 15 秒仍在线才补写（凌晨 5 点前补昨天）。聊天里说「记一下」实时写；提到某天会把那天的日记注入 prompt。自动写日记的 prompt 会带人设并要求「不要调用任何工具」，避免被当成代码任务去翻文件
+- 日历 / 提醒：用户说「提醒我明天 9 点开会」「记一下周五交周报」「明天有什么安排」时，prompt 会注入【日历】规则与接下来 7 天的清单；模型输出 `[提醒 …]` / `[日程 …]` / `[任务 …]` 指令，插件解析后 `POST /calendar` 写进主机日历并移除指令原文，不会把指令发到聊天
+- 到点/早报：主机发 `calendar-chat` 事件；插件先认领，再用当前 AI 会话生成一句提醒或 1–3 句早报；忙/超时/失败/插件离线回退固定文案（主机在插件离线时直接发固定文案）。AI 只在客户端和插件都开着时调用，客户端关掉会取消正在生成的自动 turn；错过的提醒不补发聊天、只补看
+- 日历设置（弹窗/Windows 静音通知/到点聊天提醒/早报时间）存在主机 `prefs`，在桌面「设置 → 日历」改，不用重启 DSH
+- **音色列表**：客户端连上后调用 `voice_studio(action=voices)`（旧版插件是 `dfy_voice`，两种都认）读本机可用音色 → `POST /voice-options` 给主机 →
   桌面「本对话设置」的下拉框只列真实装了的音色（音色模型不会上传）
 
 ## 配置（cordis.patch.yml）
@@ -56,6 +61,9 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
     voiceReplyMode: off          # 主人发语音时是否也回语音：off / mirror
     asrEnabled: true
     asrLanguage: zh
+    diaryCatchUpDelayMs: 15000   # 客户端打开后等多久再补写漏掉的日记；刚打开就关掉不补
+    proactiveCheckMs: 300000     # 主动开口的检查间隔（默认 5 分钟）
+    calendarTurnTimeoutMs: 25000 # 到点 AI 提醒/早报的模型超时；超时回退固定文案（默认 25 秒，最大 30 秒）
 ```
 
 > 音色不再写死 id：装了哪个声音插件、注册了哪些音色，桌面下拉框就显示哪些；
@@ -68,6 +76,7 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
 | 说话 / 翻唱 | [dsh-voice-studio](https://github.com/Alvin070911/dsh-voice-studio)（模型权重自行放置） |
 | 画图 | 画图插件（`dsh-image-gen`） |
 | 听懂语音 | 本地 faster-whisper，跑一次 `node asr/setup.mjs` |
+| 日历 / 提醒 / 早报 | 主机（日历数据与提醒调度）+ 本插件（AI 提示/回退）；不装插件时日历和本地提醒照常工作，只是大肥鱼不会在聊天里创建/查询/提醒 |
 
 ## 排查
 

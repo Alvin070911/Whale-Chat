@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Health } from "../types";
 import {
-  BookIcon,
+  CalendarIcon,
   ChatIcon,
   CloseIcon,
   ContactsIcon,
@@ -15,13 +15,14 @@ import {
   WhaleLogo,
 } from "../Icons";
 
-export type Tab = "chat" | "contacts" | "moments" | "diary" | "me" | "profile" | "settings";
+/** 左侧导航 tab：原「日记」并入「日历」，不再有单独日记入口。 */
+export type Tab = "chat" | "contacts" | "moments" | "calendar" | "me" | "profile" | "settings";
 
 const TABS: { id: Tab; Icon: (props: { size?: number }) => JSX.Element; label: string }[] = [
   { id: "chat", Icon: ChatIcon, label: "聊天" },
   { id: "contacts", Icon: ContactsIcon, label: "通讯" },
   { id: "moments", Icon: GlobeIcon, label: "动态" },
-  { id: "diary", Icon: BookIcon, label: "日记" },
+  { id: "calendar", Icon: CalendarIcon, label: "日历" },
   { id: "me", Icon: UserIcon, label: "我的" },
 ];
 

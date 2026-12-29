@@ -59,3 +59,4 @@
 | N06 | `svg/settings-ai.svg` | `SettingsAi` | `ic_settings_ai.xml` | 新增 · 设置分区：AI |
 | N07 | `svg/settings-notify.svg` | `SettingsNotify` | `ic_settings_notify.xml` | 新增 · 设置分区：通知 |
 | N08 | `svg/settings-sync.svg` | `SettingsSync` | `ic_settings_sync.xml` | 新增 · 设置分区：连接与更新 |
+| N09 | `svg/calendar.svg` | `CalendarIcon` | `ic_calendar.xml` | 新增 · 日历 / 日程 |

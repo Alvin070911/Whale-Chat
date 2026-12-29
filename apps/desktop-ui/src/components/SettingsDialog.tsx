@@ -3,6 +3,7 @@ import { api, getApiBase, mediaUrl , fetchWithToken } from "../api";
 import { askConfirm } from "../confirm";
 import type { Health, Prefs } from "../types";
 import {
+  CalendarIcon,
   LaptopIcon,
   SettingsAi,
   SettingsAppearance,
@@ -81,7 +82,7 @@ function NumberField({
   );
 }
 
-type Tab = "look" | "deco" | "sticker" | "ai" | "notify" | "conn";
+type Tab = "look" | "deco" | "sticker" | "ai" | "notify" | "calendar" | "conn";
 
 const TABS: { id: Tab; label: string; Icon: (props: { size?: number }) => JSX.Element }[] = [
   { id: "look", label: "外观", Icon: SettingsAppearance },
@@ -89,6 +90,7 @@ const TABS: { id: Tab; label: string; Icon: (props: { size?: number }) => JSX.El
   { id: "sticker", label: "表情包", Icon: SettingsSticker },
   { id: "ai", label: "AI", Icon: SettingsAi },
   { id: "notify", label: "通知", Icon: SettingsNotify },
+  { id: "calendar", label: "日历", Icon: CalendarIcon },
   { id: "conn", label: "连接与更新", Icon: SettingsSync },
 ];
 
@@ -225,6 +227,18 @@ export default function SettingsDialog({
     ((prefs as { motion?: string }).motion as "auto" | "full" | "reduced") ?? "auto",
   );
   const [decoOn, setDecoOn] = useState((prefs as { decoEnabled?: boolean }).decoEnabled !== false);
+  // 日历提醒设置：旧 settings.json 没这些字段时按契约默认值
+  const [calendarPopup, setCalendarPopup] = useState(prefs.calendarPopup !== false);
+  const [calendarWindowsNotify, setCalendarWindowsNotify] = useState(prefs.calendarWindowsNotify !== false);
+  const [calendarChatMode, setCalendarChatMode] = useState<"ai" | "fixed" | "off">(
+    prefs.calendarChatMode === "fixed" || prefs.calendarChatMode === "off" ? prefs.calendarChatMode : "ai",
+  );
+  const [calendarMorningEnabled, setCalendarMorningEnabled] = useState(prefs.calendarMorningEnabled !== false);
+  const [calendarMorningTime, setCalendarMorningTime] = useState(
+    typeof prefs.calendarMorningTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(prefs.calendarMorningTime)
+      ? prefs.calendarMorningTime
+      : "08:00",
+  );
   const [devices, setDevices] = useState<{ deviceId: string; name: string; pairedAt: number; online: boolean }[]>([]);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logOpen, setLogOpen] = useState(false);
@@ -339,6 +353,9 @@ export default function SettingsDialog({
   const save = async () => {
     setBusy(true);
     try {
+      // 早报时间必须 HH:mm；非法输入按默认 08:00 保存
+      const morningTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(calendarMorningTime) ? calendarMorningTime : "08:00";
+      if (morningTime !== calendarMorningTime) setCalendarMorningTime(morningTime);
       const result = await api.savePrefs({
         deviceName: deviceName.trim() || "这台电脑",
         theme,
@@ -353,6 +370,11 @@ export default function SettingsDialog({
         updateFeed: feed.trim(),
         motion,
         decoEnabled: decoOn,
+        calendarPopup,
+        calendarWindowsNotify,
+        calendarChatMode,
+        calendarMorningEnabled,
+        calendarMorningTime: morningTime,
       } as Prefs);
       const root = document.documentElement;
       root.style.setProperty("--image-max-width", (result?.prefs?.imageMaxWidth ?? imageMaxWidth) + "px");
@@ -859,6 +881,103 @@ export default function SettingsDialog({
               </div>
               <div className="hint" style={{ textAlign: "left" }}>
                 这个时段只有手机端生效：不弹通知，消息照收
+              </div>
+            </>
+          )}
+
+          {tab === "calendar" && (
+            <>
+              <div className="dress-title">到点提醒</div>
+              <div className="row between">
+                <div>
+                  <div style={{ fontSize: 13 }}>应用内提醒弹窗</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                    到点在鲸聊里弹出提醒；窗口在托盘或最小化时也会自动弹出来
+                  </div>
+                </div>
+                <button
+                  className={"switch" + (calendarPopup ? " on" : "")}
+                  onClick={() => setCalendarPopup(!calendarPopup)}
+                  aria-label="应用内提醒弹窗"
+                />
+              </div>
+              <div className="row between">
+                <div>
+                  <div style={{ fontSize: 13 }}>Windows 系统通知（静音）</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                    到点弹一条不响的系统通知，点击直接打开日历对应日期；普通消息仍然不弹系统通知；错过的提醒不补发
+                  </div>
+                </div>
+                <button
+                  className={"switch" + (calendarWindowsNotify ? " on" : "")}
+                  onClick={() => setCalendarWindowsNotify(!calendarWindowsNotify)}
+                  aria-label="Windows 系统通知"
+                />
+              </div>
+
+              <div className="dress-title">到点聊天提醒</div>
+              <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
+                提醒到点时，除了弹窗，还让大肥鱼在聊天里说一声。AI 生成只在 DSH 插件在线时调用；插件离线或正忙会自动退回固定文案，不会漏提醒。
+              </div>
+              <div className="cal-radio-group" role="radiogroup" aria-label="到点聊天提醒">
+                {(
+                  [
+                    ["ai", "AI 生成一句", "插件在线时让大肥鱼按她的口吻提醒；失败或超时退回固定文案"],
+                    ["fixed", "固定文案", "直接发「⏰ 提醒：…」，不调用模型，手机也能收到"],
+                    ["off", "不发", "只在应用内弹窗和系统通知里提醒，聊天里不打扰"],
+                  ] as const
+                ).map(([id, label, desc]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={calendarChatMode === id}
+                    className={"cal-radio" + (calendarChatMode === id ? " on" : "")}
+                    onClick={() => setCalendarChatMode(id)}
+                  >
+                    <span className="cal-radio-dot" />
+                    <span className="cal-radio-text">
+                      <strong>{label}</strong>
+                      <em>{desc}</em>
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="dress-title">每天早报</div>
+              <div className="row between">
+                <div>
+                  <div style={{ fontSize: 13 }}>每天早上播报今天的安排</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                    只在鲸聊运行时生效；当天有安排才会发；当天只发一次，12:00 前打开会补发。插件在线用 AI 播报，否则发固定摘要
+                  </div>
+                </div>
+                <button
+                  className={"switch" + (calendarMorningEnabled ? " on" : "")}
+                  onClick={() => setCalendarMorningEnabled(!calendarMorningEnabled)}
+                  aria-label="每天早报"
+                />
+              </div>
+              <div className="row between">
+                <div>
+                  <div style={{ fontSize: 13 }}>早报时间</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                    默认 08:00（主机本地时间）
+                  </div>
+                </div>
+                <input
+                  type="time"
+                  className="cal-time-input"
+                  value={calendarMorningTime}
+                  disabled={!calendarMorningEnabled}
+                  onChange={(event) => setCalendarMorningTime(event.target.value || "08:00")}
+                  aria-label="早报时间"
+                />
+              </div>
+
+              <div className="hint" style={{ textAlign: "left", marginTop: 4, lineHeight: 1.8 }}>
+                提醒只在鲸聊运行时触发；完全退出后错过的，下次打开会补看（超过 7 天的只留在日历里，不再弹窗）。
+                「不发」只关到点聊天提醒，不影响早报；早报由上面的开关单独控制。
               </div>
             </>
           )}

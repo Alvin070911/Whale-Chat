@@ -9,11 +9,11 @@
 ┌────────────── Windows（apps/desktop-ui + apps/host-node）──────────────┐
 │ Electron 主进程                                                        │
 │  ├─ 子进程：host.mjs（Node，主机服务）                                  │
-│  │   ├─ WebSocket  47800   消息 / 回执 / 同步 / 装扮 / 空间              │
+│  │   ├─ WebSocket  47800   消息 / 回执 / 同步 / 装扮 / 空间 / 日历        │
 │  │   ├─ HTTP       47801   媒体上传下载（Bearer 会话密钥鉴权）           │
 │  │   └─ HTTP       47802   本机 API（仅 127.0.0.1，带 x-whale-token）    │
 │  ├─ SQLite（node:sqlite，WAL）+ 媒体目录（按 sha256 命名）               │
-│  └─ 渲染进程：React 18 + Vite（聊天 / 空间 / 日记 / 设置）              │
+│  └─ 渲染进程：React 18 + Vite（聊天 / 空间 / 日历·日记 / 设置）          │
 └────────────────────────────────────────────────────────────────────────┘
         ▲ 同一网络直连 / 扫码配对 / X25519 + AES-256-GCM
         ▼
@@ -26,7 +26,9 @@
 
 DSH Desktop（同一台 Windows）
   └─ 插件 dsh-whale-chat-plugin
-       ├─ 连 47802 的 /plugin/events（SSE）收消息、POST /reply 回消息
+       ├─ 连 47802 的 /plugin/events（SSE）收消息 + calendar-chat、POST /reply 回消息
+       ├─ 解析聊天里的日历指令（[提醒]/[日程]/[任务]）→ POST /calendar
+       ├─ 到点/早报：用当前会话生成一句；失败/离线回退主机给的固定文案
        ├─ sessionController.prompt(…) 驱动 DSH 的 AI 会话
        ├─ 可选：dsh-voice-studio（说话 / 翻唱）、画图插件、faster-whisper（听写）
        └─ 把读取到的音色列表 POST /voice-options 给桌面下拉框
@@ -45,12 +47,12 @@ DSH Desktop（同一台 Windows）
 
 | 目录 | 职责 |
 |---|---|
-| `apps/host-node/` | 主机：协议服务、配对、SQLite、媒体、装扮、空间、本机 API |
-| `apps/desktop-ui/` | 桌面界面（Electron + React）、打包脚本、防火墙修复 |
+| `apps/host-node/` | 主机：协议服务、配对、SQLite、媒体、装扮、空间、日历/提醒调度、本机 API |
+| `apps/desktop-ui/` | 桌面界面（Electron + React，含日历/提醒弹窗/系统通知）、打包脚本、防火墙修复 |
 | `apps/android-kotlin/` | 安卓客户端（Kotlin + Compose） |
 | `packages/protocol-ts/` | 协议 TypeScript 实现（加密 / 帧 / 黄金向量），主机与界面共用 |
 | `packages/protocol/` | 早期 Dart 实现（旧 Flutter 端遗留，仅作对照） |
-| `plugins/dsh-whale-chat-plugin/` | DSH 插件：会话桥接、人格、行为层、语音/日记/表情包 |
+| `plugins/dsh-whale-chat-plugin/` | DSH 插件：会话桥接、人格、行为层、语音/日记/表情包、日历指令与 AI 提醒/早报 |
 | `installer/` | Inno Setup 安装包脚本 |
 
 ## 生命周期

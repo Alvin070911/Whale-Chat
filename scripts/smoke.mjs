@@ -457,6 +457,135 @@ async function main() {
     await post('/deco', { frame: null, bubble: null, pendants: [], background: null });
   }
 
+  // ---- 日历 / 任务 / 提醒 ----
+  {
+    const pad2 = (value) => String(value).padStart(2, '0');
+    const dateOf = (offset) => {
+      const d = new Date();
+      d.setDate(d.getDate() + offset);
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+    };
+    const del = (id, scope = 'single') =>
+      send('DELETE', '/calendar?id=' + encodeURIComponent(id) + '&scope=' + scope);
+    const cleanup = [];
+    const futureDay = dateOf(60);
+    const rangeFrom = futureDay;
+    const rangeTo = dateOf(90);
+    const stamp = Date.now();
+    try {
+      // 1) 新建日程（提前 10 分钟 → remindAt 可算出来）；用远日期，不会真的弹提醒
+      const evTitle = '冒烟日程 ' + stamp;
+      const ev = await post('/calendar', {
+        kind: 'event', title: evTitle, note: '冒烟测试', date: futureDay,
+        startTime: '10:00', endTime: '11:00', remindBefore: 10,
+      });
+      if (ev?.ok && ev?.item?.id) {
+        cleanup.push({ id: ev.item.id, future: false });
+        const expected = new Date(
+          Number(futureDay.slice(0, 4)), Number(futureDay.slice(5, 7)) - 1, Number(futureDay.slice(8, 10)), 9, 50,
+        ).getTime();
+        (ev.item.remindAt === expected ? ok : fail)('日历：新建日程，提前 10 分钟算出 remindAt', String(ev.item.remindAt));
+        (ev.item.startTime === '10:00' && ev.item.endTime === '11:00' && ev.item.author === 'pc' ? ok : fail)('日历：日程字段落库正确');
+      } else {
+        fail('日历：新建日程失败', JSON.stringify(ev).slice(0, 160));
+      }
+
+      // 2) 新建任务（无日期 → 待办）
+      const task = await post('/calendar', {
+        kind: 'task', title: '冒烟待办 ' + stamp, note: '', date: null,
+      });
+      if (task?.ok && task?.item?.id) {
+        cleanup.push({ id: task.item.id, future: false });
+        (task.item.date === null && task.item.remindAt === null && task.item.repeat === 'none' ? ok : fail)(
+          '日历：无日期任务进入待办，不设提醒',
+        );
+        const done = await post('/calendar/complete', { id: task.item.id, done: true });
+        (done?.item?.done === true && done.item.doneAt ? ok : fail)('日历：任务可标完成');
+      } else {
+        fail('日历：新建无日期任务失败', JSON.stringify(task).slice(0, 160));
+      }
+
+      // 3) 新建提醒（远日期）；snooze 可设置稍后
+      const reminder = await post('/calendar', {
+        kind: 'reminder', title: '冒烟提醒 ' + stamp, note: '', date: futureDay,
+        startTime: '21:00', remindBefore: 30,
+      });
+      if (reminder?.ok && reminder?.item?.id) {
+        cleanup.push({ id: reminder.item.id, future: false });
+        (reminder.item.remindBefore === 0 && reminder.item.remindAt === new Date(
+          Number(futureDay.slice(0, 4)), Number(futureDay.slice(5, 7)) - 1, Number(futureDay.slice(8, 10)), 21, 0,
+        ).getTime() ? ok : fail)('日历：提醒强制到点，忽略传入的提前量');
+        const snoozed = await post('/calendar/snooze', { id: reminder.item.id, minutes: 5 });
+        (snoozed?.item?.snoozeUntil > Date.now() ? ok : fail)('日历：提醒可稍后 5 分钟');
+      } else {
+        fail('日历：新建提醒失败', JSON.stringify(reminder).slice(0, 160));
+      }
+
+      // 4) 重复系列：每周，远日期开始；提前 -1 不提醒
+      const seriesTitle = '冒烟周会 ' + stamp;
+      const series = await post('/calendar', {
+        kind: 'event', title: seriesTitle, note: '', date: futureDay,
+        startTime: '09:00', endTime: '09:30', remindBefore: -1, repeat: 'weekly',
+      });
+      let seriesId = null;
+      if (series?.ok && series?.item?.id && series.item.seriesId) {
+        seriesId = series.item.seriesId;
+        cleanup.push({ id: series.item.id, future: true });
+        (series.created >= 3 ? ok : fail)('日历：每周重复生成多次（created=' + series.created + '）');
+        const before = await json('/calendar?from=' + rangeFrom + '&to=' + rangeTo);
+        const rows = (before.items ?? []).filter((item) => item.seriesId === seriesId);
+        (rows.length >= 2 ? ok : fail)('日历：范围查询能读到重复的多次', rows.length + ' 次');
+
+        // 从这一次起改标题
+        const edited = await patch('/calendar', { id: series.item.id, scope: 'future', title: seriesTitle + '（改）' });
+        (edited?.ok && edited?.updated >= 2 ? ok : fail)('日历：从这一次起修改重复系列', 'updated=' + edited?.updated);
+        const afterEdit = await json('/calendar?from=' + rangeFrom + '&to=' + rangeTo);
+        const editedRows = (afterEdit.items ?? []).filter((item) => item.seriesId === seriesId);
+        (editedRows.length >= 2 && editedRows.every((item) => item.title.endsWith('（改）')) ? ok : fail)(
+          '日历：重复系列修改后范围查询同步',
+        );
+
+        // 删除整个重复（从这次起）
+        const removed = await del(series.item.id, 'future');
+        (removed?.ok && removed?.removed >= 2 ? ok : fail)('日历：删除整个重复系列', 'removed=' + removed?.removed);
+        const afterDelete = await json('/calendar?from=' + rangeFrom + '&to=' + rangeTo);
+        const leftover = (afterDelete.items ?? []).filter((item) => item.seriesId === seriesId);
+        (leftover.length === 0 ? ok : fail)('日历：重复系列删除后范围查询干净');
+      } else {
+        fail('日历：新建每周重复失败', JSON.stringify(series).slice(0, 160));
+      }
+
+      // 5) 范围查询 + 待办 + 日记范围
+      const calendar = await json('/calendar?from=' + rangeFrom + '&to=' + rangeTo);
+      (Array.isArray(calendar.items) && Array.isArray(calendar.undated) ? ok : fail)('日历：GET 返回 items/undated');
+      (calendar.undated ?? []).some((item) => item.id === task?.item?.id) ? ok('日历：待办出现在 undated 里') : fail('待办没出现在 undated');
+      const diaryRange = await json('/diaries?from=' + dateOf(0) + '&to=' + dateOf(0));
+      (Array.isArray(diaryRange.diaries) ? ok : fail)('日记：支持 from/to 范围查询');
+
+      // 6) 空标题应 400
+      const bad = await fetch(API + '/calendar', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...auth },
+        body: JSON.stringify({ kind: 'task', title: '   ' }),
+      });
+      (bad.status === 400 ? ok : fail)('日历：空标题被 400 拒绝', 'status=' + bad.status);
+
+      // 7) claim 接口（不存在也返回 ok/claimed 布尔）
+      const claimed = await post('/calendar/claim', { batchId: 'smoke-claim-' + stamp });
+      (claimed?.ok === true && typeof claimed?.claimed === 'boolean' ? ok : fail)('日历：claim 接口可用');
+    } catch (error) {
+      fail('日历冒烟异常：' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      for (const item of cleanup) {
+        try {
+          await del(item.id, item.future ? 'future' : 'single');
+        } catch {
+          // 清理失败不影响其它步骤
+        }
+      }
+    }
+  }
+
   const failed = steps.filter((s) => !s.ok);
   console.log('');
   console.log(failed.length === 0 ? '全部通过（' + steps.length + ' 项）' : failed.length + ' 项失败：' + failed.map((s) => s.name).join('、'));

@@ -95,6 +95,16 @@ object Wire {
             },
         ).toString()
 
+    /** 日历：和 space/deco 同构，op + payload（get/save/complete/snooze/delete → state/refresh/saved/error）。 */
+    fun calendar(op: String, payload: JsonObject = JsonObject(emptyMap())): String =
+        frame(
+            "calendar",
+            buildJsonObject {
+                put("op", JsonPrimitive(op))
+                put("payload", payload)
+            },
+        ).toString()
+
     fun message(message: ChatMessage): JsonObject = frame("msg", message.toJson())
 
     fun ack(messageId: String, status: String): String =

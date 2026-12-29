@@ -1,9 +1,14 @@
 import type {
+  CalendarCreateInput,
+  CalendarItem,
+  CalendarScope,
+  CalendarUpdateInput,
   ConversationInfo,
   Health,
   HostEvent,
   Payload,
   Prefs,
+  ReminderOpenPayload,
   SpaceMoment,
   SpaceNote,
   SpacePhoto,
@@ -36,6 +41,12 @@ declare global {
       }>;
       notify(payload: { title: string; body: string; chatId: string }): Promise<boolean>;
       onNotifyOpen(handler: (chatId: string) => void): () => void;
+      /** 日历提醒：把窗口叫出来（最小化恢复 / 托盘显示 / 聚焦） */
+      reminderPopup(payload: { title?: string; body?: string }): Promise<boolean>;
+      /** 日历提醒：发一条静音 Windows 系统通知；点击后主进程发 reminder:open */
+      reminderNotify(payload: { title: string; body: string; date?: string }): Promise<boolean>;
+      /** 点击系统提醒通知后定位到日历/日期（返回取消监听函数） */
+      onReminderOpen(handler: (payload: ReminderOpenPayload) => void): () => void;
       onTrayMuted(handler: (muted: boolean) => void): () => void;
       winMinimize(): Promise<void>;
       winToggleMaximize(): Promise<boolean>;
@@ -197,6 +208,41 @@ export const api = {
   /** 日记：两个人各写各的，可带图片/表情包/文件。 */
   diaries: (limit = 200) =>
     request<{ diaries: DiaryEntry[] }>("/diaries?limit=" + limit).then((data) => data.diaries ?? []),
+  /** 日记：只取某个日期区间（日历月历/选中日用）。 */
+  diariesRange: (from: string, to: string) =>
+    request<{ diaries: DiaryEntry[] }>(
+      "/diaries?from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to),
+    ).then((data) => data.diaries ?? []),
+  // ---- 日历 / 任务 / 提醒 ----
+  calendar: (from: string, to: string) =>
+    request<{ items: CalendarItem[]; undated: CalendarItem[] }>(
+      "/calendar?from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to),
+    ).then((data) => ({ items: data.items ?? [], undated: data.undated ?? [] })),
+  createCalendarItem: (input: CalendarCreateInput) =>
+    request<{ ok: boolean; item: CalendarItem; created: number }>("/calendar", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateCalendarItem: (input: CalendarUpdateInput) =>
+    request<{ ok: boolean; item: CalendarItem; updated: number }>("/calendar", {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  completeCalendarItem: (id: string, done = true) =>
+    request<{ ok: boolean; item: CalendarItem }>("/calendar/complete", {
+      method: "POST",
+      body: JSON.stringify({ id, done }),
+    }),
+  snoozeCalendarItem: (id: string, minutes: number) =>
+    request<{ ok: boolean; item: CalendarItem }>("/calendar/snooze", {
+      method: "POST",
+      body: JSON.stringify({ id, minutes }),
+    }),
+  deleteCalendarItem: (id: string, scope: CalendarScope = "single") =>
+    request<{ ok: boolean; removed: number }>(
+      "/calendar?id=" + encodeURIComponent(id) + "&scope=" + encodeURIComponent(scope),
+      { method: "DELETE" },
+    ),
   addDiary: (entry: {
     text: string;
     date?: string;

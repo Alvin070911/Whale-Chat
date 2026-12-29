@@ -1,12 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, mediaUrl, setApiBase, subscribe , setApiToken } from "./api";
-import type { ConversationInfo, Health, PairingState, Prefs, State, TaskInfo, WhaleMessage } from "./types";
+import type {
+  CalendarDueBatch,
+  CalendarItem,
+  CalendarKind,
+  ConversationInfo,
+  Health,
+  PairingState,
+  Prefs,
+  ReminderOpenPayload,
+  State,
+  TaskInfo,
+  WhaleMessage,
+} from "./types";
 import { Shell, type Tab } from "./components/Shell";
 import { ContactList, ConversationList, MeEntries, MomentDetail, MomentList } from "./components/Panes";
 import QRCode from "qrcode";
 import SpaceView, { NotifyPanel } from "./components/SpaceView";
 import SpaceHome from "./components/SpaceHome";
-import DiaryPage, { DiaryIndex } from "./components/DiaryPage";
+import CalendarSide from "./components/CalendarSide";
+import CalendarPage from "./components/CalendarPage";
+import CalendarItemDialog, { type CalendarEditorState } from "./components/CalendarItemDialog";
+import ReminderHost from "./components/ReminderHost";
+import { KIND_LABEL, isValidDateStr, reminderBatchSummary, todayStr } from "./calendar-util";
 import MessageList from "./components/MessageList";
 import Composer from "./components/Composer";
 import { TaskBar } from "./components/TaskBar";
@@ -71,8 +87,12 @@ export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [conversations, setConversations] = useState<ConversationInfo[]>([]);
   const [messages, setMessages] = useState<WhaleMessage[]>([]);
-  /** 日记页：左边点日期，右边定位那一天 */
-  const [diaryDate, setDiaryDate] = useState<string | null>(null);
+  /** 日历：选中的日期（左侧月历、主区、提醒定位共用） */
+  const [calendarDate, setCalendarDate] = useState<string>(() => todayStr());
+  /** 新建/编辑弹窗（全局：左栏「接下来/待办」与主区都能打开） */
+  const [editor, setEditor] = useState<CalendarEditorState | null>(null);
+  /** 到点/错过的提醒批次队列（全局提醒弹窗按批次显示） */
+  const [dueBatches, setDueBatches] = useState<CalendarDueBatch[]>([]);
   const [latest, setLatest] = useState<Record<string, WhaleMessage>>({});
   /** 删消息后合并刷新状态，别一条一个请求 */
   const deleteTimer = useRef<number | null>(null);
@@ -83,7 +103,7 @@ export default function App() {
   const [failedSends, setFailedSends] = useState<{ id: string; chatId: string; text: string }[]>([]);
   const [dshPlugin, setDshPlugin] = useState<{ installed: boolean; enabled: boolean } | null>(null);
   const [pluginBannerDismissed, setPluginBannerDismissed] = useState(false);
-  const [shotTab, setShotTab] = useState<"look" | "deco" | "ai" | "notify" | undefined>(undefined);
+  const [shotTab, setShotTab] = useState<"look" | "deco" | "ai" | "notify" | "calendar" | undefined>(undefined);
   const [pluginInstalling, setPluginInstalling] = useState(false);
   const [active, setActive] = useState("chat");
   useEffect(() => {
@@ -95,7 +115,10 @@ export default function App() {
   useEffect(() => {
     const onChange = (event: Event) => {
       const detail = (event as CustomEvent).detail as Prefs | undefined;
-      if (detail) setPrefs(detail);
+      if (detail) {
+        prefsRef.current = detail;
+        setPrefs(detail);
+      }
     };
     window.addEventListener("whale:prefs", onChange);
     return () => window.removeEventListener("whale:prefs", onChange);
@@ -190,6 +213,10 @@ export default function App() {
   }, []);
   const activeRef = useRef("chat");
   const toastTimer = useRef<number | null>(null);
+  /** SSE 回调里读最新的 prefs（提醒弹窗 / 系统通知开关） */
+  const prefsRef = useRef<Prefs>({});
+  /** 日历/日记刷新合并：事件与本地操作在 120ms 内只拉一次，避免刷新风暴 */
+  const refreshTimer = useRef<number | null>(null);
 
   /** 刚删掉一批消息：10 秒内可以在消息列表下方点「撤销」 */
   const [recentDelete, setRecentDelete] = useState<{ ids: string[]; text: string } | null>(null);
@@ -199,6 +226,46 @@ export default function App() {
     setToast(text);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  /** 合并刷新：日历/日记事件与本地写操作在 120ms 内只触发一次重新拉取 */
+  const bumpRefresh = useCallback((delay = 120) => {
+    if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = null;
+      setRefreshKey((value) => value + 1);
+    }, delay);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
+    },
+    [],
+  );
+
+  // prefs 变了同步给 ref：SSE 回调里要读最新的提醒开关
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
+
+  /** 提醒弹窗：右上关闭只收起当前批次，不完成条目 */
+  const dismissDueBatch = useCallback((batchId: string) => {
+    setDueBatches((current) => current.filter((one) => one.batchId !== batchId));
+  }, []);
+
+  /** 提醒弹窗：某条「知道了 / 稍后」成功后从当前批次移除；批次空了就收起 */
+  const removeDueItems = useCallback((batchId: string, itemIds: string[]) => {
+    const removing = new Set(itemIds);
+    setDueBatches((current) =>
+      current
+        .map((batch) =>
+          batch.batchId === batchId
+            ? { ...batch, items: batch.items.filter((item) => !removing.has(item.id)) }
+            : batch,
+        )
+        .filter((batch) => batch.items.length > 0),
+    );
   }, []);
 
   const togglePin = useCallback((id: string) => {
@@ -237,6 +304,7 @@ export default function App() {
     setTasks(snapshot.tasks ?? []);
     setHealth(snapshot.health);
     setConversations(dedupeConversations(snapshot.conversations));
+    prefsRef.current = snapshot.prefs ?? {};
     setPrefs(snapshot.prefs ?? {});
     setPairing(snapshot.pairing);
     setUnreadByChat(snapshot.unreadByChat ?? {});
@@ -301,16 +369,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    // 截图专用：?shot=pair|deco|persona|space|diary 直接落到对应界面
-    const shot = new URLSearchParams(location.search).get("shot");
+    // 截图专用：?shot=pair|deco|persona|space|diary|calendar 直接落到对应界面
+    const query = new URLSearchParams(location.search);
+    const shot = query.get("shot");
     if (shot === "pair") setDialog("pair");
     if (shot === "deco") { setTab("settings"); setShotTab("deco"); }
     if (shot === "space") setTab("moments");
-    if (shot === "diary") setTab("diary");
-  if (shot === "convsettings") setPersonaFor("ai:default");
+    // 原「日记」页已并入日历：?shot=diary 与 ?shot=calendar 都落到日历 tab，可带 ?date=YYYY-MM-DD
+    if (shot === "diary" || shot === "calendar") {
+      setTab("calendar");
+      const dateParam = query.get("date");
+      if (dateParam && isValidDateStr(dateParam)) setCalendarDate(dateParam);
+    }
+    if (shot === "convsettings") setPersonaFor("ai:default");
     if (shot === "persona") setPersonaOpen(true);
     if (shot === "select") setSelecting(true);
     if (shot === "ai") { setTab("settings"); setShotTab("ai"); }
+    if (shot === "calendar-settings") { setTab("settings"); setShotTab("calendar"); }
   }, []);
 
   useEffect(() => {
@@ -479,8 +554,45 @@ export default function App() {
           void loadDeco();
           break;
         case "diary":
-          setRefreshKey((value) => value + 1);
+          bumpRefresh();
           break;
+        case "calendar":
+          bumpRefresh();
+          break;
+        case "calendar-due": {
+          // 主机把本轮到点/错过的条目组成一个批次；按批次排队显示，弹窗/通知都由这里触发
+          const batch = data as unknown as CalendarDueBatch;
+          if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) break;
+          setDueBatches((current) =>
+            current.some((one) => one.batchId === batch.batchId) ? current : [...current, batch],
+          );
+          bumpRefresh(0);
+          const prefsNow = prefsRef.current;
+          const summary = reminderBatchSummary(batch.items);
+          const firstItem = batch.items[0];
+          // 应用内提醒：把窗口叫出来（在托盘/最小化也会弹出）；overlay 由 ReminderHost 渲染
+          if (prefsNow.calendarPopup !== false) {
+            void window.whale
+              ?.reminderPopup?.({
+                title: batch.missed ? "错过的提醒" : "提醒",
+                body: batch.missed ? "有错过的提醒，打开日历看看" : summary.slice(0, 120),
+              })
+              .catch(() => undefined);
+          }
+          // Windows 系统通知：静音；错过的提醒不补发系统通知
+          if (prefsNow.calendarWindowsNotify !== false && !batch.missed) {
+            const notifyTitle =
+              batch.items.length > 1 ? "鲸聊 · 提醒" : "鲸聊 · " + (KIND_LABEL[firstItem.kind] ?? "提醒");
+            void window.whale
+              ?.reminderNotify?.({
+                title: notifyTitle,
+                body: summary.slice(0, 160),
+                date: firstItem.date ?? undefined,
+              })
+              .catch(() => undefined);
+          }
+          break;
+        }
         case "task": {
           const payload = data as unknown as { task?: TaskInfo; removed?: string };
           if (payload.removed) {
@@ -559,12 +671,19 @@ export default function App() {
       setTab("chat");
       void selectChat(chatId);
     });
+    // 点了系统提醒通知：主进程已把窗口显示/聚焦，这里切到日历并定位到提醒那天
+    const offReminder = window.whale?.onReminderOpen((payload: ReminderOpenPayload) => {
+      setTab("calendar");
+      if (payload?.date && isValidDateStr(payload.date)) setCalendarDate(payload.date);
+      bumpRefresh(0);
+    });
     const offMuted = window.whale?.onTrayMuted((muted: boolean) => setTrayMuted(muted));
     return () => {
       offNotify?.();
+      offReminder?.();
       offMuted?.();
     };
-  }, [selectChat]);
+  }, [selectChat, bumpRefresh]);
 
   // 多选模式下按 Esc 退出
   useEffect(() => {
@@ -718,8 +837,15 @@ export default function App() {
               onSelect={setMomentId}
               refreshKey={refreshKey}
             />
-          ) : tab === "diary" ? (
-            <DiaryIndex selected={diaryDate} onSelect={setDiaryDate} refreshKey={refreshKey} />
+          ) : tab === "calendar" ? (
+            <CalendarSide
+              selectedDate={calendarDate}
+              onSelectDate={setCalendarDate}
+              refreshKey={refreshKey}
+              onToast={showToast}
+              onEdit={(item: CalendarItem) => setEditor({ mode: "edit", item })}
+              onChanged={() => bumpRefresh(0)}
+            />
           ) : (
             <MeEntries
               avatarUrl={avatarUrlOf("pc", avatars)}
@@ -1026,12 +1152,14 @@ export default function App() {
           </div>
         )}
 
-        {tab === "diary" && (
-          <DiaryPage
+        {tab === "calendar" && (
+          <CalendarPage
+            date={calendarDate}
             refreshKey={refreshKey}
-            selected={diaryDate}
-            onSelect={setDiaryDate}
             onToast={showToast}
+            onNew={(kind: CalendarKind) => setEditor({ mode: "create", kind, date: calendarDate })}
+            onEdit={(item: CalendarItem) => setEditor({ mode: "edit", item })}
+            onChanged={() => bumpRefresh(0)}
           />
         )}
 
@@ -1538,6 +1666,31 @@ export default function App() {
         );
       })()}
       {pairing && !dialog && health?.phoneOnline ? null : null}
+
+      {/* 新建/编辑日程·任务·提醒（全局，左栏待办/接下来与主区都能打开） */}
+      {editor && (
+        <CalendarItemDialog
+          state={editor}
+          onClose={() => setEditor(null)}
+          onToast={showToast}
+          onSaved={(message) => {
+            setEditor(null);
+            bumpRefresh(0);
+            showToast(message);
+          }}
+        />
+      )}
+
+      {/* 到点/错过的提醒弹窗（全局，跨 tab 覆盖在最上层） */}
+      <ReminderHost
+        batches={dueBatches}
+        enabled={prefs.calendarPopup !== false}
+        onDismissBatch={dismissDueBatch}
+        onRemoveItems={removeDueItems}
+        onToast={showToast}
+        onChanged={() => bumpRefresh(0)}
+      />
+
       <ConfirmHost />
 
       {toast && <div className="toast">{toast}</div>}

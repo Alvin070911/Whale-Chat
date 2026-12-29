@@ -132,6 +132,8 @@ export const SettingsAi = mk([["M8.5 6H15.5A2.5 2.5 0 0 1 18 8.5V15.5A2.5 2.5 0 
 export const SettingsNotify = mk([["M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z", "s"], ["M12 3.5V5M10 21h4", "s"]]);
 /** N08 · 新增 · 设置分区：连接与更新 */
 export const SettingsSync = mk([["M20 11a8 8 0 0 0-14-4.5L4 8.5M4 4v4.5h4.5", "s"], ["M4 13a8 8 0 0 0 14 4.5l2-2M20 20v-4.5h-4.5", "s"]]);
+/** N09 · 新增 · 日历 / 日程 */
+export const CalendarIcon = mk([["M6.5 5.5H17.5A2.5 2.5 0 0 1 20 8V18A2.5 2.5 0 0 1 17.5 20.5H6.5A2.5 2.5 0 0 1 4 18V8A2.5 2.5 0 0 1 6.5 5.5Z", "s"], ["M8 3.5V6.5M16 3.5V6.5", "s"], ["M4 9.5h16", "s"], ["M8.5 14h2.2M13.3 14h2.2M8.5 17.5h2.2", "s"]]);
 
 /** 01 · 品牌鲸鱼：≥32px 自动换成大尺寸实心简化形 */
 export const WhaleLogo = (p: IconProps) => ((p.size ?? 24) >= 32 ? WhaleLarge(p) : WhaleMark(p));

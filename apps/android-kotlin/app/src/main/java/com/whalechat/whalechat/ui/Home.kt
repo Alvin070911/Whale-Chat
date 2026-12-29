@@ -46,12 +46,13 @@ import com.whalechat.whalechat.R
 import com.whalechat.whalechat.net.WhaleClient
 import com.whalechat.whalechat.protocol.ConversationInfo
 
-/** 首页：底部四个 Tab —— 聊天 / 联系人 / 动态 / 我的。 */
+/** 首页：底部五个 Tab —— 聊天 / 联系人 / 动态 / 日历 / 我的。 */
 @Composable
 fun HomeScreen(client: WhaleClient, onUnpaired: () -> Unit) {
     var tab by remember { mutableStateOf(0) }
-    // 深链 whale://shot/space|contacts|mine|chat 直接切到对应 tab
+    // 深链 whale://shot/space|contacts|calendar|mine|chat 直接切到对应 tab（diary 兼容旧链接）
     val shot by Whale.shotPage.collectAsState()
+    val calendarTarget by Whale.calendarTargetDate.collectAsState()
     var openChatId by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableStateOf<String?>(null) }
     var detailId by remember { mutableStateOf<String?>(null) }
@@ -60,7 +61,8 @@ fun HomeScreen(client: WhaleClient, onUnpaired: () -> Unit) {
             "chat" -> 0
             "contacts" -> 1
             "space" -> 2
-            "mine" -> 3
+            "calendar", "diary" -> 3
+            "mine" -> 4
             else -> null
         }
         if (target != null) {
@@ -71,6 +73,15 @@ fun HomeScreen(client: WhaleClient, onUnpaired: () -> Unit) {
             tab = 2
             page = shot
             Whale.shotPage.value = null
+        }
+    }
+    // 通知点击 / 深链带日期：切到日历（具体定位由 CalendarScreen 消费 calendarTarget）
+    androidx.compose.runtime.LaunchedEffect(calendarTarget) {
+        if (calendarTarget != null) {
+            tab = 3
+            openChatId = null
+            page = null
+            detailId = null
         }
     }
 
@@ -94,6 +105,7 @@ fun HomeScreen(client: WhaleClient, onUnpaired: () -> Unit) {
                     0 -> ChatListTab(client) { openChatId = it }
                     1 -> ContactsTab(client) { openChatId = it }
                     2 -> MomentsTab(client, onOpenPage = { page = it }, onOpenDetail = { detailId = it })
+                    3 -> CalendarScreen(client)
                     else -> ProfileTab(client, onUnpaired = onUnpaired, onOpenPage = { page = it })
                 }
             }
@@ -119,6 +131,7 @@ private fun BottomBar(current: Int, onSelect: (Int) -> Unit) {
         R.drawable.ic_chat to "聊天",
         R.drawable.ic_contacts to "联系人",
         R.drawable.ic_globe to "动态",
+        R.drawable.ic_calendar to "日历",
         R.drawable.ic_user to "我的",
     )
     androidx.compose.foundation.layout.BoxWithConstraints(

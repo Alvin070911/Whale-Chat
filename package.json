@@ -1,8 +1,9 @@
 {
   "name": "whale-chat",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "鲸聊 WhaleChat — 端到端加密聊天 + DSH AI 对话",
+  "license": "Apache-2.0",
   "type": "module",
   "workspaces": [
     "packages/protocol-ts",
@@ -27,7 +28,6 @@
   "devDependencies": {
     "electron": "^45.3.2"
   },
-  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Alvin070911/Whale-Chat.git"

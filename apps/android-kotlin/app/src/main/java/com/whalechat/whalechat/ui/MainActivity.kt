@@ -143,6 +143,19 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         Whale.pendingPair.value = intent.dataString
+        // 通知点击 / 深链：切到日历并定位到指定日期
+        intent.data?.let { uri ->
+            if (uri.scheme == "whale" && uri.host == "shot") {
+                Whale.shotPage.value = uri.pathSegments.firstOrNull()
+                if (uri.pathSegments.firstOrNull() == "calendar") {
+                    uri.getQueryParameter("date")?.takeIf { it.isNotBlank() }?.let { Whale.calendarTargetDate.value = it }
+                }
+            }
+        }
+        intent.getStringExtra("calendarDate")?.takeIf { it.isNotBlank() }?.let {
+            Whale.calendarTargetDate.value = it
+            Whale.shotPage.value = "calendar"
+        }
     }
 
     override fun onResume() {
@@ -158,11 +171,19 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Whale.init(applicationContext)
-        // 截图辅助深链：whale://shot/<page>
+        // 截图辅助深链：whale://shot/<page>；日历可带 ?date=YYYY-MM-DD 直接定位到某天
         intent?.data?.let { uri ->
             if (uri.scheme == "whale" && uri.host == "shot") {
                 Whale.shotPage.value = uri.pathSegments.firstOrNull()
+                if (uri.pathSegments.firstOrNull() == "calendar") {
+                    uri.getQueryParameter("date")?.takeIf { it.isNotBlank() }?.let { Whale.calendarTargetDate.value = it }
+                }
             }
+        }
+        // 本地提醒通知点击：打开日历并定位到那一天
+        intent?.getStringExtra("calendarDate")?.takeIf { it.isNotBlank() }?.let {
+            Whale.calendarTargetDate.value = it
+            Whale.shotPage.value = "calendar"
         }
         // 3.5.1：用户手动覆盖优先，否则跟随系统（areAnimatorsEnabled + 动画倍率）
         Motion.override = when (Whale.prefs.motionMode) {

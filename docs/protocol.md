@@ -34,6 +34,7 @@
 | `conversation.create` / `conversation.created` | 双向 | 新建 AI 会话 |
 | `space` | 双向 | 空间（说说 / 相册 / 留言）的 op + payload |
 | `deco` | 双向 | 装扮的 set / get / catalog |
+| `calendar` | 双向 | 日历 / 任务 / 提醒的 op + payload（见第 7 节） |
 | `ping` / `pong` | 双向 | 空 |
 | `error` | 双向 | `code, message` |
 
@@ -95,3 +96,24 @@ header = {"t":"<transferId>","i":<index>,"n":<total>}
 - PC 存全量并维护 `seq`；手机存最近历史
 - 手机连上先发 `hello.since = 本机最大 seq`，PC 回 `welcome.cursor`；落后就 `sync.req` 分页补齐
 - 媒体不随同步下发，聊天页按需 HTTP 拉取
+
+## 7. 日历同步（`calendar` 帧）
+
+帧形状与 `space` / `deco` 相同：`{"v":1,"type":"calendar","body":{"op":"…","payload":{…}}}`，走现有加密通道；不兼容改动才升协议版本，所以 v1 保持不变。
+
+| op | 方向 | payload | 说明 |
+|---|---|---|---|
+| `get` | 手机 → PC | `{from, to}` | 请求日期区间（含首尾）；PC 回 `state` |
+| `save` | 手机 → PC | `{id?, scope?, kind, title, note?, date?, startTime?, endTime?, remindBefore?, repeat?}` | 无 `id` 新建（author=mobile）；有 `id` 编辑（`scope=single|future`） |
+| `complete` | 手机 → PC | `{id, done?}` | 标完成/取消完成（只影响这一条 occurrence） |
+| `snooze` | 手机 → PC | `{id, minutes}` | 稍后提醒 |
+| `delete` | 手机 → PC | `{id, scope?}` | 删除；`scope=single|future` |
+| `state` | PC → 手机 | `{from, to, items, undated, diaries}` | 请求区间的日历条目、无日期待办、只读日记 |
+| `refresh` | PC → 手机 | `{}` | 数据变了，手机重新发 `calendar.get` 拉当前范围 |
+| `saved` | PC → 手机 | `{ok, id?, item?}` | 写操作成功 |
+| `error` | PC → 手机 | `{message}` | 写操作失败（校验/不存在等） |
+
+- `items` / `undated` 字段与 REST `/calendar` 完全一致（`CalendarItem`，见 `docs/日历.md` / `docs/插件端口.md`）；`diaries` 是 `DiaryRow` 数组。
+- 写操作成功后 PC 向所有已连接手机广播 `refresh`；手机收到后重发自己的 `calendar.get`。
+- `get` 的 `state` 只回给发起请求的那台设备，避免多台手机互相覆盖范围。
+- 手机收到 `welcome` 后自己发一次 `calendar.get`；主机不主动推初始状态。

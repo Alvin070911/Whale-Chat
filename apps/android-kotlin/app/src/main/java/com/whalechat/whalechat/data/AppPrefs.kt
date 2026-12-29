@@ -144,6 +144,16 @@ class AppPrefs(context: Context) {
         get() = prefs.getString("quietTo", "") ?: ""
         set(value) = prefs.edit().putString("quietTo", value).apply()
 
+    /** 最近一次日历快照（JSON），离线时日历页仍可看；由 WhaleClient 读写。 */
+    var calendarCache: String?
+        get() = prefs.getString("calendarCache", null)
+        set(value) = prefs.edit().putString("calendarCache", value).apply()
+
+    /** 已排的本地提醒 requestCode 列表（逗号分隔），重新排程前先取消旧的。 */
+    var calendarAlarmIds: String
+        get() = prefs.getString("calendarAlarmIds", "") ?: ""
+        set(value) = prefs.edit().putString("calendarAlarmIds", value).apply()
+
     var paired: Boolean
         get() = !deviceId.isNullOrEmpty() && !hostPublicKey.isNullOrEmpty() && host.isNotEmpty()
         set(value) {

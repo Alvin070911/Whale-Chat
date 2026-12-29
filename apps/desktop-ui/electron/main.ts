@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } from "electron";
+import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, shell } from "electron";
 import { spawn, ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync , rmSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -213,6 +213,19 @@ function createWindow(): void {
     shell.openExternal(url).catch(() => undefined);
     return { action: "deny" };
   });
+}
+
+/** 把主窗口叫到前台：最小化恢复、托盘隐藏时显示、聚焦（日历提醒用）。 */
+function showMainWindow(): boolean {
+  if (!win || win.isDestroyed()) return false;
+  try {
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    win.focus();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 let trayMuted = false;
@@ -541,7 +554,40 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
 
   // 新消息提醒：什么都不弹。Windows 的系统通知自带「噔噔」提示音，闪任务栏也可能被系统
   // 关联提示音，索性全部去掉——未读角标和托盘图标已经能看出来。
+  // 注意：普通消息的 notify:show 保持 no-op，不要和下面的日历提醒混在一起。
   ipcMain.handle("notify:show", () => true);
+
+  // 日历提醒：到点把窗口叫出来（窗口在托盘或最小化时也要弹出来）；应用内弹窗由渲染进程显示。
+  ipcMain.handle("reminder:popup", (_event, _payload: { title?: string; body?: string } = {}) => {
+    return showMainWindow();
+  });
+
+  // 日历提醒：发一条 Windows 静音系统通知（silent:true，不响、不动 setAudioMuted）。
+  // 点击通知 → 显示/聚焦窗口，并通知渲染进程切到日历/提醒那天。错过的提醒由渲染进程决定不调用。
+  ipcMain.handle(
+    "reminder:notify",
+    (_event, payload: { title?: string; body?: string; date?: string } = {}) => {
+      try {
+        if (!Notification.isSupported()) return false;
+        const title = String(payload?.title ?? "鲸聊提醒");
+        const body = String(payload?.body ?? "");
+        const date = typeof payload?.date === "string" ? payload.date : undefined;
+        const notice = new Notification({
+          title,
+          body,
+          silent: true,
+          icon: iconPath() || undefined,
+        });
+        notice.on("click", () => {
+          if (showMainWindow()) win?.webContents.send("reminder:open", { title, body, date });
+        });
+        notice.show();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  );
 
   ipcMain.handle("update:check", async (_event, feedUrl: string) => {
     try {

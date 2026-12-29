@@ -28,6 +28,28 @@ const samples: WireFrame[] = [
     ],
   },
   { type: "call", callId: "c1", signal: "offer", media: "video", sdp: "v=0" },
+  { type: "calendar", op: "get", payload: { from: "2026-12-01", to: "2026-12-31" } },
+  {
+    type: "calendar",
+    op: "state",
+    payload: {
+      from: "2026-12-01",
+      to: "2026-12-31",
+      items: [
+        {
+          id: "c_1", seriesId: null, kind: "reminder", title: "吃药", note: "",
+          date: "2026-12-27", startTime: "21:00", endTime: null, remindBefore: 0,
+          remindAt: 1798376400000, repeat: "none", done: false, doneAt: null,
+          remindedAt: null, snoozeUntil: null, author: "mobile", createdAt: 1, updatedAt: 1,
+        },
+      ],
+      undated: [],
+      diaries: [{ id: "d_1", date: "2026-12-27", author: "pc", text: "开心", mood: "开心", media: [], createdAt: 2 }],
+    },
+  },
+  { type: "calendar", op: "refresh", payload: {} },
+  { type: "calendar", op: "saved", payload: { ok: true, id: "c_1", item: { id: "c_1" } } },
+  { type: "calendar", op: "error", payload: { message: "标题不能为空" } },
   { type: "ping" },
   { type: "pong" },
   { type: "error", code: "unpaired", message: "没配对" },
@@ -52,5 +74,18 @@ describe("控制帧", () => {
 
   it("ack 只接受 delivered/read", () => {
     expect(() => frameFromJson({ v: 1, type: "ack", body: { messageId: "m", status: "sent" } })).toThrow();
+  });
+
+  it("calendar 帧：op 必填、payload 缺省为空对象", () => {
+    const frame = frameFromJson({ v: 1, type: "calendar", body: { op: "refresh" } });
+    expect(frame.type).toBe("calendar");
+    if (frame.type === "calendar") {
+      expect(frame.op).toBe("refresh");
+      expect(frame.payload).toEqual({});
+    }
+    expect(() => frameFromJson({ v: 1, type: "calendar", body: {} })).toThrow();
+    expect(() =>
+      frameFromJson({ v: 1, type: "calendar", body: { op: "state", payload: [] } }),
+    ).toThrow();
   });
 });

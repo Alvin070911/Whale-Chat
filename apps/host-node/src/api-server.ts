@@ -3,6 +3,7 @@ import path from "node:path";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { MessagePayload, WhaleMessage, messageToJson } from "@whale/protocol";
 import { HostService } from "./host.js";
+import { CalendarError } from "./calendar.js";
 import { readBody } from "./media-server.js";
 
 /** 本地日期（YYYY-MM-DD）：日记按天存，用本机时区算。 */
@@ -93,8 +94,9 @@ export class LocalApiServer {
         this.clients.delete(client);
       }
     }
-    // 新消息 / 会话设置改动也推给 DSH 插件，插件不用轮询
-    if (event.type === "message" || event.type === "conversations") {
+    if (this.clients.size === 0 && this.host.uiOnline) this.host.setUiOnline(false);
+    // 新消息 / 会话设置改动 / 日历聊天批次（只给插件，UI 不需要）也推给 DSH 插件，插件不用轮询
+    if (event.type === "message" || event.type === "conversations" || event.type === "calendar-chat") {
       for (const client of this.pluginClients) {
         try {
           client.write(payload);
@@ -219,7 +221,13 @@ export class LocalApiServer {
       });
       response.write("retry: 1000\n\n");
       this.clients.add(response);
-      request.on("close", () => this.clients.delete(response));
+      // UI 上线：让 host 刷出离线期间攒下的 calendar-due 批次，并立刻跑一次到点检查
+      this.host.setUiOnline(true);
+      request.on("close", () => {
+        this.clients.delete(response);
+        // 最后一个 UI 断开才算离线；插件 /plugin/events 不参与 uiOnline
+        this.host.setUiOnline(this.clients.size > 0);
+      });
       return;
     }
 
@@ -325,6 +333,18 @@ export class LocalApiServer {
           this.json(response, 200, { diaries: this.host.diariesOfDate(date) });
           return;
         }
+        // 带 from/to 时返回该日期区间（日历页/Android 只读展示）；没有 from/to 保持旧行为（date / limit）
+        const fromRaw = (url.searchParams.get("from") ?? "").trim();
+        const toRaw = (url.searchParams.get("to") ?? "").trim();
+        if (fromRaw || toRaw) {
+          try {
+            const range = this.host.calendar.parseRange(fromRaw, toRaw);
+            this.json(response, 200, { diaries: this.host.listDiariesBetween(range.from, range.to) });
+          } catch (error) {
+            this.calendarError(response, error);
+          }
+          return;
+        }
         const limit = Number(url.searchParams.get("limit") ?? 200) || 200;
         this.json(response, 200, { diaries: this.host.listDiaries(limit) });
         return;
@@ -365,6 +385,89 @@ export class LocalApiServer {
         this.json(response, 200, { ok: this.host.removeDiary(id) });
         return;
       }
+    }
+
+    // ---- 日历 / 任务 / 提醒（桌面 UI、DSH 插件、Android 共用同一套业务；WS 走 host.onFrame 的 calendar 帧） ----
+    if (route === "/calendar") {
+      if (request.method === "GET") {
+        try {
+          this.json(response, 200, this.host.calendarList(url.searchParams.get("from"), url.searchParams.get("to")));
+        } catch (error) {
+          this.calendarError(response, error);
+        }
+        return;
+      }
+      if (request.method === "POST") {
+        try {
+          const body = await this.body(request);
+          const created = this.host.createCalendarItem(body);
+          // 响应瘦身：只回首条/当前行 + 创建行数，系列其余行由 GET 拉
+          this.json(response, 200, { ok: true, item: created.item, created: created.created });
+        } catch (error) {
+          this.calendarError(response, error);
+        }
+        return;
+      }
+      if (request.method === "PATCH") {
+        try {
+          const body = await this.body(request);
+          const updated = this.host.updateCalendarItem(body);
+          this.json(response, 200, { ok: true, item: updated.item, updated: updated.updated });
+        } catch (error) {
+          this.calendarError(response, error);
+        }
+        return;
+      }
+      if (request.method === "DELETE") {
+        try {
+          const removed = this.host.deleteCalendarItem(
+            url.searchParams.get("id") ?? "",
+            url.searchParams.get("scope") ?? undefined,
+          );
+          this.json(response, 200, { ok: true, removed: removed.removed });
+        } catch (error) {
+          this.calendarError(response, error);
+        }
+        return;
+      }
+    }
+
+    // 完成 / 取消完成（默认 done=true）
+    if (request.method === "POST" && route === "/calendar/complete") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, { ok: true, item: this.host.completeCalendarItem(body.id, body.done) });
+      } catch (error) {
+        this.calendarError(response, error);
+      }
+      return;
+    }
+
+    // 稍后提醒（1–120 分钟）
+    if (request.method === "POST" && route === "/calendar/snooze") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, { ok: true, item: this.host.snoozeCalendarItem(body.id, body.minutes) });
+      } catch (error) {
+        this.calendarError(response, error);
+      }
+      return;
+    }
+
+    // 插件认领 AI 聊天批次：取消 45 秒兜底
+    if (request.method === "POST" && route === "/calendar/claim") {
+      try {
+        const body = await this.body(request);
+        const batchId = typeof body.batchId === "string" ? body.batchId.trim() : "";
+        if (!batchId) {
+          this.json(response, 400, { error: "缺少 batchId" });
+          return;
+        }
+        this.json(response, 200, { ok: true, claimed: this.host.claimCalendarBatch(batchId) });
+      } catch (error) {
+        this.calendarError(response, error);
+      }
+      return;
     }
 
     // ---- 声音插件的音色列表（插件上报 → 桌面「本对话设置」下拉框） ----
@@ -1298,6 +1401,20 @@ if (request.method === "GET" && route.startsWith("/media/")) {
     if (chatId) found = found.filter((m) => m.chatId === chatId);
     if (from) found = found.filter((m) => m.sender === from);
     return found;
+  }
+
+  /** 日历接口错误 → JSON：业务校验 400 / 不存在 404、请求体坏了 400、其余 500。 */
+  private calendarError(response: ServerResponse, error: unknown): void {
+    if (error instanceof CalendarError) {
+      this.json(response, error.status, { error: error.message });
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof SyntaxError || message.startsWith("请求体")) {
+      this.json(response, 400, { error: "请求体不是合法的 JSON 对象" });
+      return;
+    }
+    this.json(response, 500, { error: message });
   }
 
   private async body(request: IncomingMessage): Promise<Record<string, unknown>> {

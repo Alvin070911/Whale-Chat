@@ -18,6 +18,9 @@ object Whale {
     /** 截图辅助：whale://shot/space 这类链接用来直接落到指定页面。 */
     val shotPage = MutableStateFlow<String?>(null)
 
+    /** 日历定位：通知点击 / whale://shot/calendar?date=YYYY-MM-DD 让日历页跳到某一天；消费后清空。 */
+    val calendarTargetDate = MutableStateFlow<String?>(null)
+
     /** 从链接（whale://pair?...）进来的待配对信息。 */
     val pendingPair = MutableStateFlow<String?>(null)
 
@@ -42,6 +45,12 @@ object Whale {
         client.onSendError = { reason ->
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 android.widget.Toast.makeText(context, reason, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        // 日历写操作失败 / 离线操作 → Toast（离线只读缓存，不假装保存成功）
+        client.onCalendarToast = { reason ->
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(context, reason, android.widget.Toast.LENGTH_SHORT).show()
             }
         }
         darkState.value = prefs.theme == "dark"
