@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type DiaryEntry } from "../api";
-import type { CalendarItem, CalendarKind, CalendarScope } from "../types";
+import type { CalendarDayInfo, CalendarItem, CalendarKind, CalendarScope } from "../types";
 import {
+  FESTIVAL_KIND_LABEL,
   KIND_LABEL,
+  extraHolidayName,
   formatDateCN,
+  holidayBadge,
   isItemMissed,
   itemBadges,
   itemTimeLabel,
+  sortFestivals,
   sortCalendarItems,
   todayStr,
   weekdayCN,
@@ -34,6 +38,7 @@ export default function CalendarPage({
 }) {
   const [items, setItems] = useState<CalendarItem[]>([]);
   const [diaries, setDiaries] = useState<DiaryEntry[]>([]);
+  const [dayInfo, setDayInfo] = useState<CalendarDayInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -51,6 +56,7 @@ export default function CalendarPage({
     if (switched) {
       setItems([]);
       setDiaries([]);
+      setDayInfo(null);
       setExpanded(new Set());
       setPreview(null);
       setDeleteTarget(null);
@@ -63,6 +69,7 @@ export default function CalendarPage({
       .then((data) => {
         if (cancelled) return;
         setItems(data.items.filter((item) => item.date === date));
+        setDayInfo(data.days.find((day) => day.date === date) ?? null);
       })
       .catch(() => {
         if (cancelled) return;
@@ -95,6 +102,9 @@ export default function CalendarPage({
   const now = Date.now();
   const isToday = date === today;
   const isFuture = date > today;
+  const dayFestivals = sortFestivals(dayInfo?.festivals);
+  const restBadge = holidayBadge(dayInfo);
+  const extraHoliday = extraHolidayName(dayInfo);
 
   const toggleDone = async (item: CalendarItem) => {
     if (busyIds.has(item.id)) return;
@@ -175,6 +185,29 @@ export default function CalendarPage({
               {isToday && <span className="cal-today-tag">今天</span>}
               {isFuture && <span className="cal-future-tag">未来</span>}
             </div>
+            {(restBadge || dayFestivals.length > 0 || extraHoliday) && (
+              <div className="cal-day-tags" aria-label="当天节日与休班">
+                {restBadge && (
+                  <span className={"cal-holiday-tag " + restBadge.kind} title={restBadge.title}>
+                    {restBadge.label}
+                  </span>
+                )}
+                {dayFestivals.map((festival) => (
+                  <span
+                    key={festival.kind + ":" + festival.name}
+                    className={"cal-day-festival kind-" + festival.kind}
+                    title={FESTIVAL_KIND_LABEL[festival.kind]}
+                  >
+                    {festival.name}
+                  </span>
+                ))}
+                {extraHoliday && (
+                  <span className="cal-day-holiday-name" title="官方假期安排">
+                    {extraHoliday}
+                  </span>
+                )}
+              </div>
+            )}
             <div className="cal-head-sub">当天安排、提醒和日记都在这里；点左边月历换一天</div>
           </div>
         </div>

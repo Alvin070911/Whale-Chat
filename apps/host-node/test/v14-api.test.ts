@@ -1,0 +1,208 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { HostService } from "../src/host.js";
+import { resolvePaths } from "../src/paths.js";
+
+process.env.WHALE_NO_BRIDGE = "1";
+process.env.WHALE_WS_PORT = "0";
+process.env.WHALE_MEDIA_PORT = "0";
+process.env.WHALE_API_PORT = "0";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+interface Sse {
+  events: { type: string; data?: any }[];
+  waitFor(type: string, predicate?: (event: any) => boolean, timeoutMs?: number): Promise<any>;
+  close(): void;
+}
+
+async function openSse(url: string): Promise<Sse> {
+  const controller = new AbortController();
+  const response = await fetch(url, { signal: controller.signal, headers: { accept: "text/event-stream" } });
+  expect(response.ok).toBe(true);
+  const events: { type: string; data?: any }[] = [];
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const pump = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index = buffer.indexOf("\n\n");
+        while (index >= 0) {
+          const chunk = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          for (const line of chunk.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            try { events.push(JSON.parse(line.slice(6))); } catch { /* ignore */ }
+          }
+          index = buffer.indexOf("\n\n");
+        }
+      }
+    } catch { /* aborted */ }
+  })();
+  return {
+    events,
+    async waitFor(type, predicate = () => true, timeoutMs = 4000) {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const found = events.find((event) => event.type === type && predicate(event));
+        if (found) return found;
+        await sleep(15);
+      }
+      throw new Error("等不到事件 " + type + "；收到 " + events.map((e) => e.type).join(","));
+    },
+    close() { controller.abort(); void pump; },
+  };
+}
+
+const cleanups: Array<{ host: HostService; dir: string; sse: Sse[] }> = [];
+afterEach(async () => {
+  while (cleanups.length) {
+    const item = cleanups.pop()!;
+    for (const sse of item.sse) sse.close();
+    try { await item.host.stop(); } catch { /* ignore */ }
+    try { item.host.dispose(); } catch { /* ignore */ }
+    try { rmSync(item.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+async function boot(options: ConstructorParameters<typeof HostService>[1] = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "whale-v14-api-"));
+  const host = new HostService(resolvePaths(dir), options);
+  host.init();
+  await host.start();
+  const base = "http://127.0.0.1:" + host.apiPort;
+  const sse: Sse[] = [];
+  cleanups.push({ host, dir, sse });
+  const call = async (method: string, route: string, body?: unknown, token = true) => {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (token) headers["x-whale-token"] = host.apiToken;
+    const response = await fetch(base + route, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    let parsed: any = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+    return { status: response.status, body: parsed };
+  };
+  return { host, base, call, sse };
+}
+
+function simpleAnswers(meta: any): Record<string, { selected: string[] }> {
+  const out: Record<string, { selected: string[] }> = {};
+  for (const q of meta.questions) {
+    if (q.mode !== "both") continue;
+    out[q.id] = { selected: [q.options[0].id] };
+  }
+  return out;
+}
+
+describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
+  it("POST/PATCH /conversations 新字段往返，空串清空，非法值归一化", async () => {
+    const { call } = await boot();
+    const created = await call("POST", "/conversations", {
+      title: "小满", role: "", persona: "# 人格卡 · 小满", language: "ja", relationship: "同学", avatarMediaId: "abc123", autoTranslate: false,
+    });
+    expect(created.status).toBe(200);
+    const conv = created.body.conversation;
+    expect(conv).toMatchObject({ title: "小满", language: "ja", relationship: "同学", avatarMediaId: "abc123", autoTranslate: false });
+    expect(conv.persona).toContain("人格卡");
+    const patched = await call("PATCH", "/conversations", { id: conv.id, relationship: "朋友", persona: "", language: "bad", autoTranslate: true });
+    expect(patched.status).toBe(200);
+    expect(patched.body.conversation).toMatchObject({ relationship: "朋友", persona: "", language: "zh", autoTranslate: true, avatarMediaId: "abc123" });
+    const list = await call("GET", "/conversations", undefined, false);
+    expect(list.body.conversations.find((c: any) => c.id === conv.id)).toMatchObject({ relationship: "朋友", language: "zh", autoTranslate: true });
+  });
+
+  it("人格参考模板与题库：下载新参考、生成、校验错误、鉴权", async () => {
+    const { base, call } = await boot();
+    const tpl = await fetch(base + "/persona/template");
+    expect(tpl.status).toBe(200);
+    expect(tpl.headers.get("content-type") ?? "").toContain("text/markdown");
+    expect(tpl.headers.get("content-disposition") ?? "").toContain("whalechat-persona-reference.md");
+    const tplText = await tpl.text();
+    expect(tplText).toContain("# 人格卡");
+    expect(tplText).toContain("## 硬格式");
+    const metaRes = await call("GET", "/persona/quiz", undefined, false);
+    expect(metaRes.status).toBe(200);
+    const meta = metaRes.body;
+    expect(meta.modes.map((m: any) => m.count)).toEqual([6, 12]);
+    expect(meta.questions.some((q: any) => q.id === "relationship" && q.allowCustom)).toBe(true);
+    expect(meta.relationshipPresets).toContain("朋友");
+    const noToken = await call("POST", "/persona/quiz", { mode: "simple", name: "小满", answers: {} }, false);
+    expect(noToken.status).toBe(401);
+    const bad = await call("POST", "/persona/quiz", { mode: "simple", name: "", answers: {} });
+    expect(bad.status).toBe(400);
+    expect(String(bad.body.error)).toContain("名字");
+    const answers = simpleAnswers(meta);
+    const made = await call("POST", "/persona/quiz", { mode: "simple", name: "小满", answers });
+    expect(made.status).toBe(200);
+    expect(made.body).toMatchObject({ ok: true, name: "小满" });
+    expect(made.body.markdown).toContain("小满");
+    expect(made.body.markdown).toContain("## 硬格式");
+    expect(made.body.relationship).toBeTruthy();
+    expect(String(made.body.filename)).toContain("小满");
+    expect(String(made.body.filename)).toContain("人格卡");
+    const missing = { ...answers };
+    delete missing.relationship;
+    const incomplete = await call("POST", "/persona/quiz", { mode: "simple", name: "小满", answers: missing });
+    expect(incomplete.status).toBe(400);
+  });
+
+  it("翻译事件流：translate 只给插件、translation 给 UI；结果写库并可查询；缓存命中", async () => {
+    const { host, base, call } = await boot();
+    const ui = await openSse(base + "/events");
+    const plugin = await openSse(base + "/plugin/events");
+    cleanups.at(-1)!.sse.push(ui, plugin);
+    await plugin.waitFor("ready");
+    const created = await call("POST", "/conversations", { title: "日语朋友", language: "ja" });
+    const chatId = created.body.conversation.id;
+    const sent = await host.sendText("今天好累", { chatId });
+    const jobEvent = await plugin.waitFor("translate", (event) => event.data?.messageId === sent.id);
+    expect(jobEvent.data).toMatchObject({ chatId, messageId: sent.id, targetLang: "ja", text: "今天好累" });
+    expect(ui.events.some((e) => e.type === "translate")).toBe(false);
+    await ui.waitFor("translation", (event) => event.data?.messageId === sent.id && event.data?.status === "pending");
+    const pluginTruth = plugin.events.length;
+    const result = await call("POST", "/translate/result", { jobId: jobEvent.data.jobId, ok: true, text: "今日はとても疲れた" });
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({ ok: true, accepted: true });
+    const ready = await ui.waitFor("translation", (event) => event.data?.messageId === sent.id && event.data?.status === "ready");
+    expect(ready.data).toMatchObject({ lang: "ja", text: "今日はとても疲れた" });
+    await sleep(40);
+    expect(plugin.events.slice(pluginTruth).some((e) => e.type === "translation")).toBe(false);
+    const list = await call("GET", "/translations?chatId=" + encodeURIComponent(chatId), undefined, false);
+    expect(list.status).toBe(200);
+    expect(list.body.translations).toHaveLength(1);
+    expect(list.body.translations[0]).toMatchObject({ messageId: sent.id, chatId, lang: "ja", text: "今日はとても疲れた" });
+    const cached = await call("POST", "/translate", { messageId: sent.id });
+    expect(cached.status).toBe(200);
+    expect(cached.body).toMatchObject({ ok: true, translation: { messageId: sent.id, lang: "ja", text: "今日はとても疲れた" } });
+    // 不存在的消息 / 不存在的 job
+    const missing = await call("POST", "/translate", { messageId: "m_missing" });
+    expect(missing.status).toBe(404);
+    const stale = await call("POST", "/translate/result", { jobId: "tr_stale", ok: true, text: "x" });
+    expect(stale.body).toEqual({ ok: true, accepted: false });
+  });
+
+  it("节假日状态与刷新接口：GET 免 token；POST 强制刷新；失败保留现有数据并回报 lastError", async () => {
+    const fakeFetch: typeof fetch = async () => new Response("nope", { status: 404 });
+    const { call } = await boot({ holidayFetch: fakeFetch, holidayAutoRefresh: false });
+    const status = await call("GET", "/calendar/holiday-status", undefined, false);
+    expect(status.status).toBe(200);
+    expect(status.body.years).toEqual(expect.arrayContaining([2024, 2025, 2026, 2027]));
+    expect(status.body.sources).toContain("内置数据");
+    const denied = await call("POST", "/calendar/holiday-refresh", {}, false);
+    expect(denied.status).toBe(401);
+    const refreshed = await call("POST", "/calendar/holiday-refresh", {});
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.years).toEqual(expect.arrayContaining([2024, 2025, 2026, 2027]));
+    expect(String(refreshed.body.lastError ?? "")).toContain("404");
+  });
+});

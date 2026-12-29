@@ -1,18 +1,25 @@
 import type {
   CalendarCreateInput,
+  CalendarDayInfo,
   CalendarItem,
   CalendarScope,
   CalendarUpdateInput,
   ConversationInfo,
   Health,
+  HolidayInfo,
   HostEvent,
   Payload,
+  PersonaQuizAnswer,
+  PersonaQuizMeta,
+  PersonaQuizMode,
+  PersonaQuizResult,
   Prefs,
   ReminderOpenPayload,
   SpaceMoment,
   SpaceNote,
   SpacePhoto,
   State,
+  TranslationRecord,
   WhaleMessage,
 } from "./types";
 
@@ -162,12 +169,27 @@ export const api = {
     }),
   read: (seq: number) => request("/read", { method: "POST", body: JSON.stringify({ seq }) }),
   typing: (typing: boolean) => request("/typing", { method: "POST", body: JSON.stringify({ typing }) }),
-  /** 新建会话：群聊已经去掉，只会建 AI 会话 */
-  createConversation: (title: string, role: string) =>
-    request<{ conversation: ConversationInfo }>("/conversations", {
+  /** 新建会话：群聊已经去掉，只会建 AI 会话。兼容旧的 (title, role) 两参数写法。 */
+  createConversation: (
+    input:
+      | string
+      | {
+          title: string;
+          role?: string;
+          persona?: string;
+          language?: string;
+          relationship?: string;
+          avatarMediaId?: string;
+          autoTranslate?: boolean;
+        },
+    role = "",
+  ) => {
+    const body = typeof input === "string" ? { title: input, role } : { ...input };
+    return request<{ conversation: ConversationInfo }>("/conversations", {
       method: "POST",
-      body: JSON.stringify({ title, role }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
   updateConversation: (
     id: string,
     patch: {
@@ -177,6 +199,11 @@ export const api = {
       members?: string[];
       behavior?: Record<string, number>;
       voice?: { mode?: "rvc" | "gpt"; id?: string; coverId?: string };
+      persona?: string;
+      language?: string;
+      relationship?: string;
+      avatarMediaId?: string;
+      autoTranslate?: boolean;
     },
   ) =>
     request<{ conversation: ConversationInfo }>("/conversations", {
@@ -215,9 +242,11 @@ export const api = {
     ).then((data) => data.diaries ?? []),
   // ---- 日历 / 任务 / 提醒 ----
   calendar: (from: string, to: string) =>
-    request<{ items: CalendarItem[]; undated: CalendarItem[] }>(
+    request<{ items: CalendarItem[]; undated: CalendarItem[]; days?: CalendarDayInfo[] }>(
       "/calendar?from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to),
-    ).then((data) => ({ items: data.items ?? [], undated: data.undated ?? [] })),
+    ).then((data) => ({ items: data.items ?? [], undated: data.undated ?? [], days: data.days ?? [] })),
+  holidayStatus: () => request<HolidayInfo>("/calendar/holiday-status"),
+  refreshHolidays: () => request<HolidayInfo>("/calendar/holiday-refresh", { method: "POST" }),
   createCalendarItem: (input: CalendarCreateInput) =>
     request<{ ok: boolean; item: CalendarItem; created: number }>("/calendar", {
       method: "POST",
@@ -243,6 +272,38 @@ export const api = {
       "/calendar?id=" + encodeURIComponent(id) + "&scope=" + encodeURIComponent(scope),
       { method: "DELETE" },
     ),
+  // ---- 人格选择题（新参考 + 新题库；生成是主机确定性拼装，不调模型） ----
+  personaQuiz: () => request<PersonaQuizMeta>("/persona/quiz"),
+  generatePersona: (input: {
+    mode: PersonaQuizMode;
+    name: string;
+    answers: Record<string, PersonaQuizAnswer>;
+  }) =>
+    request<PersonaQuizResult>("/persona/quiz", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  // ---- 对话翻译（译文由主机管理；这里读缓存/手动触发） ----
+  translations: (chatId?: string) =>
+    request<{ translations: TranslationRecord[] }>(
+      "/translations" + (chatId ? "?chatId=" + encodeURIComponent(chatId) : ""),
+    ),
+  translateMessage: (messageId: string, force = false) =>
+    request<{
+      ok: boolean;
+      pending?: boolean;
+      skipped?: boolean;
+      translation?: TranslationRecord;
+    }>("/translate", {
+      method: "POST",
+      body: JSON.stringify({ messageId, ...(force ? { force: true } : {}) }),
+    }),
+  /** 翻译来源：测试 DeepSeek 密钥 / 接口地址 / 模型（未保存的密钥可直接测试，主机不回显密钥） */
+  testDeepSeek: (input: { apiKey?: string; baseUrl?: string; model?: string }) =>
+    request<{ ok: true; model: string; latencyMs: number }>("/translate/test", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
   addDiary: (entry: {
     text: string;
     date?: string;

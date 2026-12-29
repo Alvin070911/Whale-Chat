@@ -51,7 +51,9 @@ function startHost(): void {
   const logDir = path.join(app.getPath("userData"), "logs");
   mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, "electron-host.log");
-  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+  // NODE_USE_SYSTEM_CA：让主机的 Node fetch 也用系统证书库（Windows 代理/杀软根证书环境才能连外网，
+  // 例如日历节假日自动更新）；旧版 Node 不认这个变量时会被忽略，不影响启动。
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1", NODE_USE_SYSTEM_CA: "1" };
   try {
     hostProcess = spawn(process.execPath, [entry], {
       env,

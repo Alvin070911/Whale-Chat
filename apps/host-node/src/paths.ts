@@ -24,6 +24,8 @@ export interface HostPaths {
   identityPath: string;
   themePath: string;
   settingsPath: string;
+  /** DeepSeek 翻译密钥单独存放：不进 settings.json，也不随 /prefs 下发给客户端。 */
+  deepseekKeyPath: string;
   tmpDir: string;
   logPath: string;
 }
@@ -37,6 +39,7 @@ export function resolvePaths(root = defaultDataDir()): HostPaths {
     identityPath: path.join(dir, "identity.key"),
     themePath: path.join(dir, "theme.json"),
     settingsPath: path.join(dir, "settings.json"),
+    deepseekKeyPath: path.join(dir, "translation-deepseek.key"),
     tmpDir: path.join(dir, "tmp"),
     logPath: path.join(dir, "logs", "host.log"),
   };

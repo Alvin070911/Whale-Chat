@@ -45,6 +45,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.whalechat.whalechat.R
 import com.whalechat.whalechat.net.WhaleClient
 import com.whalechat.whalechat.protocol.ConversationInfo
+import com.whalechat.whalechat.protocol.effectiveLanguage
 
 /** 首页：底部五个 Tab —— 聊天 / 联系人 / 动态 / 日历 / 我的。 */
 @Composable
@@ -194,20 +195,21 @@ private fun BottomBar(current: Int, onSelect: (Int) -> Unit) {
 }
 
 /**
- * 会话头像：设了就用照片，没设还是原来的图标。
- * AI 会话 → 大肥鱼，单聊 → 对端设备，群 → 群图标。
+ * 会话头像：本对话头像优先（conversation.avatarMediaId），否则走全局头像（AI → 大肥鱼、单聊 → 对端设备），再没有就用图标。
  */
 @Composable
-private fun ConversationAvatar(
+internal fun ConversationAvatar(
     client: WhaleClient,
     kind: String,
     deco: com.whalechat.whalechat.ui.deco.DecoState?,
     size: androidx.compose.ui.unit.Dp,
     radius: androidx.compose.ui.unit.Dp,
+    conversation: ConversationInfo? = null,
 ) {
     val colors = WhaleColors.current
     val owner = com.whalechat.whalechat.ui.deco.conversationAvatarOwner(kind, deco?.peer?.userId)
-    val mediaId = owner?.let { deco?.avatars?.get(it) }
+    // 本对话专属头像优先；空则沿用全局（AI → dsh 全局头像）
+    val mediaId = conversation?.avatarMediaId?.takeIf { it.isNotBlank() } ?: owner?.let { deco?.avatars?.get(it) }
     if (mediaId != null) {
         com.whalechat.whalechat.ui.deco.AvatarPhoto(
             url = client.mediaUrl(mediaId),
@@ -246,6 +248,8 @@ private fun ChatListTab(client: WhaleClient, onOpen: (String) -> Unit) {
     val prefs = remember { Whale.prefs }
     var pinned by remember { mutableStateOf(prefs.pinnedIds) }
     var menuFor by remember { mutableStateOf<String?>(null) }
+    var newOpen by remember { mutableStateOf(false) }
+    var editTarget by remember { mutableStateOf<ConversationInfo?>(null) }
     val ordered = conversations.sortedWith(
         compareByDescending<com.whalechat.whalechat.protocol.ConversationInfo> { pinned.contains(it.id) },
     )
@@ -256,59 +260,15 @@ private fun ChatListTab(client: WhaleClient, onOpen: (String) -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("鲸聊", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = colors.text, modifier = Modifier.weight(1f))
-            var newGroupOpen by remember { mutableStateOf(false) }
-            var newGroupName by remember { mutableStateOf("") }
             Text(
                 "+",
                 fontSize = 24.sp,
                 color = colors.muted,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { newGroupName = ""; newGroupOpen = true }
+                    .clickable { newOpen = true }
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
-            if (newGroupOpen) {
-                androidx.compose.ui.window.Dialog(onDismissRequest = { newGroupOpen = false }) {
-                    androidx.compose.material3.Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = colors.bg,
-                    ) {
-                        Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                            Text("新建 AI 会话", fontSize = 15.sp, color = colors.text)
-                            Spacer(Modifier.height(10.dp))
-                            OutlinedTextField(
-                                value = newGroupName,
-                                onValueChange = { newGroupName = it },
-                                singleLine = true,
-                                label = { Text("名字") },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                Text(
-                                    "取消",
-                                    fontSize = 13.sp,
-                                    color = colors.muted,
-                                    modifier = Modifier
-                                        .clickable { newGroupOpen = false }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                )
-                                Text(
-                                    "创建",
-                                    fontSize = 13.sp,
-                                    color = colors.accent,
-                                    modifier = Modifier
-                                        .clickable {
-                                            client.createConversation(newGroupName.trim().ifEmpty { "AI 会话" })
-                                            newGroupOpen = false
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
         }
         LazyColumn(Modifier.weight(1f)) {
             items(ordered) { conversation ->
@@ -327,6 +287,24 @@ private fun ChatListTab(client: WhaleClient, onOpen: (String) -> Unit) {
                             menuFor = null
                         },
                     )
+                    if (conversation.kind == "ai") {
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("对话设置") },
+                            onClick = {
+                                menuFor = null
+                                editTarget = conversation
+                            },
+                        )
+                        if (conversation.effectiveLanguage() != "zh") {
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text(if (conversation.autoTranslate) "关闭自动翻译" else "开启自动翻译") },
+                                onClick = {
+                                    client.setAutoTranslate(conversation.id, !conversation.autoTranslate)
+                                    menuFor = null
+                                },
+                            )
+                        }
+                    }
                     // 电脑↔手机那条是主对话，不给删；只有 AI 会话能删
                     if (conversation.id.startsWith("ai:")) {
                         androidx.compose.material3.DropdownMenuItem(
@@ -348,14 +326,14 @@ private fun ChatListTab(client: WhaleClient, onOpen: (String) -> Unit) {
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ConversationAvatar(client, conversation.kind, deco, 44.dp, 14.dp)
+                    ConversationAvatar(client, conversation.kind, deco, 44.dp, 14.dp, conversation)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            conversation.title + (if (conversation.kind == "ai") "[AI]" else ""),
+                        ConversationTitleRow(
+                            conversation = conversation,
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
                             color = colors.text,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                         Text(
                             previewOf(last?.type, last?.text() ?: ""),
@@ -364,15 +342,27 @@ private fun ChatListTab(client: WhaleClient, onOpen: (String) -> Unit) {
                             maxLines = 1,
                         )
                     }
-                    Text(
-                        if (last == null) "" else clockOf(last.ts),
-                        fontSize = 11.sp,
-                        color = colors.muted,
-                    )
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            if (last == null) "" else clockOf(last.ts),
+                            fontSize = 11.sp,
+                            color = colors.muted,
+                        )
+                        if (conversation.kind == "ai" && conversation.effectiveLanguage() != "zh") {
+                            Spacer(Modifier.height(3.dp))
+                            LanguageTag(conversation.effectiveLanguage(), auto = conversation.autoTranslate)
+                        }
+                    }
                 }
                 }
             }
         }
+    }
+    if (newOpen) {
+        ConversationDialog(client = client, initial = null, onDismiss = { newOpen = false })
+    }
+    editTarget?.let { target ->
+        ConversationDialog(client = client, initial = target, onDismiss = { editTarget = null })
     }
 }
 
@@ -422,12 +412,14 @@ private fun ContactsTab(client: WhaleClient, onOpen: (String) -> Unit) {
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ConversationAvatar(client, conversation.kind, deco, 38.dp, 12.dp)
+                        ConversationAvatar(client, conversation.kind, deco, 38.dp, 12.dp, conversation)
                         Spacer(Modifier.width(12.dp))
-                        Text(
-                            conversation.title + (if (conversation.kind == "ai") "[AI]" else ""),
+                        ConversationTitleRow(
+                            conversation = conversation,
                             fontSize = 14.sp,
+                            fontWeight = FontWeight.Normal,
                             color = colors.text,
+                            modifier = Modifier.weight(1f),
                         )
                     }
                     androidx.compose.material3.DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {

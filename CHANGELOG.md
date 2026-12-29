@@ -1,6 +1,6 @@
 # 变更记录
 
-> 重新发布说明（2026-12-29）：项目原创部分统一采用 **Apache License 2.0**；版本功能与版本号不变。下载与版本说明见 [README.md](README.md)。
+> 重新发布说明（2026-12-29）：项目原创部分统一采用 **Apache License 2.0**；版本功能与版本号不变。下载与版本说明见 [README.md](README.md) 与 [docs/版本更新.md](docs/版本更新.md)。
 
 版本规则：`主版本.次版本.修订号`（SemVer）。
 - **主版本**：协议不兼容（帧类型/字段语义变了、老客户端连不上）
@@ -14,6 +14,55 @@
 4. 写 Release 说明，从本文件对应段落抄
 
 ---
+
+## 1.4.0（2026-12-29）
+
+> 对话翻译（插件桥接 DSH / DeepSeek API 密钥两种来源）、重做新建 AI 对话、人格卡与人格选择题、日历节日/节气展示与自动更新、节日祝福；桌面端 + Android + DSH 插件 0.4.0。协议仍为 v1。
+
+- 版本号：桌面 / 主机 / 安装包 **1.4.0**；Android versionName **1.4.0**、versionCode **9**；DSH 插件 **0.4.0**；协议仍为 v1。
+- 测试：单元测试 **449**（协议 20 / 主机 245 / 插件 174 / 桌面 10）；冒烟 **57**；Android **69**；`npm run verify` 通过；CI + Release 通过。
+- 发布：tag `v1.4.0`；Release 资产 `WhaleChatSetup-1.4.0.exe` / `whalechat-kotlin-1.4.0.apk` / `latest.json`；v1.3.0 保留。
+
+### 对话翻译（issue #5）
+- 非中文 AI 对话自动翻译双方消息：AI 外语 → 中文；我的消息中文 → 对方语言、外语 → 中文；我的译文仅自己可见（「仅你可见」），**不发 AI、不进提示词、不进 DSH 聊天会话**，原文照发、不替换；自动翻译可关，右键/长按可手动翻译/重翻。
+- 译文显示在气泡下方：等待「翻译中…」、失败「翻译失败：原因」并可重试；只翻文字消息，非文字消息不翻；旧消息按需手翻；切换语言后旧译文隐藏、旧任务结果丢弃；编辑/删除消息清理译文。
+- 主机新增 `message_translations` 表与翻译任务调度、`GET /translations`、`POST /translate`、`POST /translate/result`；SSE `translation`（UI）+ WS `translation`（手机）；`translate` 任务只发插件、UI 收不到。
+- 插件 0.4.0 使用独立「鲸聊 · 翻译」会话与串行队列（不碰聊天 session、不带人设/聊天上下文、不调工具、结果不回聊天）；聊天消息改为独立串行队列，SSE 不再被聊天长 turn（如配音）阻塞，修复翻译被拖到 30 秒超时的问题（新增回归 e2e，插件 174 个单测）。
+
+### 翻译来源：插件桥接 DSH / DeepSeek API 密钥（本次新增）
+- 设置 → AI → 翻译来源（Android：设置 → 翻译来源）二选一：
+  - **插件桥接 DSH**（默认）：复用 DSH 当前模型，需要 DSH 与插件 0.4.0 在线。
+  - **DeepSeek API 密钥**：主机直接调用 DeepSeek `/chat/completions`（默认 `https://api.deepseek.com`、`deepseek-chat`，接口地址/模型可改，最多 2 并发），**不需要 DSH 插件在线**；只把待译文本 + 目标语言 + 指令发出去，不带聊天历史/人设/关系。
+- 设置页支持「测试连接」（只发固定探针 `ping`，不发聊天内容）与清除密钥；未配密钥时手动翻译返回明确 503 提示，自动翻译静默跳过，不会偷偷改走另一种来源。
+- 密钥只保存在电脑数据目录的 `translation-deepseek.key`，不写 `settings.json`、不出现在 `/prefs`/`/state`/WS 广播/聊天记录；界面与手机只显示 `hasKey` 与末 4 位（如 `••••7890`）；Android 填写的密钥经加密 WS 交给电脑保存，手机本地不保存。
+- 新增 `POST /translate/test`（本地 API 与 Media 47801，token/Bearer 鉴权）与 prefs 脱敏视图 `translationDeepseek:{hasKey,keyHint,baseUrl,model}`；`PUT /prefs` 保存以 `{translationDeepseek:{apiKey?,clearKey?,baseUrl?,model?}}` 写入。
+- 边界：真实 DeepSeek 密钥需自备并有余额；待译文本会发送到所配置接口；超时/401/402/429/5xx/空译文/网络错误都会显示失败原因。
+
+### 重做「新建 AI 对话」（issue #8）
+- 新弹窗：名字、关系、对方使用语言（8 种）、自动翻译、对方头像上传（裁方图）、人格卡（手写/上传 `.md`/下载新参考/人格选择题）；旧短人设输入框从新建弹窗移除，已有会话 `role` 仍兼容保留。
+- 关系以蓝色小牌显示在名字右侧、AI 蓝牌左侧（列表、通讯录、聊天顶部一致），并每轮以 `【关系】…` 告诉 AI。
+- 本对话头像与语言、自动翻译、人格卡只对该会话生效；本对话人格**完整替换**全局人格；改人格后从下一条消息起重建该会话 DSH session（旧 session 取消、鲸聊聊天记录保留）；只改语言/关系/头像不重建。
+- 全局人格编辑器改为原始 Markdown：导入 `.md`、下载新参考模板、人格选择题、预览、保存、清空；`GET /persona/template` 指向新参考 `whalechat-persona-reference.md`，旧模板文件已删除。
+- 会话字段 `persona/language/relationship/avatarMediaId/autoTranslate` 落库并自动迁移旧库；桌面 PATCH、Android 本地 SQLite v3、WS `conversation.create/update` 同步；旧会话默认中文/自动翻译开/跟随全局。
+
+### 人格卡与人格选择题（issue #9）
+- 新「人格卡」参考模板（示例角色「林知夏」）与自创题库：**简易 6 题 / 具体 12 题**（关系、身份、性格、语气、称呼、安慰方式 + 长度、口头禅、被夸/被怼、雷区、日常画面）；关系题预填弹窗里已选的关系。
+- `GET/POST /persona/quiz` 由主机确定性拼装（不调模型、不联网），同一答案生成同一张卡；校验名字/单选/多选上限/自定义长度等；生成后自动填入新建弹窗、本对话设置或全局编辑器，可继续修改/下载 `.md`。
+
+### 日历：节日/节气展示与自动更新（issue #6 / #7）
+- 月历格显示节日/节气主标签 + 「休/班」角标；选中日显示当天全部节日/节气与假期安排；覆盖法定节假日/调休、传统节日（除夕/春节/元宵/龙抬头/端午/七夕/中元/中秋/重阳/腊八/小年等）、二十四节气、18 个常见公历节日。
+- 数据：内置 2024–2027 holiday-cn（MIT）+ chinese-days 2.0.0（MIT）节气/农历；启动后及每天自动检查当前/下一年，主源 `raw.githubusercontent.com`、回退 `cdn.jsdelivr.net`，严格校验后原子写缓存 `calendar-holidays-cache.json`；失败保留旧数据并记 `lastError`；只下载公开日历 JSON。
+- 设置 → 日历显示覆盖年份、最近更新、数据来源、上次失败原因与「立即更新」；`GET /calendar/holiday-status`、`POST /calendar/holiday-refresh`；`GET /calendar` 与 WS `calendar.state` 增加 `days`。
+- 口径：中国大陆公历/北京时间语义，不含港澳台；小年取腊月二十三；不含农历宜忌等。
+
+### 节日 / 节气祝福
+- 设置 → 日历「节日/节气祝福」独立开关，默认开；每天早报时间窗口（默认 08:00，12:00 前可补发）只要当天有节日/节气就发，**没有日程也发**；与普通早报同时满足时合并；当天最多一次。
+- 插件在线且目标是 AI 会话时用当前 AI 会话生成 1–2 句（带关系/语言设置），插件离线/失败/超时回退固定文案；只祝福正日子，春节长假其它天不重复祝福。普通聊天与到点提醒也会按当天节日/节气注入上下文。
+
+### 修复
+- **桌面月历 2–3 字节日名省略号**：2026-12「平安夜 / 圣诞节」、2027-02「情人节」等被截成「平…/圣…/情…」。现用容器查询按格宽自动缩放节日名（`clamp(6.3px, 31cqw, 9.5px)`），2–3 字完整显示（默认/最小 200px/280px/360px 侧栏实测均不截断）；超过 3 字才省略，完整名称保留在悬停提示里。Android 3 字标签原本即可完整显示。
+- 插件 SSE 聊天消息处理改为独立串行队列（`enqueueChatMessage` / `drainChatMessageQueue`），不再阻塞 `translate` 等事件；修复 AI 配音较慢时翻译超时。
+- 其他：桌面端启动时给 host 设 `NODE_USE_SYSTEM_CA=1`（Windows 系统证书环境可联网更新节假日）；打包脚本复制 `assets/persona` 与 `assets/calendar`。
 
 ## 1.3.0（2026-12-27）
 

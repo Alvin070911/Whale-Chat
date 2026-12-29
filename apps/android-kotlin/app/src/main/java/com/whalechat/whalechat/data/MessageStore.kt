@@ -11,7 +11,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 /** 手机本地 SQLite：聊过的消息和会话列表，断网也能看。 */
-class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db", null, 2) {
+class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -40,7 +40,12 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
                 title TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT '',
-                updated_at INTEGER NOT NULL DEFAULT 0
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                persona TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT '',
+                relationship TEXT NOT NULL DEFAULT '',
+                avatar_media_id TEXT NOT NULL DEFAULT '',
+                auto_translate INTEGER NOT NULL DEFAULT 1
             )
             """.trimIndent(),
         )
@@ -50,6 +55,16 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         // v1 → v2：消息加 sender_id（装扮要按发送者归因）
         if (oldVersion < 2) {
             runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN sender_id TEXT") }
+        }
+        // v2 → v3：会话加 v1.4 的对话设置字段（老库自动迁移，旧会话默认中文/跟随全局/自动翻译开）
+        if (oldVersion < 3) {
+            listOf(
+                "ALTER TABLE conversations ADD COLUMN persona TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE conversations ADD COLUMN relationship TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE conversations ADD COLUMN avatar_media_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE conversations ADD COLUMN auto_translate INTEGER NOT NULL DEFAULT 1",
+            ).forEach { sql -> runCatching { db.execSQL(sql) } }
         }
     }
 
@@ -132,8 +147,13 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
     }
 
     private fun android.database.Cursor.getStringOrNull(column: String): String? {
-        val index = getColumnIndexOrThrow(column)
-        return if (isNull(index)) null else getString(index)
+        val index = getColumnIndex(column)
+        return if (index < 0 || isNull(index)) null else getString(index)
+    }
+
+    private fun android.database.Cursor.getIntOrNull(column: String): Int? {
+        val index = getColumnIndex(column)
+        return if (index < 0 || isNull(index)) null else getInt(index)
     }
 
     fun conversations(): List<ConversationInfo> {
@@ -145,8 +165,13 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
                         id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
                         title = cursor.getString(cursor.getColumnIndexOrThrow("title")),
                         kind = cursor.getString(cursor.getColumnIndexOrThrow("kind")),
-                        role = cursor.getString(cursor.getColumnIndexOrThrow("role")),
+                        role = cursor.getStringOrNull("role") ?: "",
                         updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+                        persona = cursor.getStringOrNull("persona") ?: "",
+                        language = cursor.getStringOrNull("language") ?: "",
+                        relationship = cursor.getStringOrNull("relationship") ?: "",
+                        avatarMediaId = cursor.getStringOrNull("avatar_media_id") ?: "",
+                        autoTranslate = cursor.getIntOrNull("auto_translate")?.let { it != 0 } ?: true,
                     ),
                 )
             }
@@ -161,6 +186,11 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
             put("kind", info.kind)
             put("role", info.role)
             put("updated_at", info.updatedAt)
+            put("persona", info.persona)
+            put("language", info.language)
+            put("relationship", info.relationship)
+            put("avatar_media_id", info.avatarMediaId)
+            put("auto_translate", if (info.autoTranslate) 1 else 0)
         }
         writableDatabase.insertWithOnConflict("conversations", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }

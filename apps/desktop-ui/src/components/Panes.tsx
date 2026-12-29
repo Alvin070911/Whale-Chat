@@ -3,9 +3,10 @@ import { api, mediaUrl } from "../api";
 import type { ConversationInfo, SpaceMoment, SpaceNote, SpacePhoto, WhaleMessage } from "../types";
 import { HeartIconStateful, PlusIcon, SearchIcon, SettingsIcon } from "../Icons";
 import { useSpringScroller } from "../spring";
-import { avatarOwnerOf, avatarUrlOf } from "../deco/avatar";
+import { conversationAvatarUrl } from "../deco/avatar";
 import { AvatarPhoto } from "../deco/AvatarPhoto";
 import { ChatIcon, ChevronRight, UserIcon, WhaleLogo } from "../Icons";
+import { relationshipLabel } from "../conversation-options";
 
 function timeAgo(ts: number): string {
   const diff = Date.now() - ts;
@@ -88,6 +89,7 @@ export function ConversationList({
         {ordered.map((item) => {
           const message = latest[item.id];
           const unread = unreadByChat[item.id] ?? 0;
+          const relationship = relationshipLabel(item);
           return (
             <button
               key={item.id}
@@ -96,7 +98,7 @@ export function ConversationList({
               onContextMenu={(event) => onContextMenu(event, item.id)}
             >
               <AvatarPhoto
-                url={avatarUrlOf(avatarOwnerOf(item, peerUserId), avatars) ?? ""}
+                url={conversationAvatarUrl(item, avatars, peerUserId) ?? ""}
                 className="avatar small avatar-photo"
                 fallback={
                   <div className={"avatar small" + (item.kind === "ai" ? " ai" : "")}>
@@ -107,7 +109,10 @@ export function ConversationList({
               <div className="conv-main">
                 <div className="conv-title">
                   {pinned.includes(item.id) && <span className="pin-dot" title="已置顶" />}
-                  {item.title}
+                  <span className="conv-name">{item.title}</span>
+                  {relationship ? (
+                    <span className="rel-tag" title={"关系：" + relationship}>{relationship}</span>
+                  ) : null}
                   {item.kind === "ai" && <span className="conv-tag">AI</span>}
                 </div>
                 <div className="conv-preview">{preview(message) || "…"}</div>
@@ -176,7 +181,7 @@ export function ContactList({
                 onDoubleClick={() => onOpenChat(item.id)}
               >
                 <AvatarPhoto
-                  url={avatarUrlOf(avatarOwnerOf(item, peerUserId), avatars) ?? ""}
+                  url={conversationAvatarUrl(item, avatars, peerUserId) ?? ""}
                   className="avatar small avatar-photo"
                   fallback={
                     <div className={"avatar small" + (item.kind === "ai" ? " ai" : "")}>
@@ -186,7 +191,12 @@ export function ContactList({
                 />
                 <div className="conv-main">
                   <div className="conv-title">
-                    {item.title}
+                    <span className="conv-name">{item.title}</span>
+                    {relationshipLabel(item) ? (
+                      <span className="rel-tag" title={"关系：" + relationshipLabel(item)}>
+                        {relationshipLabel(item)}
+                      </span>
+                    ) : null}
                     {item.kind === "ai" && <span className="conv-tag">AI</span>}
                   </div>
                 </div>

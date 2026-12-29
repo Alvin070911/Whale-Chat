@@ -1,6 +1,15 @@
 package com.whalechat.whalechat.ui
 
 import com.whalechat.whalechat.protocol.CalendarItem
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_GREGORIAN
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_SOLAR_TERM
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_STATUTORY
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_TRADITIONAL
+import com.whalechat.whalechat.protocol.CALENDAR_HOLIDAY_REST
+import com.whalechat.whalechat.protocol.CALENDAR_HOLIDAY_WORK
+import com.whalechat.whalechat.protocol.CalendarDayInfo
+import com.whalechat.whalechat.protocol.festivalKindPriority
+import com.whalechat.whalechat.protocol.sortCalendarFestivals
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -242,4 +251,70 @@ fun itemRemindAt(item: CalendarItem): Long? {
         CALENDAR_KIND_EVENT -> item.startTime?.let { localEpoch(date, it) }
         else -> null
     }
+}
+
+// ---------------- 节日 / 节气 / 休班展示（v1.4） ----------------
+
+/** 节日/节气在月历格和选中日头部的主色类别：法定/传统 > 节气 > 公历。 */
+fun isMajorFestivalKind(kind: String?): Boolean =
+    kind == CALENDAR_FESTIVAL_STATUTORY || kind == CALENDAR_FESTIVAL_TRADITIONAL
+
+/** 休/班角标文案：rest → 休，work → 班；其它（null/未知）不显示。 */
+fun holidayBadgeLabel(holiday: String?): String? = when (holiday) {
+    CALENDAR_HOLIDAY_REST -> "休"
+    CALENDAR_HOLIDAY_WORK -> "班"
+    else -> null
+}
+
+/** 取当天优先级最高的节日/节气（不依赖列表顺序；同优先级取先出现的）。 */
+private fun topFestival(day: CalendarDayInfo) =
+    day.festivals.minByOrNull { festivalKindPriority(it.kind) }
+
+/**
+ * 月历格子主标签：优先 法定节日 > 传统节日 > 24 节气 > 常见公历节日。
+ * 当天没有任何节日/节气、但带官方假期名时回退为假期名（国庆长假中的非节日天、调休上班日也能看出所属假期）。
+ */
+fun primaryDayLabel(day: CalendarDayInfo?): String? {
+    if (day == null) return null
+    topFestival(day)?.let { return it.name }
+    return day.holidayName?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+/** 主标签的样式类别：最高优先级节日的 kind；回退到官方假期名时按法定节日配色。 */
+fun primaryDayKind(day: CalendarDayInfo?): String? {
+    if (day == null) return null
+    topFestival(day)?.let { return it.kind }
+    return if (!day.holidayName.isNullOrBlank()) CALENDAR_FESTIVAL_STATUTORY else null
+}
+
+/** 选中日头部展示的一项：名称 + 配色类别。 */
+data class CalendarDayEntry(val name: String, val kind: String)
+
+/**
+ * 选中日头部要展示的全部名称：官方假期名（若未与节日同名，排最前）+ 当天全部节日/节气（按优先级去重）。
+ * 这样长假中的非节日天、调休上班日也能看出是哪个假期，普通节日日则列全当天所有节日/节气。
+ */
+fun dayDisplayEntries(day: CalendarDayInfo?): List<CalendarDayEntry> {
+    if (day == null) return emptyList()
+    val out = LinkedHashMap<String, CalendarDayEntry>()
+    day.holidayName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        out[it] = CalendarDayEntry(it, CALENDAR_FESTIVAL_STATUTORY)
+    }
+    sortCalendarFestivals(day.festivals).forEach { festival ->
+        if (!out.containsKey(festival.name)) out[festival.name] = CalendarDayEntry(festival.name, festival.kind)
+    }
+    return out.values.toList()
+}
+
+/** 选中日要展示的名称列表（dayDisplayEntries 的名称部分）。 */
+fun dayDisplayNames(day: CalendarDayInfo?): List<String> = dayDisplayEntries(day).map { it.name }
+
+/** 日历 days → 按日期索引（月历格/选中日查询用）。 */
+fun calendarDayMap(days: List<CalendarDayInfo>): Map<String, CalendarDayInfo> = days.associateBy { it.date }
+
+/** 主标签配色类别兜底：未知类别按公历节日处理。 */
+fun normalizedFestivalKind(kind: String?): String = when (kind) {
+    CALENDAR_FESTIVAL_STATUTORY, CALENDAR_FESTIVAL_TRADITIONAL, CALENDAR_FESTIVAL_SOLAR_TERM -> kind
+    CALENDAR_FESTIVAL_GREGORIAN -> CALENDAR_FESTIVAL_GREGORIAN
+    else -> CALENDAR_FESTIVAL_GREGORIAN
 }

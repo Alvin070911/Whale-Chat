@@ -135,6 +135,16 @@ data class ConversationInfo(
     /** 群公告，只有群聊有 */
     val announce: String = "",
     val members: List<String> = emptyList(),
+    /** 本对话人格 Markdown（完整替换全局人格；空 = 跟随全局人格） */
+    val persona: String = "",
+    /** 对方使用语言代码：zh/ja/en/ko/fr/de/es/ru；缺省/空 = 中文 */
+    val language: String = "",
+    /** 关系标签：显示在名字右侧、AI 蓝牌左侧；空 = 不显示 */
+    val relationship: String = "",
+    /** 本对话对方头像 mediaId（空 = 沿用全局大肥鱼头像） */
+    val avatarMediaId: String = "",
+    /** 自动翻译开关；缺省视为 true，仅非中文 AI 对话生效 */
+    val autoTranslate: Boolean = true,
 ) {
     companion object {
         fun fromJson(json: JsonObject): ConversationInfo = ConversationInfo(
@@ -146,6 +156,12 @@ data class ConversationInfo(
             announce = json["announce"]?.jsonPrimitive?.contentOrNull ?: "",
             members = (json["members"] as? kotlinx.serialization.json.JsonArray)
                 ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList(),
+            persona = json["persona"]?.jsonPrimitive?.contentOrNull ?: "",
+            language = json["language"]?.jsonPrimitive?.contentOrNull ?: "",
+            relationship = json["relationship"]?.jsonPrimitive?.contentOrNull ?: "",
+            avatarMediaId = json["avatarMediaId"]?.jsonPrimitive?.contentOrNull ?: "",
+            // 缺省 / null / 非布尔一律按 true（旧会话自动翻译默认开）
+            autoTranslate = json["autoTranslate"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true,
         )
     }
 }

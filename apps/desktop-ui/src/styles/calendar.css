@@ -7,12 +7,23 @@
   --cal-event: #00a1d6;
   --cal-task: #34c759;
   --cal-reminder: #ff9f0a;
+  /* v1.4 节日/节气与休/班角标 */
+  --cal-festival-statutory: #ff7a8a;
+  --cal-festival-traditional: #ffbd5a;
+  --cal-festival-solar: #5fe0b5;
+  --cal-festival-gregorian: #8cb8ff;
+  --cal-rest: #d92d54;
 }
 html[data-theme="light"] {
   --cal-diary: #e85a8a;
   --cal-event: #0086b3;
   --cal-task: #1e9e5a;
   --cal-reminder: #d97706;
+  --cal-festival-statutory: #c92a52;
+  --cal-festival-traditional: #9a5a00;
+  --cal-festival-solar: #0c7d63;
+  --cal-festival-gregorian: #2f5fc6;
+  --cal-rest: #d92d54;
 }
 
 /* 日历里的原生日期/时间控件：深色主题下让图标可见 */
@@ -113,13 +124,17 @@ html[data-theme="light"] .cal-time-input {
 }
 .cal-cell {
   position: relative;
-  height: 38px;
+  height: 46px;
   min-width: 0;
+  /* 给格子建立 inline-size 容器，节日标签用 cqw 跟着格宽缩放（3 字名不再截成「平…」） */
+  container-type: inline-size;
+  /* 覆盖浏览器默认 button 内边距，给三字节日名留出宽度 */
+  padding: 0 1px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 1.5px;
   border: 1px solid transparent;
   border-radius: 10px;
   color: var(--text-dim);
@@ -134,6 +149,61 @@ html[data-theme="light"] .cal-time-input {
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
+/* 有休/班角标时，日期数字让出右上角位置，避免压住角标 */
+.cal-cell.has-holiday .cal-cell-num {
+  padding-right: 10px;
+}
+.cal-cell-holiday {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 12px;
+  padding: 1px 2px;
+  border-radius: 4px;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: 0;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+.cal-cell-holiday.rest {
+  color: #fff;
+  background: var(--cal-rest);
+}
+.cal-cell-holiday.work {
+  color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+}
+/* 格子下方主标签：法定/传统 > 节气 > 公历。
+ * 2–3 字名按格子宽度自动缩放（容器查询 cqw），保证「平安夜 / 圣诞节 / 情人节」完整显示；
+ * 只有超过 3 字才省略，完整名称仍在格子的 title 里。 */
+.cal-cell-festival {
+  max-width: 100%;
+  padding: 0;
+  font-size: 8px;
+  font-size: clamp(6.3px, 31cqw, 9.5px);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.04em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
+.cal-cell-festival.is-long {
+  font-size: 9px;
+  text-overflow: ellipsis;
+}
+.cal-cell-festival.kind-statutory { color: var(--cal-festival-statutory); }
+.cal-cell-festival.kind-traditional { color: var(--cal-festival-traditional); }
+.cal-cell-festival.kind-solarTerm { color: var(--cal-festival-solar); }
+.cal-cell-festival.kind-gregorian { color: var(--cal-festival-gregorian); }
 .cal-dots {
   display: flex;
   align-items: center;
@@ -176,6 +246,19 @@ html[data-theme="light"] .cal-time-input {
 }
 .cal-cell.selected .cal-dot {
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9);
+}
+/* 选中格是粉底白字：主标签统一白色，休/班角标反白保证可读 */
+ .cal-cell.selected .cal-cell-festival {
+  color: rgba(255, 255, 255, 0.95);
+}
+ .cal-cell.selected .cal-cell-holiday.rest {
+  color: var(--cal-rest);
+  background: rgba(255, 255, 255, 0.95);
+}
+ .cal-cell.selected .cal-cell-holiday.work {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.38);
 }
 .cal-cell.selected.today {
   border-color: rgba(255, 255, 255, 0.55);
@@ -494,12 +577,82 @@ html[data-theme="light"] .cal-time-input {
   margin-top: 3px;
   line-height: 1.55;
 }
+/* 选中日：当天全部节日/节气 + 休/班 */
+.cal-day-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 5px;
+  min-width: 0;
+}
+.cal-holiday-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+.cal-holiday-tag.rest {
+  color: #fff;
+  background: var(--cal-rest);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--cal-rest) 28%, transparent);
+}
+.cal-holiday-tag.work {
+  color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+}
+.cal-day-festival {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--festival-color, var(--text-dim));
+  background: color-mix(in srgb, var(--festival-color, var(--muted)) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--festival-color, var(--muted)) 32%, transparent);
+}
+.cal-day-festival.kind-statutory { --festival-color: var(--cal-festival-statutory); }
+.cal-day-festival.kind-traditional { --festival-color: var(--cal-festival-traditional); }
+.cal-day-festival.kind-solarTerm { --festival-color: var(--cal-festival-solar); }
+.cal-day-festival.kind-gregorian { --festival-color: var(--cal-festival-gregorian); }
+.cal-day-holiday-name {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.65;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
 .cal-head-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  flex: none;
+  /* 极窄窗口下允许整组按钮收缩换行，避免把标题区撑出横向滚动 */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .cal-head-actions .btn {
   padding: 6px 11px;
@@ -1326,6 +1479,124 @@ html[data-theme="light"] .reminder-card {
 .cal-time-input:disabled {
   opacity: 0.5;
 }
+/* 设置 → 日历：节日/节气祝福与节假日数据状态 */
+.holiday-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.holiday-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.holiday-panel-intro {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.holiday-panel-title {
+  font-size: 13px;
+  color: var(--text);
+}
+.holiday-panel-head .btn {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 9px;
+}
+.holiday-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.holiday-status-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.holiday-status-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+.holiday-status-label {
+  flex: none;
+  width: 54px;
+  color: var(--muted);
+}
+.holiday-status-value {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.holiday-year-chip,
+.holiday-source-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.75;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.holiday-year-chip {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.holiday-source-chip {
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.holiday-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.holiday-retry-btn {
+  padding: 1px 8px;
+  font-size: 11.5px;
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent);
+  border-radius: 7px;
+  background: transparent;
+}
+.holiday-retry-btn:hover {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
 
 /* ================= 窄窗适配 ================= */
 @media (max-width: 1100px) {
@@ -1345,7 +1616,23 @@ html[data-theme="light"] .reminder-card {
     padding: 9px 7px 12px;
   }
   .cal-cell {
-    height: 34px;
+    height: 42px;
+  }
+  .cal-cell-festival {
+    font-size: clamp(6.3px, 31cqw, 8.5px);
+  }
+  .cal-cell-festival.is-long {
+    font-size: 8px;
+  }
+  .cal-cell.has-holiday .cal-cell-num {
+    padding-right: 8px;
+  }
+  .cal-cell-holiday {
+    top: 1px;
+    right: 1px;
+    min-width: 10px;
+    padding: 1px;
+    font-size: 7px;
   }
   .reminder-foot {
     padding: 10px 14px 12px;

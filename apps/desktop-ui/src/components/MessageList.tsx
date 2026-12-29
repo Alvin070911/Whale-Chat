@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { WhaleMessage } from "../types";
+import type { ConversationInfo, TranslationState, WhaleMessage } from "../types";
 import { getApiBase, mediaUrl } from "../api";
 import { StickerView } from "../sticker/StickerView";
 import { bytes, dayLabel, duration, hourMinute } from "../format";
@@ -12,6 +12,8 @@ import { FramedAvatar } from "../deco/AvatarFrame";
 import { DecoBubble } from "../deco/BubbleBox";
 import { PendantLayer } from "../deco/Pendant";
 import { MessageSegments, hasLinkSegments } from "./LinkCardView";
+import { conversationLanguage } from "../conversation-options";
+import TranslationBlock from "./TranslationBlock";
 
 function reasoningTitle(text: string): string {
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? "";
@@ -264,6 +266,9 @@ export default function MessageList({
   dark = true,
   flyId,
   flyFrom,
+  conversation = null,
+  translations = {},
+  onTranslate,
 }: {
   messages: WhaleMessage[];
   typing: boolean;
@@ -303,6 +308,12 @@ export default function MessageList({
   flyId?: string | null;
   /** 飞入起点（发送按钮的视口矩形） */
   flyFrom?: { x: number; y: number } | null;
+  /** 当前会话：本对话头像（AI 消息）与语言/译文展示用 */
+  conversation?: ConversationInfo | null;
+  /** 当前会话的译文状态：messageId → pending / ready / error */
+  translations?: Record<string, TranslationState>;
+  /** 手动重新翻译（译文块失败时的「重试」） */
+  onTranslate?: (message: WhaleMessage, force: boolean) => void;
 }) {
   const scroller = useSpringScroller();
   const stickRef = useRef(true);
@@ -310,6 +321,11 @@ export default function MessageList({
   const [freshIds, setFreshIds] = useState<string[]>([]);
   const reduced = useReducedMotion();
   const base = getApiBase();
+  /** 当前会话的对方语言；仅非中文 AI 对话才可能显示译文 */
+  const chatLanguage = conversationLanguage(conversation);
+  const translationEnabled = conversation?.kind === "ai" && chatLanguage !== "zh";
+  /** 本对话对方头像（AI 消息优先用它，空则沿用全局 dsh 头像） */
+  const aiAvatarMediaId = conversation?.avatarMediaId?.trim() || null;
 
   // 切会话：直接落底，不跑弹簧
   useEffect(() => {
@@ -498,7 +514,9 @@ export default function MessageList({
           const senderKey =
             message.senderId ??
             (message.sender === "mobile" ? (deco?.peer?.user_id ?? "mobile") : message.sender);
-          const avatarMedia = avatars[senderKey];
+          // v1.4：AI 消息优先用本对话的头像；没设或不是 dsh 消息再退回全局头像表
+          const avatarMedia =
+            message.sender === "dsh" && aiAvatarMediaId ? aiAvatarMediaId : avatars[senderKey];
           const avatarUrl = avatarMedia ? mediaUrl(avatarMedia) : null;
           // 头像按框剪裁：圆形框就剪成圆，方形框就留直角；尺寸缩进框的内圈
           const maskRadius = avatarMaskRadius(doc?.avatar_frame?.mask_shape, 32);
@@ -658,6 +676,15 @@ export default function MessageList({
                     )}
                     <PendantLayer pendants={doc?.pendants ?? []} scope="bubble" base={base} />
                   </div>
+                  {/* v1.4 #5：译文只显示给本机，原文永远保留；链接卡片/多气泡消息同样挂在气泡下方 */}
+                  {translationEnabled && kind === "text" && translations[message.id] ? (
+                    <TranslationBlock
+                      message={message}
+                      state={translations[message.id]}
+                      conversationLanguage={chatLanguage}
+                      onRetry={onTranslate ? () => onTranslate(message, true) : undefined}
+                    />
+                  ) : null}
                   {message.editedAt ? <div className="edited-tag">已编辑</div> : null}
                   <div className="msg-meta">
                     <span>{hourMinute(message.ts)}</span>

@@ -2,9 +2,16 @@ import { createServer, IncomingMessage, Server, ServerResponse } from "node:http
 import path from "node:path";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { MessagePayload, WhaleMessage, messageToJson } from "@whale/protocol";
-import { HostService } from "./host.js";
+import { HostService, TranslationError, conversationFieldsFrom } from "./host.js";
 import { CalendarError } from "./calendar.js";
 import { readBody } from "./media-server.js";
+import {
+  PERSONA_REFERENCE_DOWNLOAD_NAME,
+  PersonaQuizError,
+  generatePersonaFromQuiz,
+  personaQuizMeta,
+  readPersonaReference,
+} from "./persona-quiz.js";
 
 /** 本地日期（YYYY-MM-DD）：日记按天存，用本机时区算。 */
 function localDate(offsetDays = 0): string {
@@ -87,6 +94,17 @@ export class LocalApiServer {
 
   private onHostEvent = (event: { type: string; data?: unknown }): void => {
     const payload = "data: " + JSON.stringify(event) + "\n\n";
+    // 翻译任务只发给 DSH 插件，UI 不需要（也不该看到任务原文）
+    if (event.type === "translate") {
+      for (const client of this.pluginClients) {
+        try {
+          client.write(payload);
+        } catch {
+          this.pluginClients.delete(client);
+        }
+      }
+      return;
+    }
     for (const client of this.clients) {
       try {
         client.write(payload);
@@ -244,7 +262,11 @@ export class LocalApiServer {
       }
       if (request.method === "POST") {
         const body = await this.body(request);
-        const info = await this.host.createConversation(String(body.title ?? ""), String(body.role ?? ""));
+        const info = await this.host.createConversation(
+          String(body.title ?? ""),
+          String(body.role ?? ""),
+          conversationFieldsFrom(body),
+        );
         this.json(response, 200, { conversation: info });
         return;
       }
@@ -264,6 +286,7 @@ export class LocalApiServer {
             body.voice && typeof body.voice === "object" && !Array.isArray(body.voice)
               ? (body.voice as Record<string, unknown>)
               : undefined,
+          ...conversationFieldsFrom(body),
         });
         if (!updated) {
           this.json(response, 404, { error: "会话不存在" });
@@ -394,6 +417,18 @@ export class LocalApiServer {
     }
 
     // ---- 日历 / 任务 / 提醒（桌面 UI、DSH 插件、Android 共用同一套业务；WS 走 host.onFrame 的 calendar 帧） ----
+    if (request.method === "GET" && route === "/calendar/holiday-status") {
+      this.json(response, 200, this.host.holidayInfo());
+      return;
+    }
+    if (request.method === "POST" && route === "/calendar/holiday-refresh") {
+      try {
+        this.json(response, 200, await this.host.refreshHolidays());
+      } catch (error) {
+        this.json(response, 400, { error: error instanceof Error ? error.message : "更新节假日数据失败" });
+      }
+      return;
+    }
     if (route === "/calendar") {
       if (request.method === "GET") {
         try {
@@ -512,6 +547,23 @@ export class LocalApiServer {
     }
 
     // ---- 人格（AI 的系统提示） ----
+    if (route === "/persona/quiz") {
+      if (request.method === "GET") {
+        this.json(response, 200, personaQuizMeta());
+        return;
+      }
+      if (request.method === "POST") {
+        try {
+          const body = await this.body(request);
+          this.json(response, 200, generatePersonaFromQuiz(body));
+        } catch (error) {
+          if (error instanceof PersonaQuizError) this.json(response, error.status, { error: error.message });
+          else this.json(response, 400, { error: error instanceof Error ? error.message : "生成人格卡失败" });
+        }
+        return;
+      }
+    }
+
     if (route === "/persona") {
       if (request.method === "GET") {
         this.json(response, 200, { markdown: this.host.personaMarkdown() });
@@ -527,18 +579,56 @@ export class LocalApiServer {
     }
 
     if (request.method === "GET" && route === "/persona/template") {
-      const file = path.join(this.host.decoDir, "..", "persona", "persona-template.md");
       try {
-        const data = readFileSync(file);
+        const data = Buffer.from(readPersonaReference(), "utf8");
         response.writeHead(200, {
           "content-type": "text/markdown; charset=utf-8",
-          "content-disposition": 'attachment; filename="persona-template.md"',
+          "content-disposition": 'attachment; filename="' + PERSONA_REFERENCE_DOWNLOAD_NAME + '"',
           "content-length": String(data.byteLength),
           "cache-control": "no-store",
         });
         response.end(data);
       } catch {
         this.json(response, 404, { error: "模板还没生成" });
+      }
+      return;
+    }
+
+    // ---- 对话翻译（#5）：译文由主机管理；插件通过 /translate/result 回报 ----
+    if (request.method === "GET" && route === "/translations") {
+      const chatId = (url.searchParams.get("chatId") ?? "").trim();
+      this.json(response, 200, { translations: this.host.translationsForChat(chatId || undefined) });
+      return;
+    }
+
+    if (request.method === "POST" && route === "/translate") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, this.host.requestTranslation(body.messageId, { force: body.force === true }));
+      } catch (error) {
+        if (error instanceof TranslationError) this.json(response, error.status, { error: error.message });
+        else this.json(response, 400, { error: error instanceof Error ? error.message : "翻译失败" });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/translate/result") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, this.host.handleTranslationResult(body));
+      } catch (error) {
+        this.json(response, 400, { error: error instanceof Error ? error.message : "翻译结果无法处理" });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/translate/test") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, await this.host.testDeepSeekConnection(body));
+      } catch (error) {
+        if (error instanceof TranslationError) this.json(response, error.status, { error: error.message });
+        else this.json(response, 400, { error: error instanceof Error ? error.message : "DeepSeek 连接测试失败" });
       }
       return;
     }

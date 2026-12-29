@@ -33,8 +33,11 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
 - 客户端关闭时，正在生成中的自动 turn 会被 `sessionController.cancel` 取消，不再继续烧 token
 - **SSE 是主通道**：新消息、会话列表变化、回执都主动推；主机每 20 秒发一次心跳保持连接
 - 收到没见过的会话 id（例如刚新建的 AI 会话）会先补拉一次 `/conversations`，再决定回不回
-- 每个鲸聊会话对应一条 DSH session；新建会话第一轮把人设拼进 prompt，之后保持上下文
+- 每个鲸聊会话对应一条 DSH session；新建会话第一轮把人格基准拼进 prompt，之后保持上下文。v1.4 起人格基准 = 本对话人格卡 → 全局人格 → config.persona → DEFAULT_PERSONA；本对话人格变化时下一条消息取消旧 session 并重建（聊天记录保留），语言/关系变化不重建
 - 人格 / 行为层 / 本对话覆盖，完整规则见 [会话设置.md](会话设置.md)
+- v1.4（插件 0.4.0）：每轮按对话设置追加 `【关系】…` / `【语言】…`（中文不追加语言）；到点/早报也带关系/语言。新的全局人格是原始 Markdown 编辑器 + 下载新参考模板 + 人格选择题；旧九段模板已停用，详见 [人格与对话设置.md](人格与对话设置.md)
+- 节日 / 节气（v1.4）：普通聊天按天从主机 `GET /calendar?from=today&to=today` 的 `days[0].festivals` 读取当天节日/节气并注入（有才注入、按天缓存、失败静默重试）；`calendar-chat` 支持 `festivals`，纯节日/安排+节日/纯安排三种 prompt；详见 [节日与节气.md](节日与节气.md)
+- 对话翻译（v1.4）：翻译来源为「插件桥接 DSH」（默认）时，SSE `translate` 任务进独立串行队列，用独立「鲸聊 · 翻译」会话生成译文（不碰聊天 session、不带人设/聊天上下文、不调工具、结果不回聊天）；结果 `POST /translate/result`，超时/空/异常回报 `ok:false`；客户端关闭丢弃队列并取消进行中任务，由主机 30 秒超时兜底。设置里也可把翻译来源切到「DeepSeek API 密钥」：主机直连接口，不再经过插件（见 [对话翻译.md](对话翻译.md)）
 - 每轮 prompt 带几行硬规则：`[表情:名字]` 发表情包、`[说:…]` 发语音、`[图:…]` 画图、`[Skip]` 不回；发电脑上的文件时用 DSH 的 `present` 工具提交为交付物
 - 发文件（插件 0.3.1+，v1.2.0 起）：监听 `deliverables/presented`，把模型 `present` 的文件上传后以 `kind=file`、`sender=dsh` 发到聊天；单文件 ≤ 200MB、一轮最多 5 个、按路径去重；读不到/太大/发送失败会提示
 - 正在干什么（插件 0.3.2，v1.2.0 起）：普通消息用 `POST /task` 报进度——`正在想…` → `正在回复…` → `正在配音…`（提示等 10~40 秒）/ `正在画图…` / `正在发文件…` → 完成；文字回复完成立刻 `removed` 收起；配音/画图/文件保留 8 秒完成态
@@ -67,6 +70,7 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
     diaryCatchUpDelayMs: 15000   # 客户端打开后等多久再补写漏掉的日记；刚打开就关掉不补
     proactiveCheckMs: 300000     # 主动开口的检查间隔（默认 5 分钟）
     calendarTurnTimeoutMs: 25000 # 到点 AI 提醒/早报的模型超时；超时回退固定文案（默认 25 秒，最大 30 秒）
+    translateTimeoutMs: 20000     # v1.4 翻译任务模型超时（最大 25 秒；主机 30 秒兜底）
 ```
 
 > 音色不再写死 id：装了哪个声音插件、注册了哪些音色，桌面下拉框就显示哪些；
@@ -84,6 +88,7 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
 ## 排查
 
 - 日志：`%USERPROFILE%\.dsh\whale-chat-plugin.log`
+- 插件 0.4.0（v1.4.0 起）：已安装到 desktop profile；覆盖安装后需重启 DSH Desktop。插件日志里会有 `已安装/翻译` 等新记录；安装脚本：`cd plugins/dsh-whale-chat-plugin && node install.mjs`
 - 「插件离线」：DSH 重启了没 / 插件装进 desktop profile 没 / `node install.mjs --status`
 - AI 不回复：看日志里有没有 `收到 ai:… seq=…`；没有就是主机没推过来（检查 pluginOnline、SSE 事件流）
 - 语音不响：先确认 `dsh-voice-studio` 已装且在 DSH 里注册了 `voice_studio` 工具（旧版 `dsh-dfy-voice` 注册 `dfy_voice`），

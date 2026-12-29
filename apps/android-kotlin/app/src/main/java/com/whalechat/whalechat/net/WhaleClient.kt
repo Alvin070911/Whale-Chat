@@ -10,15 +10,35 @@ import com.whalechat.whalechat.protocol.CalendarRange
 import com.whalechat.whalechat.protocol.CalendarState
 import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.ConversationInfo
+import com.whalechat.whalechat.protocol.ConversationDraft
 import com.whalechat.whalechat.protocol.Crypto
+import com.whalechat.whalechat.protocol.DeepSeekTestOutcome
+import com.whalechat.whalechat.protocol.buildDeepSeekTestRequest
+import com.whalechat.whalechat.protocol.parseDeepSeekTestResponse
 import com.whalechat.whalechat.protocol.Frame
 import com.whalechat.whalechat.protocol.PairingPayload
+import com.whalechat.whalechat.protocol.PersonaQuizAnswer
+import com.whalechat.whalechat.protocol.PersonaQuizMeta
+import com.whalechat.whalechat.protocol.PersonaQuizResult
 import com.whalechat.whalechat.protocol.ProtocolException
 import com.whalechat.whalechat.protocol.SecureChannel
+import com.whalechat.whalechat.protocol.TranslationInfo
 import com.whalechat.whalechat.protocol.Wire
+import com.whalechat.whalechat.protocol.applyTranslationUpdate
+import com.whalechat.whalechat.protocol.autoTranslatePatch
+import com.whalechat.whalechat.protocol.buildPersonaQuizRequest
 import com.whalechat.whalechat.protocol.calBool
 import com.whalechat.whalechat.protocol.calString
+import com.whalechat.whalechat.protocol.changedConversationLanguages
+import com.whalechat.whalechat.protocol.effectiveLanguage
+import com.whalechat.whalechat.protocol.mergeFetchedTranslations
+import com.whalechat.whalechat.protocol.parseTranslationFrame
+import com.whalechat.whalechat.protocol.parseTranslationRecord
+import com.whalechat.whalechat.protocol.parseTranslationsPayload
+import com.whalechat.whalechat.protocol.removeTranslations
+import com.whalechat.whalechat.protocol.removeTranslationsForChat
 import com.whalechat.whalechat.protocol.textMayContainLink
+import com.whalechat.whalechat.protocol.translationTarget
 import com.whalechat.whalechat.ui.deco.DecoParser
 import com.whalechat.whalechat.ui.deco.DecoSelection
 import com.whalechat.whalechat.ui.deco.DecoState
@@ -78,6 +98,18 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     private val _conversations = MutableStateFlow<List<ConversationInfo>>(emptyList())
     val conversations: StateFlow<List<ConversationInfo>> = _conversations
+
+    // ---------------- 对话翻译（v1.4） ----------------
+
+    private val _translations = MutableStateFlow<Map<String, TranslationInfo>>(emptyMap())
+    /** 译文：messageId → 当前译文 / 状态（ready / pending / error）；来源 GET /translations 与 WS translation 帧。 */
+    val translations: StateFlow<Map<String, TranslationInfo>> = _translations
+
+    /** 翻译提示（手动翻译失败 / 无需翻译等）→ 由界面弹 Toast。 */
+    var onTranslateToast: ((String) -> Unit)? = null
+
+    /** 主机最近一次推送的会话列表（只用于识别语言变化；本机编辑会先乐观更新 _conversations）。 */
+    private var hostConversations: List<ConversationInfo> = emptyList()
 
     private val _status = MutableStateFlow(ClientStatus.Idle)
     val status: StateFlow<ClientStatus> = _status
@@ -511,7 +543,211 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
   }
 
-  fun resetAvatar(target: String) {
+    // ---------------- v1.4：对话翻译 / 人格选择题 / 参考模板 ----------------
+
+    /** 拉取译文：chatId 为空 = 全部；dropPending = 语言变更后丢掉旧 target 的「翻译中」。 */
+    fun refreshTranslations(chatId: String? = null, dropPending: Boolean = false) {
+        if (!connected) return
+        val scopeChat = chatId?.takeIf { it.isNotBlank() }
+        scope.launch {
+            try {
+                val token = authHeader() ?: return@launch
+                val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translations" +
+                    (scopeChat?.let { "?chatId=" + URLEncoder.encode(it, "UTF-8") } ?: "")
+                http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val body = response.body?.string() ?: ""
+                        val root = runCatching { Wire.json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                        if (root != null) {
+                            val fetched = parseTranslationsPayload(root)
+                            _translations.value = mergeFetchedTranslations(
+                                current = _translations.value,
+                                chatId = scopeChat,
+                                fetched = fetched,
+                                keepPending = !dropPending,
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // 译文拉取失败不打扰聊天；重连 / 切会话 / WS 帧会再补
+            }
+        }
+    }
+
+    /**
+     * POST /translate/test（Media 47801，Bearer）：测试 DeepSeek 连接；可传未保存的新密钥/地址/模型。
+     * 只发固定探针，不发送聊天内容，也不写设置；返回解析好的成功/失败结果。
+     */
+    suspend fun testDeepSeekConnection(
+        apiKey: String? = null,
+        baseUrl: String? = null,
+        model: String? = null,
+    ): Result<DeepSeekTestOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translate/test"
+            val payload = buildDeepSeekTestRequest(apiKey, baseUrl, model).toString()
+            val response = http.newCall(
+                Request.Builder().url(url).header("Authorization", token)
+                    .post(payload.toRequestBody("application/json".toMediaTypeOrNull())).build(),
+            ).execute()
+            val text = response.body?.string() ?: ""
+            val root = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            parseDeepSeekTestResponse(response.code, root)
+        }
+    }
+    /**
+     * 手动翻译一条消息（POST /translate）：不受 autoTranslate 关闭影响。
+     * 已缓存返回；force 重翻；无目标 skipped；插件离线 503 标失败并提示。
+     */
+    fun requestTranslate(messageId: String, force: Boolean = false) {
+        val message = _messages.value.firstOrNull { it.id == messageId }
+        if (message == null) {
+            onTranslateToast?.invoke("找不到这条消息")
+            return
+        }
+        val conversation = _conversations.value.firstOrNull { it.id == message.chatId }
+        if (conversation == null || conversation.kind != "ai" || conversation.effectiveLanguage() == "zh") {
+            onTranslateToast?.invoke("只有非中文 AI 对话可以翻译")
+            return
+        }
+        val target = translationTarget(message.sender == "mobile", conversation.effectiveLanguage())
+        val chatId = message.chatId
+        // 先乐观显示「翻译中…」，等 POST 结果 / WS 帧收敛
+        _translations.value = applyTranslationUpdate(
+            _translations.value,
+            TranslationInfo(messageId = messageId, chatId = chatId, status = "pending", lang = target),
+        )
+        scope.launch {
+            try {
+                val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+                val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translate"
+                val payload = buildJsonObject {
+                    put("messageId", JsonPrimitive(messageId))
+                    if (force) put("force", JsonPrimitive(true))
+                }.toString()
+                val response = http.newCall(
+                    Request.Builder().url(url).header("Authorization", token)
+                        .post(payload.toRequestBody("application/json".toMediaTypeOrNull())).build(),
+                ).execute()
+                val text = response.body?.string() ?: ""
+                val root = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                if (!response.isSuccessful) {
+                    val reason = httpError(root, if (response.code == 503) "翻译服务暂时不可用" else "翻译失败（" + response.code + "）")
+                    _translations.value = applyTranslationUpdate(
+                        _translations.value,
+                        TranslationInfo(messageId = messageId, chatId = chatId, status = "error", lang = target, error = reason),
+                    )
+                    onTranslateToast?.invoke(reason)
+                    return@launch
+                }
+                val skipped = (root?.get("skipped") as? JsonPrimitive)?.contentOrNull == "true"
+                val pending = (root?.get("pending") as? JsonPrimitive)?.contentOrNull == "true"
+                val record = (root?.get("translation") as? JsonObject)?.let { parseTranslationRecord(it) }
+                when {
+                    skipped -> {
+                        val current = _translations.value[messageId]
+                        if (current == null || current.status == "pending") {
+                            _translations.value = _translations.value - messageId
+                            onTranslateToast?.invoke("这条不需要翻译")
+                        }
+                    }
+                    record != null -> _translations.value = applyTranslationUpdate(_translations.value, record)
+                    pending -> Unit // 保持「翻译中…」，等 WS translation 帧
+                    else -> refreshTranslations(chatId)
+                }
+            } catch (error: Exception) {
+                _translations.value = applyTranslationUpdate(
+                    _translations.value,
+                    TranslationInfo(
+                        messageId = messageId,
+                        chatId = chatId,
+                        status = "error",
+                        lang = target,
+                        error = error.message ?: "",
+                    ),
+                )
+                onTranslateToast?.invoke("翻译失败：" + (error.message ?: "网络错误"))
+            }
+        }
+    }
+
+    /** 编辑消息后旧译文作废（主机也会发 translation removed / 重新自动翻）。 */
+    fun onMessageEdited(messageId: String) {
+        _translations.value = removeTranslations(_translations.value, listOf(messageId))
+    }
+
+    /** GET /persona/quiz：题库元数据（Media 47801，Bearer）。 */
+    suspend fun personaQuizMeta(): Result<PersonaQuizMeta> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/quiz"
+            val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
+            val text = response.body?.string() ?: ""
+            val root = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            if (!response.isSuccessful) throw IllegalStateException(httpError(root, "读取题库失败（" + response.code + "）"))
+            PersonaQuizMeta.fromJson(root ?: throw IllegalStateException("题库数据格式不对"))
+                ?: throw IllegalStateException("题库数据格式不对")
+        }
+    }
+
+    /** POST /persona/quiz：按答案生成人格卡 Markdown（确定性，不调模型）。 */
+    suspend fun generatePersona(
+        mode: String,
+        name: String,
+        answers: Map<String, PersonaQuizAnswer>,
+        meta: PersonaQuizMeta,
+    ): Result<PersonaQuizResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/quiz"
+            val body = buildPersonaQuizRequest(meta, mode, name, answers).toString()
+            val response = http.newCall(
+                Request.Builder().url(url).header("Authorization", token)
+                    .post(body.toRequestBody("application/json".toMediaTypeOrNull())).build(),
+            ).execute()
+            val text = response.body?.string() ?: ""
+            val root = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            if (!response.isSuccessful) throw IllegalStateException(httpError(root, "生成人格卡失败（" + response.code + "）"))
+            PersonaQuizResult.fromJson(root ?: throw IllegalStateException("生成结果格式不对"))
+                ?: throw IllegalStateException("生成结果格式不对")
+        }
+    }
+
+    /** GET /persona/template（Media 47801，Bearer）→ 原始 Markdown 参考人格卡。 */
+    suspend fun personaTemplate(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/template"
+            val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
+            val text = response.body?.string() ?: ""
+            if (!response.isSuccessful) throw IllegalStateException("读取参考模板失败（" + response.code + "）")
+            if (text.isBlank()) throw IllegalStateException("参考模板是空的")
+            text
+        }
+    }
+
+    /** 存全局人格并等保存结果（失败可提示）。 */
+    suspend fun savePersonaNow(markdown: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+            val body = buildJsonObject { put("markdown", JsonPrimitive(markdown)) }.toString()
+            val response = http.newCall(
+                Request.Builder().url(url).header("Authorization", token)
+                    .post(body.toRequestBody("application/json".toMediaTypeOrNull())).build(),
+            ).execute()
+            if (!response.isSuccessful) throw IllegalStateException("保存失败（" + response.code + "）")
+            Unit
+        }
+    }
+
+    /** 从 `{error}` 里取可读错误，取不到用兜底文案。 */
+    private fun httpError(root: JsonObject?, fallback: String): String =
+        (root?.get("error") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: fallback
+
+    fun resetAvatar(target: String) {
         sendDecoAvatar(target, "")
     }
 
@@ -563,21 +799,57 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         send(Wire.space(op, payload))
     }
 
-    /** 删除会话（走 space 通道，主机删除后回推会话列表）。 */
-    /** 新建会话：群聊已经去掉了，只会建 AI 会话。 */
-    fun createConversation(title: String) {
-        sendSpace(
-            "conversation.create",
-            buildJsonObject {
-                put("kind", JsonPrimitive("ai"))
-                put("title", JsonPrimitive(title))
-                put("role", JsonPrimitive(""))
-            },
-        )
+    /** 新建 AI 会话：走 space conversation.create，带 v1.4 字段（人格 / 语言 / 关系 / 头像 / 自动翻译）。 */
+    fun createConversation(draft: ConversationDraft) {
+        sendSpace("conversation.create", draft.createPayload())
     }
 
+    /** 兼容旧调用：只给名字（其余用默认值：中文、自动翻译开、跟随全局人格与头像）。 */
+    fun createConversation(title: String) {
+        createConversation(ConversationDraft(title = title))
+    }
 
-  fun deleteConversation(id: String) {
+    /**
+     * 编辑 AI 会话：走 space conversation.update（全量字段，空串清空 persona/relationship/avatarMediaId）。
+     * 本机先乐观更新，主机 pushConversations 回来再以主机为准。
+     */
+    fun updateConversation(id: String, draft: ConversationDraft) {
+        val clean = draft.normalized()
+        sendSpace("conversation.update", clean.updatePayload(id))
+        val previous = _conversations.value.firstOrNull { it.id == id }
+        // 语言变了：旧译文立刻作废（主机推送 conversations 后会再拉一次新 target 的译文）
+        if (previous != null && previous.effectiveLanguage() != clean.language) {
+            _translations.value = removeTranslationsForChat(_translations.value, id)
+        }
+        val next = _conversations.value.map { item ->
+            if (item.id != id) {
+                item
+            } else {
+                item.copy(
+                    title = clean.title,
+                    role = clean.role,
+                    persona = clean.persona,
+                    language = clean.language,
+                    relationship = clean.relationship,
+                    avatarMediaId = clean.avatarMediaId,
+                    autoTranslate = clean.autoTranslate,
+                )
+            }
+        }
+        _conversations.value = next
+        next.firstOrNull { it.id == id }?.let { runCatching { store.saveConversation(it) } }
+    }
+
+    /** 只切自动翻译开关（长按菜单快捷开关）：部分更新，不动其它字段。 */
+    fun setAutoTranslate(id: String, enabled: Boolean) {
+        sendSpace("conversation.update", autoTranslatePatch(id, enabled))
+        val next = _conversations.value.map { if (it.id == id) it.copy(autoTranslate = enabled) else it }
+        _conversations.value = next
+        next.firstOrNull { it.id == id }?.let { runCatching { store.saveConversation(it) } }
+    }
+
+    fun deleteConversation(id: String) {
+        _translations.value = removeTranslationsForChat(_translations.value, id)
         sendSpace(
             "conversation.delete",
             kotlinx.serialization.json.JsonObject(mapOf("id" to kotlinx.serialization.json.JsonPrimitive(id))),
@@ -611,6 +883,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun selectChat(chatId: String) {
         activeChatId = chatId
+        // 切会话 / 重新进入时刷新该会话译文（语言变更后旧译文会被替换掉）
+        refreshTranslations(chatId)
     }
 
     fun messagesOf(chatId: String): List<ChatMessage> = _messages.value.filter { it.chatId == chatId }
@@ -633,6 +907,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         prefs.clearPairing()
         master = null
         channel = null
+        _translations.value = emptyMap()
+        hostConversations = emptyList()
         _status.value = ClientStatus.Idle
     }
 
@@ -807,6 +1083,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 sendSpace("list")
                 // 日历：按当前范围（或默认范围）补拉一次
                 onCalendarConnected()
+                // 翻译：重连后重新拉一次当前有效的译文
+                refreshTranslations(null)
             }
 
             "deco" -> {
@@ -864,9 +1142,20 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
             "conversations" -> {
                 val list = frame.array("conversations")?.map { ConversationInfo.fromJson(it) } ?: return
+                val changed = changedConversationLanguages(hostConversations, list)
+                hostConversations = list
                 _conversations.value = list
                 store.clearConversations()
                 list.forEach { store.saveConversation(it) }
+                // 语言变了：旧译文不再有效，重新拉一次（丢掉旧 target 的 pending）
+                changed.forEach { id -> refreshTranslations(id, dropPending = true) }
+            }
+
+            "translation" -> {
+                // 译文实时更新：pending / ready / error / removed
+                parseTranslationFrame(frame)?.let { incoming ->
+                    _translations.value = applyTranslationUpdate(_translations.value, incoming)
+                }
             }
 
             "typing" -> {
@@ -876,13 +1165,19 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             "sync.res" -> {
                 val list = frame.array("messages") ?: return
                 list.forEach { applyIncoming(ChatMessage.fromJson(it)) }
-                if (frame.bool("hasMore") == true) send(Wire.syncRequest(maxSeq))
+                if (frame.bool("hasMore") == true) {
+                    send(Wire.syncRequest(maxSeq))
+                } else {
+                    // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
+                    refreshTranslations(null)
+                }
             }
 
             "delete" -> {
                 val id = frame.str("messageId") ?: return
                 store.delete(id)
                 _messages.value = _messages.value.filterNot { it.id == id }
+                _translations.value = removeTranslations(_translations.value, listOf(id))
             }
 
             "deletions" -> {
@@ -895,6 +1190,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     ids.forEach { store.delete(it) }
                     val drop = ids.toSet()
                     _messages.value = _messages.value.filterNot { it.id in drop }
+                    _translations.value = removeTranslations(_translations.value, drop)
                 }
             }
 
@@ -1191,6 +1487,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     fun deleteMessage(id: String) {
         store.delete(id)
         _messages.value = _messages.value.filterNot { it.id == id }
+        _translations.value = removeTranslations(_translations.value, listOf(id))
     }
 
     /** 多选删除：先告诉主机，再清本机；主机不回推的话下次同步还会把它拉回来 */
@@ -1201,6 +1498,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         if (connected) drop.forEach { send(Wire.delete(it, chatId)) }
         drop.forEach { store.delete(it) }
         _messages.value = _messages.value.filterNot { it.id in drop }
+        _translations.value = removeTranslations(_translations.value, drop)
     }
 
     fun clearError() {

@@ -37,13 +37,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.AlertDialog
@@ -103,6 +106,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
@@ -119,7 +123,11 @@ import com.whalechat.whalechat.net.Notifications
 import com.whalechat.whalechat.net.WhaleClient
 import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.ConversationInfo
+import com.whalechat.whalechat.protocol.ConversationLanguages
 import com.whalechat.whalechat.protocol.PairingPayload
+import com.whalechat.whalechat.protocol.TranslationInfo
+import com.whalechat.whalechat.protocol.canTranslateMessage
+import com.whalechat.whalechat.protocol.effectiveLanguage
 import com.whalechat.whalechat.ui.deco.ChatBackdrop
 import com.whalechat.whalechat.ui.deco.DecoState
 import com.whalechat.whalechat.ui.deco.Decoration
@@ -222,6 +230,10 @@ class MainActivity : ComponentActivity() {
                 }
                 Notifications.show(applicationContext, message.chatId, title, body)
             }
+        }
+        // 翻译相关提示（手动翻译失败 / 无需翻译等）→ 主线程 Toast
+        Whale.client.onTranslateToast = { reason ->
+            runOnUiThread { Toast.makeText(applicationContext, reason, Toast.LENGTH_SHORT).show() }
         }
         Whale.pendingPair.value = intent?.dataString
         setContent {
@@ -417,12 +429,13 @@ internal fun ChatScreen(
     val status by client.status.collectAsState()
     val typing by client.hostTyping.collectAsState()
     val error by client.error.collectAsState()
+    val translations by client.translations.collectAsState()
 
     var chatId by remember { mutableStateOf(initialChatId ?: client.activeChatId) }
     var menuOpen by remember { mutableStateOf(false) }
-  var infoOpen by remember { mutableStateOf(false) }
-            var newChatOpen by remember { mutableStateOf(false) }
-            var newChatName by remember { mutableStateOf("") }
+    var infoOpen by remember { mutableStateOf(false) }
+    var newChatOpen by remember { mutableStateOf(false) }
+    var editOpen by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -473,6 +486,7 @@ internal fun ChatScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val decoState by client.deco.collectAsState()
+    val currentConversation = conversations.firstOrNull { it.id == chatId }
     val reduced = remember { Motion.isReduced(context) }
     // 第一次进入这个会话时整屏都算「已见」，只有之后新到的才播入场
     val seenIds = remember(chatId) { mutableSetOf<String>().apply { addAll(shown.map { it.id }) } }
@@ -546,13 +560,25 @@ internal fun ChatScreen(
                 }
             }
             Column(Modifier.weight(1f)) {
-                Text(
-                    conversationTitle(conversations, chatId),
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = WhaleColors.current.text,
-                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    ConversationAvatar(
+                        client = client,
+                        kind = currentConversation?.kind ?: "ai",
+                        deco = decoState,
+                        size = 32.dp,
+                        radius = 10.dp,
+                        conversation = currentConversation,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    ConversationTitleRow(
+                        conversation = currentConversation,
+                        fallbackTitle = conversationTitle(conversations, chatId),
+                        fontSize = 16.sp,
+                        color = WhaleColors.current.text,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
                     Box(
                         Modifier
                             .size(6.dp)
@@ -570,7 +596,19 @@ internal fun ChatScreen(
                         },
                         fontSize = 11.sp,
                         color = WhaleColors.current.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (currentConversation != null && currentConversation.kind == "ai" &&
+                        currentConversation.effectiveLanguage() != "zh"
+                    ) {
+                        Spacer(Modifier.width(6.dp))
+                        LanguageTag(
+                            code = currentConversation.effectiveLanguage(),
+                            auto = currentConversation.autoTranslate,
+                        )
+                    }
                 }
             }
             TextButton(onClick = {
@@ -593,32 +631,6 @@ internal fun ChatScreen(
                         modifier = Modifier.size(18.dp),
                     )
                 }
-                if (newChatOpen) {
-                androidx.compose.ui.window.Dialog(onDismissRequest = { newChatOpen = false }) {
-                    Surface(shape = RoundedCornerShape(16.dp), color = WhaleColors.current.bg) {
-                        Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                            Text("新建会话", fontSize = 15.sp)
-                            Spacer(Modifier.height(10.dp))
-                            OutlinedTextField(
-                                value = newChatName,
-                                onValueChange = { newChatName = it },
-                                singleLine = true,
-                                label = { Text("名字") },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                TextButton(onClick = { newChatOpen = false }) { Text("取消") }
-                                TextButton(onClick = {
-                                    val name = newChatName.trim().ifEmpty { "AI 会话" }
-                                    client.createConversation(name)
-                                    newChatOpen = false
-                                }) { Text("创建") }
-                            }
-                        }
-                    }
-                }
-            }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             DropdownMenuItem(text = { Text("重新连接") }, onClick = {
                         menuOpen = false
@@ -640,7 +652,7 @@ internal fun ChatScreen(
         if (infoOpen) {
             val current = conversations.firstOrNull { it.id == chatId }
             Surface(Modifier.fillMaxSize(), color = WhaleColors.current.bg) {
-                Column(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -655,8 +667,97 @@ internal fun ChatScreen(
                         Text("聊天信息", fontSize = 16.sp, color = WhaleColors.current.text)
                     }
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(current?.title ?: "会话", fontSize = 14.sp, color = WhaleColors.current.text)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            ConversationAvatar(client, current?.kind ?: "ai", decoState, 52.dp, 14.dp, current)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                ConversationTitleRow(
+                                    conversation = current,
+                                    fontSize = 16.sp,
+                                    color = WhaleColors.current.text,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                val lang = current?.effectiveLanguage() ?: "zh"
+                                Text(
+                                    if (current?.kind == "ai") {
+                                        "对方语言：" + ConversationLanguages.native(lang) + "（" + ConversationLanguages.name(lang) + "）"
+                                    } else {
+                                        "电脑和手机之间的主对话"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = WhaleColors.current.muted,
+                                )
+                                if (current != null && current.kind == "ai") {
+                                    Text(
+                                        if (current.persona.isNotBlank()) "本对话人格卡：" + current.persona.length + " 字" else "人格卡：跟随全局人格",
+                                        fontSize = 11.sp,
+                                        color = WhaleColors.current.muted,
+                                        modifier = Modifier.padding(top = 1.dp),
+                                    )
+                                    if (current.avatarMediaId.isNotBlank()) {
+                                        Text(
+                                            "对方头像：本对话专属",
+                                            fontSize = 11.sp,
+                                            color = WhaleColors.current.muted,
+                                            modifier = Modifier.padding(top = 1.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        if (current != null && current.kind == "ai") {
+                            SettingsActionRow(
+                                title = "对话设置",
+                                subtitle = "名字、关系、语言、自动翻译、头像、人格卡；保存后下一条消息生效",
+                            ) { editOpen = true }
+                            Spacer(Modifier.height(8.dp))
+                            if (current.effectiveLanguage() != "zh") {
+                                Surface(
+                                    color = WhaleColors.current.surface,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("自动翻译", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = WhaleColors.current.text)
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                if (current.autoTranslate) "新消息自动翻译；长按消息可手动翻译" else "已关闭自动翻译；长按消息可手动翻译",
+                                                fontSize = 10.5.sp,
+                                                lineHeight = 15.sp,
+                                                color = WhaleColors.current.muted,
+                                            )
+                                        }
+                                        Switch(
+                                            checked = current.autoTranslate,
+                                            onCheckedChange = { client.setAutoTranslate(current.id, it) },
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
+                        } else {
+                            Text(
+                                "主对话没有单独的人格 / 关系 / 语言设置；AI 会话可以单独设。",
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = WhaleColors.current.muted,
+                                modifier = Modifier.padding(bottom = 8.dp),
+                            )
+                        }
+                        SettingsActionRow(
+                            title = "新建 AI 会话",
+                            subtitle = "名字、关系、对方语言、自动翻译、头像、人格卡（含人格选择题）",
+                        ) {
+                            infoOpen = false
+                            newChatOpen = true
+                        }
+                        Spacer(Modifier.height(16.dp))
                     }
                 }
             }
@@ -759,6 +860,24 @@ internal fun ChatScreen(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
+                // 长按消息后（多选操作条）的「翻译 / 重新翻译」：仅非中文 AI 对话的文字消息
+                if (single != null && canTranslateMessage(currentConversation, single)) {
+                    val existing = translations[single.id]
+                    val pending = existing?.status == "pending"
+                    val retry = existing != null && (existing.status == "ready" || existing.status == "error")
+                    Text(
+                        if (pending) "翻译中…" else if (retry) "重新翻译" else "翻译",
+                        fontSize = 12.sp,
+                        color = if (pending) WhaleColors.current.muted else WhaleColors.current.accent,
+                        modifier = Modifier
+                            .clickable(enabled = !pending) {
+                                client.requestTranslate(single.id, force = retry)
+                                selecting = false
+                                selectedIds = emptySet()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
                 Text(
                     "全选",
                     fontSize = 12.sp,
@@ -810,6 +929,8 @@ internal fun ChatScreen(
                                 put("id", kotlinx.serialization.json.JsonPrimitive(target.id))
                                 put("text", kotlinx.serialization.json.JsonPrimitive(body))
                             })
+                            // 编辑会清旧译文；先本地撤掉避免显示过期译文，主机随后会发 removed / 重新自动翻
+                            client.onMessageEdited(target.id)
                         }
                         editTarget = null
                         selecting = false
@@ -928,7 +1049,22 @@ internal fun ChatScreen(
                             selectedIds = if (selectedIds.contains(message.id)) selectedIds - message.id else selectedIds + message.id
                         },
                         doc = decoState?.forSender(message.senderId, message.sender, client.prefs.deviceId),
-                        photoUrl = avatarUrlFor(decoState, message, client),
+                        photoUrl = avatarUrlFor(
+                            decoState,
+                            message,
+                            client,
+                            // 非中文 AI 对话：AI 消息优先用本对话专属头像，否则全局 dsh 头像
+                            conversationAvatarMediaId = currentConversation?.takeIf { it.kind == "ai" }?.avatarMediaId,
+                        ),
+                        translation = if (
+                            currentConversation != null && currentConversation.kind == "ai" &&
+                            currentConversation.effectiveLanguage() != "zh"
+                        ) {
+                            translations[message.id]
+                        } else {
+                            null
+                        },
+                        conversationLanguage = currentConversation?.effectiveLanguage() ?: "zh",
                         reduced = reduced,
                         animateEnter = isNew,
                         hidden = flightGhost?.messageId == message.id,
@@ -1028,7 +1164,7 @@ internal fun ChatScreen(
                     Triple("拍摄", { CameraIcon(20.dp, iconColor) }) { videoPicker.launch("video/*") },
                     Triple("文件", { FileIcon(20.dp, iconColor) }) { filePicker.launch("*/*") },
                     Triple("表情包", { SmileIcon(20.dp, iconColor) }) { stickerOpen = true },
-                    Triple("人设", { PencilIcon(20.dp, iconColor) }) { personaOpen = true },
+                    Triple("人格卡", { PencilIcon(20.dp, iconColor) }) { personaOpen = true },
                     Triple("@提及", { AtIcon(20.dp, iconColor) }) { input = input + "@" },
                     Triple("清空", { CloseIcon(18.dp, iconColor) }) { input = "" },
                 )
@@ -1167,36 +1303,9 @@ internal fun ChatScreen(
                     }
                 }
             }
-            var personaText by remember { mutableStateOf("") }
-            LaunchedEffect(personaOpen) { if (personaOpen) personaText = client.persona() }
             if (personaOpen) {
-                androidx.compose.ui.window.Dialog(onDismissRequest = { personaOpen = false }) {
-                    Surface(shape = RoundedCornerShape(16.dp), color = WhaleColors.current.bg) {
-                        Column(Modifier.padding(14.dp).fillMaxWidth()) {
-                            Text("大肥鱼的人设", fontSize = 14.sp)
-                            Spacer(Modifier.height(6.dp))
-                            Text("改完保存，新会话生效", fontSize = 11.sp, color = WhaleColors.current.muted)
-                            Spacer(Modifier.height(8.dp))
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = personaText,
-                                onValueChange = { personaText = it },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 320.dp)
-                                    .background(WhaleColors.current.surface2, RoundedCornerShape(10.dp))
-                                    .padding(10.dp),
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                                TextButton(onClick = { personaOpen = false }) { Text("取消") }
-                                TextButton(onClick = {
-                                    client.savePersona(personaText)
-                                    personaOpen = false
-                                }) { Text("保存") }
-                            }
-                        }
-                    }
-                }
+                // 全局人格编辑保留：原始 Markdown 编辑器 + 导入 .md / 参考模板 / 人格选择题
+                GlobalPersonaDialog(client = client, onDismiss = { personaOpen = false })
             }
             val stickerList by produceState(emptyList<Pair<String, String>>(), stickerReload) {
                 value = client.stickers()
@@ -1344,6 +1453,22 @@ internal fun ChatScreen(
 
         if (showTheme) {
             ThemeDialog(client, onClose = { showTheme = false })
+        }
+
+        // v1.4：对话设置（编辑 AI 会话）与新建 AI 会话，与 Home 会话列表共用同一套弹窗
+        if (editOpen && currentConversation != null) {
+            ConversationDialog(
+                client = client,
+                initial = currentConversation,
+                onDismiss = { editOpen = false },
+            )
+        }
+        if (newChatOpen) {
+            ConversationDialog(
+                client = client,
+                initial = null,
+                onDismiss = { newChatOpen = false },
+            )
         }
 
     }
@@ -1917,6 +2042,10 @@ private fun MessageRow(
     hidden: Boolean = false,
     /** 发送者设了自定义头像时的图片地址 */
     photoUrl: String? = null,
+    /** 这条消息当前的译文（ready / pending / error）；null = 不显示 */
+    translation: TranslationInfo? = null,
+    /** 当前会话的对方语言（译文标签用） */
+    conversationLanguage: String = "zh",
     /** 多选模式：整条变可点，点一下切勾选 */
     selecting: Boolean = false,
     selected: Boolean = false,
@@ -2004,6 +2133,15 @@ private fun MessageRow(
                     modifier = Modifier.matchParentSize(),
                 )
             }
+            // 译文显示在原文气泡下方（原文保留）：AI → 中文；我 → 对方语言（仅你可见）
+            if (translation != null) {
+                Spacer(Modifier.height(4.dp))
+                TranslationBlock(
+                    translation = translation,
+                    mine = mine,
+                    conversationLanguage = conversationLanguage,
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(top = 2.dp, start = 4.dp, end = 4.dp),
@@ -2044,8 +2182,17 @@ private fun MessageRow(
 }
 
 /** 气泡本体：有装扮走九宫格，没有就走原来的圆角 Surface。 */
-/** 谁的账号设了头像就用谁的；"mobile" 是自己的旧消息，映射到本机设备。 */
-private fun avatarUrlFor(state: DecoState?, message: ChatMessage, client: WhaleClient): String? {
+/** 谁的账号设了头像就用谁的；"mobile" 是自己的旧消息，映射到本机设备；AI 消息优先本对话头像。 */
+private fun avatarUrlFor(
+    state: DecoState?,
+    message: ChatMessage,
+    client: WhaleClient,
+    conversationAvatarMediaId: String? = null,
+): String? {
+    // AI 消息：本对话专属头像优先（即使还没收到 deco state，也能用本对话头像）
+    if (message.sender == "dsh" && !conversationAvatarMediaId.isNullOrBlank()) {
+        return client.mediaUrl(conversationAvatarMediaId)
+    }
     if (state == null) return null
     val key = message.senderId ?: message.sender
     val mediaId = state.avatars[key]
@@ -2389,7 +2536,7 @@ private fun VoiceBubble(
  * 居中裁成正方形并缩到 256，输出 JPEG 字节。
  * 先裁再传：头像永远是被框适配的方图，也不会把几 MB 的原图塞给主机。
  */
-private fun cropSquareJpeg(context: Context, uri: Uri): ByteArray? {
+internal fun cropSquareJpeg(context: Context, uri: Uri): ByteArray? {
     return runCatching {
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {

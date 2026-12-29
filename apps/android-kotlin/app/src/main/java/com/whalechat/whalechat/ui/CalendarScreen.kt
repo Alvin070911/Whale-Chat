@@ -40,6 +40,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,6 +51,11 @@ import coil.request.ImageRequest
 import com.whalechat.whalechat.R
 import com.whalechat.whalechat.net.ClientStatus
 import com.whalechat.whalechat.net.WhaleClient
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_SOLAR_TERM
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_STATUTORY
+import com.whalechat.whalechat.protocol.CALENDAR_FESTIVAL_TRADITIONAL
+import com.whalechat.whalechat.protocol.CALENDAR_HOLIDAY_REST
+import com.whalechat.whalechat.protocol.CalendarDayInfo
 import com.whalechat.whalechat.protocol.CalendarDiary
 import com.whalechat.whalechat.protocol.CalendarItem
 import java.time.LocalDate
@@ -68,6 +74,13 @@ private fun kindColor(kind: String): Color = when (kind) {
 }
 
 private fun dotColor(kind: String): Color = if (kind == "diary") DIARY_COLOR else kindColor(kind)
+
+/** 节日/节气配色：法定/传统用强调色、节气用蓝色、公历节日用弱化色；深浅色都从 WhalePalette 取，保证可读。 */
+private fun festivalColor(kind: String?, colors: WhalePalette): Color = when (normalizedFestivalKind(kind)) {
+    CALENDAR_FESTIVAL_STATUTORY, CALENDAR_FESTIVAL_TRADITIONAL -> colors.accent
+    CALENDAR_FESTIVAL_SOLAR_TERM -> colors.teal
+    else -> colors.muted
+}
 
 /**
  * 日历 tab：月历 + 选中日安排 + 待办 + 只读日记。
@@ -160,6 +173,7 @@ fun CalendarScreen(client: WhaleClient) {
         }
         map
     }
+    val dayMap = remember(currentState) { calendarDayMap(currentState?.days ?: emptyList()) }
 
     Box(Modifier.fillMaxSize().background(colors.bg)) {
         LazyColumn(
@@ -203,6 +217,7 @@ fun CalendarScreen(client: WhaleClient) {
                             selectedDate = selectedDate,
                             today = today,
                             dotMap = dotMap,
+                            dayMap = dayMap,
                             onSelect = { selectDate(it) },
                         )
                     }
@@ -210,6 +225,7 @@ fun CalendarScreen(client: WhaleClient) {
                         SelectedDayHeader(
                             selectedDate = selectedDate,
                             today = today,
+                            dayInfo = dayMap[selectedDate],
                             onAdd = { kind -> editor = CalendarEditorRequest(kind) },
                         )
                     }
@@ -428,6 +444,7 @@ private fun MonthGrid(
     selectedDate: String,
     today: String,
     dotMap: Map<String, Set<String>>,
+    dayMap: Map<String, CalendarDayInfo>,
     onSelect: (String) -> Unit,
 ) {
     val colors = WhaleColors.current
@@ -453,18 +470,32 @@ private fun MonthGrid(
                     val selected = cell.date == selectedDate
                     val isToday = cell.date == today
                     val dots = DOT_ORDER.filter { dotMap[cell.date]?.contains(it) == true }.take(3)
+                    val dayInfo = dayMap[cell.date]
+                    val primaryLabel = primaryDayLabel(dayInfo)
+                    val primaryKind = primaryDayKind(dayInfo)
+                    val dim = if (cell.inMonth) 1f else 0.55f
                     Box(
                         Modifier
                             .weight(1f)
-                            .height(46.dp)
+                            .height(64.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable { onSelect(cell.date) },
-                        contentAlignment = Alignment.Center,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            Modifier.fillMaxSize().padding(horizontal = 1.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            // 顶部一行留给「休/班」角标（右上角），不遮挡日期数字
+                            Row(
+                                Modifier.fillMaxWidth().height(14.dp),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                HolidayBadge(holiday = dayInfo?.holiday, dimmed = !cell.inMonth)
+                            }
                             Box(
                                 Modifier
-                                    .size(28.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
                                     .then(
                                         when {
@@ -477,7 +508,7 @@ private fun MonthGrid(
                             ) {
                                 Text(
                                     (parseDateStr(cell.date)?.dayOfMonth ?: 0).toString(),
-                                    fontSize = 13.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = if (selected || isToday) FontWeight.SemiBold else FontWeight.Normal,
                                     color = when {
                                         selected -> Color.White
@@ -486,17 +517,29 @@ private fun MonthGrid(
                                     },
                                 )
                             }
+                            // 主标签：法定/传统 > 节气 > 公历；没有节日时回退官方假期名；长名字省略，不撑破格子
+                            Text(
+                                primaryLabel ?: "",
+                                fontSize = 9.sp,
+                                lineHeight = 11.sp,
+                                fontWeight = if (isMajorFestivalKind(primaryKind)) FontWeight.Medium else FontWeight.Normal,
+                                color = festivalColor(primaryKind, colors).copy(alpha = dim),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().height(13.dp).padding(top = 1.dp, start = 1.dp, end = 1.dp),
+                            )
                             Row(
-                                Modifier.height(9.dp).padding(top = 2.dp),
+                                Modifier.height(8.dp).padding(top = 2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 dots.forEach { kind ->
                                     Box(
                                         Modifier
-                                            .size(4.5.dp)
+                                            .size(4.dp)
                                             .clip(CircleShape)
-                                            .background(dotColor(kind)),
+                                            .background(dotColor(kind).copy(alpha = dim)),
                                     )
                                 }
                             }
@@ -512,9 +555,12 @@ private fun MonthGrid(
 private fun SelectedDayHeader(
     selectedDate: String,
     today: String,
+    dayInfo: CalendarDayInfo?,
     onAdd: (String) -> Unit,
 ) {
     val colors = WhaleColors.current
+    val entries = remember(dayInfo) { dayDisplayEntries(dayInfo) }
+    val badge = holidayBadgeLabel(dayInfo?.holiday)
     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 10.dp, bottom = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -539,6 +585,18 @@ private fun SelectedDayHeader(
                 )
             }
         }
+        // 当天全部节日/节气 + 休/班：横向可滚动，名字再多也不会挤出屏幕
+        if (badge != null || entries.isNotEmpty()) {
+            Spacer(Modifier.height(7.dp))
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HolidayBadge(holiday = dayInfo?.holiday, compact = false)
+                entries.forEach { entry -> FestivalChip(entry) }
+            }
+        }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AddButton("+ 日程", kindColor(CALENDAR_KIND_EVENT)) { onAdd(CALENDAR_KIND_EVENT) }
@@ -546,6 +604,55 @@ private fun SelectedDayHeader(
             AddButton("+ 提醒", kindColor(CALENDAR_KIND_REMINDER)) { onAdd(CALENDAR_KIND_REMINDER) }
         }
     }
+}
+
+/** 「休/班」角标：休=强调色实心（白字，与选中日/今天牌一致）；班=中性底 + 深/浅自适应文字；深浅色都可读。 */
+@Composable
+private fun HolidayBadge(holiday: String?, compact: Boolean = true, dimmed: Boolean = false) {
+    val label = holidayBadgeLabel(holiday) ?: return
+    val colors = WhaleColors.current
+    val rest = holiday == CALENDAR_HOLIDAY_REST
+    val alpha = if (dimmed) 0.55f else 1f
+    val shape = RoundedCornerShape(if (compact) 4.dp else 6.dp)
+    val bg = if (rest) colors.accent else colors.surface2
+    val fg = if (rest) Color.White else colors.text.copy(alpha = 0.72f)
+    Text(
+        label,
+        fontSize = if (compact) 8.5.sp else 10.5.sp,
+        lineHeight = if (compact) 10.sp else 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = fg.copy(alpha = fg.alpha * alpha),
+        maxLines = 1,
+        modifier = Modifier
+            .clip(shape)
+            .background(bg.copy(alpha = bg.alpha * alpha))
+            .then(
+                if (rest) {
+                    Modifier
+                } else {
+                    Modifier.border(0.5.dp, colors.muted.copy(alpha = 0.35f * alpha), shape)
+                },
+            )
+            .padding(horizontal = if (compact) 3.dp else 6.dp, vertical = if (compact) 0.5.dp else 2.dp),
+    )
+}
+
+/** 选中日头部的节日/节气小牌：法定/传统=强调色、节气=蓝色、公历=弱化色；横向滚动单行不换行。 */
+@Composable
+private fun FestivalChip(entry: CalendarDayEntry) {
+    val colors = WhaleColors.current
+    val tone = festivalColor(entry.kind, colors)
+    Text(
+        entry.name,
+        fontSize = 11.5.sp,
+        fontWeight = if (isMajorFestivalKind(entry.kind)) FontWeight.SemiBold else FontWeight.Medium,
+        color = tone,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(tone.copy(alpha = 0.12f))
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+    )
 }
 
 @Composable

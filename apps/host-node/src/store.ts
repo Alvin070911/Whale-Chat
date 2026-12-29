@@ -54,6 +54,16 @@ export interface MediaRecord {
   size: number;
 }
 
+/** 一条消息的译文（按 message_id + lang 存档；同一条消息可存多个目标语言的历史版本）。 */
+export interface TranslationRow {
+  messageId: string;
+  chatId: string;
+  lang: string;
+  text: string;
+  sourceLang: string;
+  createdAt: number;
+}
+
 type Row = Record<string, unknown>;
 
 // 用 require 取 node:sqlite：vite/vitest 的内置模块表里还没有它，静态 import 会被当成包去解析。
@@ -344,6 +354,30 @@ export class MessageStore {
     } catch {
       // 已有
     }
+    // v1.4 本对话设置：人格卡 / 对方语言 / 关系 / 对方头像 / 自动翻译
+    for (const sql of [
+      "ALTER TABLE conversations ADD COLUMN persona TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE conversations ADD COLUMN relationship TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE conversations ADD COLUMN avatar_media_id TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE conversations ADD COLUMN auto_translate INTEGER NOT NULL DEFAULT 1",
+    ]) {
+      try {
+        db.exec(sql);
+      } catch {
+        // 已有
+      }
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS message_translations (
+        message_id TEXT NOT NULL,
+        lang TEXT NOT NULL,
+        text TEXT NOT NULL,
+        source_lang TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (message_id, lang)
+      );
+    `);
     db.exec(`
       CREATE TABLE IF NOT EXISTS message_acks (
         message_id TEXT NOT NULL,
@@ -1052,6 +1086,8 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     payload.text = body;
     // 改了文字后原来的链接卡片分段就过期了：退回纯文本（编辑不重新抓取），避免显示旧卡片
     delete payload.segments;
+    // 旧译文也过期了
+    this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(id);
     const editedAt = Date.now();
     this.db
       .prepare("UPDATE messages SET payload = ?, edited_at = ? WHERE id = ?")
@@ -1118,6 +1154,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   }
 
   delete(id: string): void {
+    this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(id);
     this.db.prepare("DELETE FROM messages WHERE id = ?").run(id);
   }
 
@@ -1126,6 +1163,56 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       .prepare("SELECT * FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?")
       .all(chatId, limit) as Row[];
     return rows.map(rowToMessage).reverse();
+  }
+
+  messageById(id: string): WhaleMessage | null {
+    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
+    return row ? rowToMessage(row) : null;
+  }
+
+  // ---------------- 译文（独立表，不写进消息 payload，避免进入 AI 上下文） ----------------
+
+  saveTranslation(row: TranslationRow): void {
+    this.db
+      .prepare(
+        "INSERT INTO message_translations(message_id, lang, text, source_lang, created_at) VALUES(?, ?, ?, ?, ?) " +
+          "ON CONFLICT(message_id, lang) DO UPDATE SET text = excluded.text, source_lang = excluded.source_lang, created_at = excluded.created_at",
+      )
+      .run(row.messageId, row.lang, row.text, row.sourceLang ?? "", row.createdAt);
+  }
+
+  translationFor(messageId: string, lang: string): TranslationRow | null {
+    const row = this.db
+      .prepare(
+        "SELECT t.message_id, t.lang, t.text, t.source_lang, t.created_at, m.chat_id FROM message_translations t " +
+          "JOIN messages m ON m.id = t.message_id WHERE t.message_id = ? AND t.lang = ?",
+      )
+      .get(messageId, lang) as Row | undefined;
+    return row ? rowToTranslation(row) : null;
+  }
+
+  translationsForChat(chatId: string): TranslationRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT t.message_id, t.lang, t.text, t.source_lang, t.created_at, m.chat_id FROM message_translations t " +
+          "JOIN messages m ON m.id = t.message_id WHERE m.chat_id = ? ORDER BY t.created_at ASC",
+      )
+      .all(chatId) as Row[];
+    return rows.map(rowToTranslation);
+  }
+
+  allTranslations(): TranslationRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT t.message_id, t.lang, t.text, t.source_lang, t.created_at, m.chat_id FROM message_translations t " +
+          "JOIN messages m ON m.id = t.message_id ORDER BY t.created_at ASC",
+      )
+      .all() as Row[];
+    return rows.map(rowToTranslation);
+  }
+
+  deleteTranslationsForMessage(messageId: string): void {
+    this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(messageId);
   }
 
   conversations(): {
@@ -1137,6 +1224,11 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     members: string[];
     behavior?: Record<string, number | undefined>;
     voice?: { mode?: "rvc" | "gpt"; id?: string; coverId?: string };
+    persona: string;
+    language: string;
+    relationship: string;
+    avatarMediaId: string;
+    autoTranslate: boolean;
   }[] {
     const rows = this.db
       .prepare("SELECT * FROM conversations ORDER BY kind DESC, updated_at DESC")
@@ -1149,6 +1241,11 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       updatedAt: int(row, "updated_at"),
       members: parseMembers(text(row, "members")),
       announce: (row as { announce?: string }).announce ?? "",
+      persona: text(row, "persona"),
+      language: text(row, "language"),
+      relationship: text(row, "relationship"),
+      avatarMediaId: text(row, "avatar_media_id"),
+      autoTranslate: int(row, "auto_translate") !== 0,
       ...(parseBehaviorCell((row as { behavior?: string }).behavior) ?? {}),
       ...(parseVoiceCell((row as { voice?: string }).voice) ?? {}),
     }));
@@ -1164,11 +1261,17 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     announce?: string;
     behavior?: Record<string, number | undefined>;
     voice?: { mode?: "rvc" | "gpt"; id?: string; coverId?: string };
+    persona?: string;
+    language?: string;
+    relationship?: string;
+    avatarMediaId?: string;
+    autoTranslate?: boolean;
   }): void {
     this.db
       .prepare(
-        "INSERT INTO conversations(id, title, kind, role, updated_at, members, announce, behavior, voice) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-          "ON CONFLICT(id) DO UPDATE SET title = excluded.title, role = excluded.role, updated_at = excluded.updated_at, members = excluded.members, announce = excluded.announce, behavior = excluded.behavior, voice = excluded.voice",
+        "INSERT INTO conversations(id, title, kind, role, updated_at, members, announce, behavior, voice, persona, language, relationship, avatar_media_id, auto_translate) " +
+          "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(id) DO UPDATE SET title = excluded.title, role = excluded.role, updated_at = excluded.updated_at, members = excluded.members, announce = excluded.announce, behavior = excluded.behavior, voice = excluded.voice, persona = excluded.persona, language = excluded.language, relationship = excluded.relationship, avatar_media_id = excluded.avatar_media_id, auto_translate = excluded.auto_translate",
       )
       .run(
         info.id,
@@ -1180,6 +1283,11 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         info.announce ?? "",
         JSON.stringify(info.behavior ?? {}),
         JSON.stringify(info.voice ?? {}),
+        info.persona ?? "",
+        info.language ?? "",
+        info.relationship ?? "",
+        info.avatarMediaId ?? "",
+        info.autoTranslate === false ? 0 : 1,
       );
   }
 
@@ -1188,6 +1296,9 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   }
 
   deleteConversation(id: string): void {
+    this.db
+      .prepare("DELETE FROM message_translations WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)")
+      .run(id);
     this.db.prepare("DELETE FROM messages WHERE chat_id = ?").run(id);
     this.db.prepare("DELETE FROM conversations WHERE id = ?").run(id);
   }
@@ -1440,6 +1551,17 @@ function rowToMessage(row: Row): WhaleMessage {
     payload: JSON.parse(text(row, "payload")) as Record<string, unknown>,
   };
   return messageFromJson(json);
+}
+
+function rowToTranslation(row: Row): TranslationRow {
+  return {
+    messageId: text(row, "message_id"),
+    chatId: text(row, "chat_id"),
+    lang: text(row, "lang"),
+    text: text(row, "text"),
+    sourceLang: text(row, "source_lang"),
+    createdAt: int(row, "created_at"),
+  };
 }
 
 export function messageStatus(value: unknown): MessageStatus {

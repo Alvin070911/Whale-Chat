@@ -1,4 +1,4 @@
-import type { CalendarItem, CalendarKind, CalendarRepeat } from "./types";
+import type { CalendarDayInfo, CalendarFestivalKind, CalendarItem, CalendarKind, CalendarRepeat } from "./types";
 
 /** 日历/任务/提醒共用的小工具：日期计算、展示文案、徽标。纯函数，方便单测与复用。 */
 
@@ -208,4 +208,127 @@ export function reminderBatchSummary(items: CalendarItem[]): string {
       return kind + "：" + item.title + time;
     })
     .join("；");
+}
+
+// ---------- 节日 / 节气 / 休班（v1.4） ----------
+
+export type CalendarFestival = CalendarDayInfo["festivals"][number];
+export type CalendarHolidayKind = "rest" | "work";
+
+/** 展示优先级：法定 > 传统 > 节气 > 公历（与主机 days 的排序一致，前端再兜底一次）。 */
+export const FESTIVAL_KIND_ORDER: Record<CalendarFestivalKind, number> = {
+  statutory: 0,
+  traditional: 1,
+  solarTerm: 2,
+  gregorian: 3,
+};
+
+export const FESTIVAL_KIND_LABEL: Record<CalendarFestivalKind, string> = {
+  statutory: "法定节假日",
+  traditional: "传统节日",
+  solarTerm: "节气",
+  gregorian: "公历节日",
+};
+
+const normalizeFestivalKind = (kind: unknown): CalendarFestivalKind =>
+  typeof kind === "string" && Object.prototype.hasOwnProperty.call(FESTIVAL_KIND_ORDER, kind)
+    ? (kind as CalendarFestivalKind)
+    : "gregorian";
+
+/**
+ * 把一天的节日/节气整理成展示顺序：去空、按名字去重（保留优先级更高的 kind）、按展示优先级稳定排序。
+ * 主机返回的 festivals 已按优先级排好；这里容错旧数据/空值，也保证前端展示顺序稳定。
+ */
+export function sortFestivals(festivals: CalendarDayInfo["festivals"] | null | undefined): CalendarFestival[] {
+  const list = Array.isArray(festivals) ? festivals : [];
+  const byName = new Map<string, CalendarFestival>();
+  for (const raw of list) {
+    if (!raw || typeof raw.name !== "string") continue;
+    const name = raw.name.trim();
+    if (!name) continue;
+    const kind = normalizeFestivalKind(raw.kind);
+    const existing = byName.get(name);
+    if (!existing || FESTIVAL_KIND_ORDER[kind] < FESTIVAL_KIND_ORDER[existing.kind]) {
+      byName.set(name, { name, kind });
+    }
+  }
+  return [...byName.values()].sort((a, b) => FESTIVAL_KIND_ORDER[a.kind] - FESTIVAL_KIND_ORDER[b.kind]);
+}
+
+export interface HolidayBadge {
+  kind: CalendarHolidayKind;
+  /** 角标/标签上的字：休息日=休，调休上班=班 */
+  label: "休" | "班";
+  /** 悬停说明：如「春节：放假」/「春节：调休上班」 */
+  title: string;
+}
+
+/** 某天的休/班角标；没有官方休/班安排时返回 null。 */
+export function holidayBadge(day: CalendarDayInfo | null | undefined): HolidayBadge | null {
+  if (!day) return null;
+  const kind: CalendarHolidayKind | null = day.holiday === "rest" || day.holiday === "work" ? day.holiday : null;
+  if (!kind) return null;
+  const holidayName = typeof day.holidayName === "string" ? day.holidayName.trim() : "";
+  const label = kind === "rest" ? "休" : "班";
+  const stateText = kind === "rest" ? "放假" : "调休上班";
+  return { kind, label, title: holidayName ? holidayName + "：" + stateText : stateText };
+}
+
+/**
+ * 月历格子的主标签（只显示优先级最高的一个）：法定/传统 > 节气 > 公历。
+ * 正常情况下取 festivals[0]；假期里没有节日/节气的日子（如春节假期中间几天、调休上班日）用官方假期名兜底。
+ */
+export function primaryFestival(day: CalendarDayInfo | null | undefined): CalendarFestival | null {
+  if (!day) return null;
+  const festivals = sortFestivals(day.festivals);
+  if (festivals.length > 0) return festivals[0];
+  const holidayName = typeof day.holidayName === "string" ? day.holidayName.trim() : "";
+  if (!holidayName) return null;
+  // 官方假期名（春节/国庆节…）按法定节日颜色显示，和假期里正日子的同名标签保持一致
+  return { name: holidayName, kind: "statutory" };
+}
+
+/** 某天所有节日/节气的名字（已按优先级去重排序），用于悬停提示/无障碍文案。 */
+export function festivalNames(day: CalendarDayInfo | null | undefined): string[] {
+  return sortFestivals(day?.festivals).map((festival) => festival.name);
+}
+
+/** 官方假期名的展示标签：休息日「春节假期」、调休上班日「春节调休」；没有假期名时返回空。 */
+export function holidayNameLabel(day: CalendarDayInfo | null | undefined): string {
+  if (!day) return "";
+  const holidayName = typeof day.holidayName === "string" ? day.holidayName.trim() : "";
+  if (!holidayName) return "";
+  if (day.holiday === "rest") return holidayName + "假期";
+  if (day.holiday === "work") return holidayName + "调休";
+  return holidayName;
+}
+
+/**
+ * 选中日标题区要单独展示的官方假期安排：当节日没有覆盖同名假期时返回带「假期/调休」的标签。
+ * 例：除夕当天（festivals=除夕, holidayName=春节）→「春节假期」；
+ * 正日子的春节/清明/端午/中秋（官方名可能带「节」后缀）不重复展示。
+ */
+export function extraHolidayName(day: CalendarDayInfo | null | undefined): string {
+  if (!day) return "";
+  const holidayName = typeof day.holidayName === "string" ? day.holidayName.trim() : "";
+  if (!holidayName) return "";
+  const names = festivalNames(day);
+  if (names.includes(holidayName)) return "";
+  // 官方名带「节」后缀（清明节/端午节/中秋节）与节日名（清明/端午/中秋）视为同一个，不重复展示
+  const stripped = holidayName.endsWith("节") ? holidayName.slice(0, -1) : holidayName;
+  if (names.includes(stripped)) return "";
+  return holidayNameLabel(day);
+}
+
+/** 一天日历内容的紧凑摘要（悬停提示用）：节日名 + 官方假期安排 + 休/班。 */
+export function dayInfoSummary(day: CalendarDayInfo | null | undefined): string {
+  if (!day) return "";
+  const parts: string[] = [];
+  const names = festivalNames(day);
+  if (names.length > 0) parts.push(names.join("、"));
+  const extraHoliday = extraHolidayName(day);
+  if (extraHoliday) parts.push(extraHoliday);
+  const badge = holidayBadge(day);
+  if (badge) parts.push(badge.label);
+  return parts.join(" · ");
 }

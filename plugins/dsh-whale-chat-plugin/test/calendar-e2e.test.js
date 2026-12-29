@@ -496,8 +496,8 @@ describe("e2e：聊天里创建日历 + 查询注入", () => {
       },
     });
     await h.waitOnline();
-    // 版本 0.3.3：hello 里要带上
-    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.3.3" });
+    // 版本 0.4.0：hello 里要带上
+    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.4.0" });
 
     h.sendUserText("ai:default", "明天有什么安排？顺便提醒我明天晚上九点吃药");
     const firstPrompt = await h.waitPrompt((p) => p.index === 0);
@@ -515,8 +515,10 @@ describe("e2e：聊天里创建日历 + 查询注入", () => {
     expect(promptText).toContain("无日期 买牛奶（任务）");
     expect(promptText).toContain("主人说：\n明天有什么安排？顺便提醒我明天晚上九点吃药");
     expect(promptText).toContain("【写日记】"); // 原有日记规则照旧
-    await h.waitFor(() => h.calendarGets().length === 1, "拉取接下来 7 天");
-    expect(h.calendarGets()[0]).toEqual({ from: today, to: localDate(now, 6) });
+    await h.waitFor(() => h.calendarGets().some((q) => q.to === localDate(now, 6)), "拉取接下来 7 天");
+    expect(h.calendarGets().find((q) => q.to === localDate(now, 6))).toEqual({ from: today, to: localDate(now, 6) });
+    // v1.4：每次 handle 还会拉当天节日/节气（按天缓存；这份 mock 没给 days，视为没有节日）
+    await h.waitFor(() => h.calendarGets().some((q) => q.from === today && q.to === today), "拉取当天节日");
 
     // 模型回复：先一句话 + 4 条指令（其中两条写在同一行）
     firstPrompt.respond(
@@ -555,7 +557,8 @@ describe("e2e：聊天里创建日历 + 查询注入", () => {
     expect(plainText).not.toContain("【日历·接下来】");
     expect(plainText).toContain("主人说：\n在吗");
     expect(plainText).toContain("【写日记】");
-    expect(h.calendarGets()).toHaveLength(1);
+    expect(h.calendarGets().filter((q) => q.to === localDate(now, 6))).toHaveLength(1);
+    expect(h.calendarGets().filter((q) => q.from === today && q.to === today)).toHaveLength(1);
     secondPrompt.respond("在的");
     await h.waitFor(() => h.replies().length === 2, "第二条回复");
     expect(h.replies()[1]).toEqual({ chatId: "ai:default", text: "在的" });
@@ -1000,6 +1003,7 @@ describe("e2e：大肥鱼发文件（DSH present 交付物）", () => {
     const mediaAt = h.requests.findIndex((r) => r.path === "/send-media");
     expect(replyAt).toBeGreaterThanOrEqual(0);
     expect(mediaAt).toBeGreaterThan(replyAt);
+    await h.waitFor(() => h.readLog().includes("发文件：日本語发音表.docx"), "发文件日志");
     expect(h.readLog()).toContain("发文件：日本語发音表.docx");
   }, 15000);
 
@@ -1024,6 +1028,7 @@ describe("e2e：大肥鱼发文件（DSH present 交付物）", () => {
       sender: "dsh",
       chatId: "ai:default",
     });
+    await h.waitFor(() => h.readLog().includes("发文件：report.pdf"), "发文件日志");
     expect(h.readLog()).toContain("发文件：report.pdf");
   }, 15000);
 });

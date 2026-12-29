@@ -40,6 +40,16 @@ export interface ConversationInfo {
   behavior?: ConversationBehavior;
   /** 本对话独立的语音音色（缺省跟随插件配置） */
   voice?: ConversationVoice;
+  /** 本对话的完整人格 Markdown（空 = 跟随全局人格） */
+  persona?: string;
+  /** 对方使用语言：zh/ja/en/ko/fr/de/es/ru；空 = 中文 */
+  language?: string;
+  /** 关系标签（显示在名字和 AI 蓝牌之间） */
+  relationship?: string;
+  /** 本对话对方头像的 mediaId（空 = 沿用全局大肥鱼头像） */
+  avatarMediaId?: string;
+  /** 自动翻译（默认 true；仅非中文 AI 对话生效） */
+  autoTranslate?: boolean;
   /** 群聊成员：设备 id 或 "dsh"（大肥鱼）。 */
   members?: string[];
   updatedAt: number;
@@ -84,6 +94,16 @@ export function conversationFromJson(json: Json): ConversationInfo {
     if (coverId) parsed.coverId = coverId;
     if (Object.keys(parsed).length) info.voice = parsed;
   }
+  const persona = optString(json, "persona");
+  if (persona) info.persona = persona;
+  const language = optString(json, "language");
+  if (language) info.language = language;
+  const relationship = optString(json, "relationship");
+  if (relationship) info.relationship = relationship;
+  const avatarMediaId = optString(json, "avatarMediaId");
+  if (avatarMediaId) info.avatarMediaId = avatarMediaId;
+  const autoTranslate = optBool(json, "autoTranslate");
+  if (autoTranslate !== undefined) info.autoTranslate = autoTranslate;
   if (Array.isArray(json.members)) {
     const members: string[] = [];
     for (const item of json.members as Json[]) {
@@ -102,6 +122,11 @@ export function conversationToJson(info: ConversationInfo): Json {
     ...(info.role ? { role: info.role } : {}),
     ...(info.behavior && Object.keys(info.behavior).length ? { behavior: info.behavior } : {}),
     ...(info.voice && Object.keys(info.voice).length ? { voice: info.voice } : {}),
+    ...(info.persona ? { persona: info.persona } : {}),
+    ...(info.language ? { language: info.language } : {}),
+    ...(info.relationship ? { relationship: info.relationship } : {}),
+    ...(info.avatarMediaId ? { avatarMediaId: info.avatarMediaId } : {}),
+    ...(info.autoTranslate !== undefined ? { autoTranslate: info.autoTranslate } : {}),
     updatedAt: info.updatedAt,
     // 群公告和成员必须一起发出去，否则手机端拿到的会话是"空的"
     ...(info.announce ? { announce: info.announce } : {}),
@@ -152,6 +177,11 @@ export interface ConversationCreateFrame extends FrameBase {
   kind?: string;
   title?: string;
   role?: string;
+  persona?: string;
+  language?: string;
+  relationship?: string;
+  avatarMediaId?: string;
+  autoTranslate?: boolean;
 }
 export interface ConversationCreatedFrame extends FrameBase {
   type: "conversation.created";
@@ -163,6 +193,18 @@ export interface SpaceFrame extends FrameBase { type: "space"; op: string; paylo
 export interface DecoFrame extends FrameBase { type: "deco"; op: string; payload: Json }
 /** 日历 / 任务 / 提醒：与 space/deco 同构，op 用短名（get / save / complete / snooze / delete / state / refresh / saved / error）。 */
 export interface CalendarFrame extends FrameBase { type: "calendar"; op: string; payload: Json }
+/** 译文更新（主机 → 客户端）：pending / ready / error / removed。 */
+export interface TranslationFrame extends FrameBase {
+  type: "translation";
+  chatId: string;
+  messageId: string;
+  status: "pending" | "ready" | "error" | "removed";
+  lang?: string;
+  text?: string;
+  sourceLang?: string;
+  error?: string;
+  createdAt?: number;
+}
 export interface PingFrame extends FrameBase { type: "ping" }
 export interface PongFrame extends FrameBase { type: "pong" }
 export interface ErrorFrame extends FrameBase { type: "error"; code: string; message: string }
@@ -171,7 +213,7 @@ export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
   | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | ConversationsFrame
   | DeleteFrame | DeletionsFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
-  | ConversationCreateFrame | ConversationCreatedFrame;
+  | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame;
 
 export function frameToJson(frame: WireFrame): Json {
   return {
@@ -214,6 +256,17 @@ function bodyToJson(frame: WireFrame): Json {
       };
     case "conversations":
       return { conversations: frame.conversations.map(conversationToJson) };
+    case "translation":
+      return {
+        chatId: frame.chatId,
+        messageId: frame.messageId,
+        status: frame.status,
+        ...(frame.lang !== undefined ? { lang: frame.lang } : {}),
+        ...(frame.text !== undefined ? { text: frame.text } : {}),
+        ...(frame.sourceLang !== undefined ? { sourceLang: frame.sourceLang } : {}),
+        ...(frame.error !== undefined ? { error: frame.error } : {}),
+        ...(frame.createdAt !== undefined ? { createdAt: frame.createdAt } : {}),
+      };
     case "call":
       return {
         callId: frame.callId, signal: frame.signal, media: frame.media,
@@ -320,6 +373,23 @@ export function frameFromJson(json: Json): WireFrame {
       return {
         ...base, type,
         conversations: raw.map((item) => conversationFromJson(asObject(item, "conversations[]"))),
+      };
+    }
+    case "translation": {
+      const status = reqString(body, "status");
+      if (!["pending", "ready", "error", "removed"].includes(status)) {
+        throw new ProtocolError(`未知翻译状态: ${status}`, "status");
+      }
+      return {
+        ...base, type,
+        chatId: reqString(body, "chatId"),
+        messageId: reqNonEmptyString(body, "messageId"),
+        status: status as TranslationFrame["status"],
+        lang: optString(body, "lang"),
+        text: optString(body, "text"),
+        sourceLang: optString(body, "sourceLang"),
+        error: optString(body, "error"),
+        createdAt: optInt(body, "createdAt"),
       };
     }
     case "call": {

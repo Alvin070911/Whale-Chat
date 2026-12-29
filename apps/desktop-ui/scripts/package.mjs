@@ -47,6 +47,9 @@ cpSync(path.join(repo, "node_modules", "ws"), path.join(resources, "node_modules
 });
 // 装扮资源：主机从 host.mjs 同级的 deco/ 读（resolveDecoDir 的第一候选）
 cpSync(path.join(hostDir, "assets", "deco"), path.join(resources, "deco"), { recursive: true });
+// 人格参考 / 节假日数据：主机从 host.mjs 同级 persona/ 与 calendar/ 找（v1.4）
+cpSync(path.join(hostDir, "assets", "persona"), path.join(resources, "persona"), { recursive: true });
+cpSync(path.join(hostDir, "assets", "calendar"), path.join(resources, "calendar"), { recursive: true });
 
 console.log("4/6 组装应用目录…");
 const appPayload = path.join(outDir, "resources", "app");

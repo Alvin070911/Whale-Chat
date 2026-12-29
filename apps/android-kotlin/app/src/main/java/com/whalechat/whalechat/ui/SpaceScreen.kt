@@ -20,7 +20,9 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -803,7 +805,12 @@ fun SpacePage(kind: String, client: WhaleClient, onClose: () -> Unit) {
                 Text("· 手机和电脑要在同一个局域网\n· 连不上先在电脑端点「配对手机」重新扫码\n· 聊天记录存在手机本地，换机前先别卸载\n· 动态、相册、留言都是跟电脑同步的", fontSize = 13.sp, color = colors.muted)
             }
 
-            "settings" -> Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            "settings" -> Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // v1.4 翻译来源：插件桥接 DSH / DeepSeek API 密钥（始终读写主机 prefs，不受「跟随电脑端设置」开关影响）
+                TranslationProviderSection(client = Whale.client)
                 // 人设：和电脑端同一个接口，读写都走 /persona
                 val personaScope = rememberCoroutineScope()
                 var personaOpen by remember { mutableStateOf(false) }

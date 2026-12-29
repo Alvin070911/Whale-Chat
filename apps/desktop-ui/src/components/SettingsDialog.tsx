@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { api, getApiBase, mediaUrl , fetchWithToken } from "../api";
 import { askConfirm } from "../confirm";
-import type { Health, Prefs } from "../types";
+import type { Health, HolidayInfo, Prefs } from "../types";
 import {
   CalendarIcon,
   LaptopIcon,
@@ -154,6 +154,24 @@ function useDecoUpload(reload: () => void) {
   return { busy, upload };
 }
 
+/** 节假日数据状态文案：updatedAt=0 表示还没联网成功更新过（正在用内置/缓存数据）。 */
+function holidayUpdatedText(updatedAt: number): string {
+  if (!updatedAt || !Number.isFinite(updatedAt)) return "尚未联网更新（使用内置/缓存数据）";
+  try {
+    return new Date(updatedAt).toLocaleString("zh-CN", { hour12: false });
+  } catch {
+    return new Date(updatedAt).toLocaleString();
+  }
+}
+
+function holidayYears(years: number[] | undefined): number[] {
+  return [...new Set((years ?? []).filter((year) => Number.isFinite(year)))].sort((a, b) => a - b);
+}
+
+function holidaySources(sources: string[] | undefined): string[] {
+  return [...new Set((sources ?? []).map((source) => String(source ?? "").trim()).filter(Boolean))];
+}
+
 export default function SettingsDialog({
   health,
   prefs,
@@ -234,8 +252,34 @@ export default function SettingsDialog({
     prefs.calendarChatMode === "fixed" || prefs.calendarChatMode === "off" ? prefs.calendarChatMode : "ai",
   );
   const [calendarMorningEnabled, setCalendarMorningEnabled] = useState(prefs.calendarMorningEnabled !== false);
+  // 节日/节气祝福：独立于早报开关，旧 settings.json 没这个字段时默认开启
+  const [calendarFestivalGreetings, setCalendarFestivalGreetings] = useState(
+    prefs.calendarFestivalGreetings !== false,
+  );
   // 链接卡片：旧 settings.json 没这个字段时默认开启（主机端 prefs.linkCards 同步）
   const [linkCards, setLinkCards] = useState(prefs.linkCards !== false);
+  // 翻译来源：默认插件桥接 DSH；可切换 DeepSeek API 密钥直连。密钥只随保存提交，主机不回传。
+  const dsPrefs = (prefs.translationDeepseek ?? {}) as {
+    hasKey?: boolean;
+    keyHint?: string;
+    baseUrl?: string;
+    model?: string;
+  };
+  const [translationProvider, setTranslationProvider] = useState<"dsh" | "deepseek">(
+    prefs.translationProvider === "deepseek" ? "deepseek" : "dsh",
+  );
+  const [deepseekKey, setDeepseekKey] = useState("");
+  const [showDeepseekKey, setShowDeepseekKey] = useState(false);
+  const [deepseekBaseUrl, setDeepseekBaseUrl] = useState(String(dsPrefs.baseUrl ?? "https://api.deepseek.com"));
+  const [deepseekModel, setDeepseekModel] = useState(String(dsPrefs.model ?? "deepseek-chat"));
+  const [deepseekSavedKey, setDeepseekSavedKey] = useState(dsPrefs.hasKey === true);
+  const [deepseekKeyHint, setDeepseekKeyHint] = useState(String(dsPrefs.keyHint ?? ""));
+  const [clearDeepseekKey, setClearDeepseekKey] = useState(false);
+  const [deepseekTesting, setDeepseekTesting] = useState(false);
+  const [deepseekTestOk, setDeepseekTestOk] = useState<boolean | null>(null);
+  const [deepseekTestMessage, setDeepseekTestMessage] = useState("");
+  const typedDeepseekKey = deepseekKey.trim();
+  const deepseekKeyAvailable = typedDeepseekKey.length > 0 || (!clearDeepseekKey && deepseekSavedKey);
   const [calendarMorningTime, setCalendarMorningTime] = useState(
     typeof prefs.calendarMorningTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(prefs.calendarMorningTime)
       ? prefs.calendarMorningTime
@@ -247,6 +291,11 @@ export default function SettingsDialog({
   const [updating, setUpdating] = useState(false);
   const [dshPlugin, setDshPlugin] = useState<{ installed: boolean; enabled: boolean; error?: string } | null>(null);
   const [storage, setStorage] = useState<{ mediaCount: number; dirBytes: number; dbBytes: number; orphanCount: number; orphanBytes: number } | null>(null);
+  const [holidayInfo, setHolidayInfo] = useState<HolidayInfo | null>(null);
+  // 打开设置就会读一次状态：先按「读取中」展示，避免闪一下「读不到」
+  const [holidayLoading, setHolidayLoading] = useState(true);
+  const [holidayRefreshing, setHolidayRefreshing] = useState(false);
+  const [holidayError, setHolidayError] = useState("");
 
   const reloadDeco = useCallback(() => {
     api
@@ -278,10 +327,42 @@ export default function SettingsDialog({
     api.storageStats().then(setStorage).catch(() => setStorage(null));
   }, []);
 
+  const reloadHoliday = useCallback(() => {
+    setHolidayLoading(true);
+    setHolidayError("");
+    api
+      .holidayStatus()
+      .then((info) => setHolidayInfo(info))
+      .catch((error) => setHolidayError(error instanceof Error ? error.message : String(error)))
+      .finally(() => setHolidayLoading(false));
+  }, []);
+
+  /** 手动强制更新节假日数据：成功后用返回的新状态刷新面板，失败保留旧数据并给出原因。 */
+  const refreshHoliday = async () => {
+    if (holidayRefreshing) return;
+    setHolidayRefreshing(true);
+    setHolidayError("");
+    try {
+      const info = await api.refreshHolidays();
+      setHolidayInfo(info);
+      // 主机把联网失败也放在 info.lastError 里（不抛异常）；此时旧数据仍可用
+      onToast(info.lastError ? "更新未完全成功，已继续使用现有数据" : "节假日数据已更新");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setHolidayError(message);
+      onToast("更新失败：" + message);
+      // 更新失败时把已有状态重新读回来；旧数据仍然可用
+      api.holidayStatus().then(setHolidayInfo).catch(() => undefined);
+    } finally {
+      setHolidayRefreshing(false);
+    }
+  };
+
   useEffect(() => {
     reloadDeco();
     reloadStorage();
     reloadBehavior();
+    reloadHoliday();
     void loadStickers();
     window.whale?.loginItemState().then(setAutoStart).catch(() => undefined);
     window.whale?.dshPlugin("status")
@@ -290,7 +371,7 @@ export default function SettingsDialog({
         else setDshPlugin({ installed: false, enabled: false, error: result?.reason ?? "检测失败" });
       })
       .catch(() => setDshPlugin({ installed: false, enabled: false, error: "检测失败" }));
-  }, [reloadDeco]);
+  }, [reloadDeco, reloadHoliday]);
 
   const { upload: doUpload, busy: uploadBusy } = useDecoUpload(reloadDeco);
 
@@ -352,12 +433,47 @@ export default function SettingsDialog({
     }
   };
 
+  /** 测试 DeepSeek 连接：可直接用输入框里未保存的密钥；只发固定探针，不发送聊天内容。 */
+  const testDeepseek = async () => {
+    if (!deepseekKeyAvailable) {
+      setDeepseekTestOk(false);
+      setDeepseekTestMessage("请先填写 DeepSeek API 密钥");
+      return;
+    }
+    setDeepseekTesting(true);
+    setDeepseekTestMessage("");
+    setDeepseekTestOk(null);
+    try {
+      const result = await api.testDeepSeek({
+        ...(typedDeepseekKey ? { apiKey: typedDeepseekKey } : {}),
+        baseUrl: deepseekBaseUrl.trim() || undefined,
+        model: deepseekModel.trim() || undefined,
+      });
+      setDeepseekTestOk(true);
+      setDeepseekTestMessage(
+        "连接成功 · 模型 " + result.model +
+          (typeof result.latencyMs === "number" ? " · " + Math.max(0, Math.round(result.latencyMs)) + " ms" : ""),
+      );
+    } catch (error) {
+      setDeepseekTestOk(false);
+      setDeepseekTestMessage(error instanceof Error ? error.message : "连接失败");
+    } finally {
+      setDeepseekTesting(false);
+    }
+  };
+
   const save = async () => {
     setBusy(true);
     try {
       // 早报时间必须 HH:mm；非法输入按默认 08:00 保存
       const morningTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(calendarMorningTime) ? calendarMorningTime : "08:00";
       if (morningTime !== calendarMorningTime) setCalendarMorningTime(morningTime);
+      // 选 DeepSeek 必须已有保存密钥，或这次填/保留了新密钥
+      const nextDeepseekHasKey = typedDeepseekKey.length > 0 || (!clearDeepseekKey && deepseekSavedKey);
+      if (translationProvider === "deepseek" && !nextDeepseekHasKey) {
+        onToast("选择 DeepSeek 翻译需要先填写 API 密钥");
+        return;
+      }
       const result = await api.savePrefs({
         deviceName: deviceName.trim() || "这台电脑",
         theme,
@@ -377,7 +493,15 @@ export default function SettingsDialog({
         calendarChatMode,
         calendarMorningEnabled,
         calendarMorningTime: morningTime,
+        calendarFestivalGreetings,
         linkCards,
+        translationProvider,
+        translationDeepseek: {
+          ...(typedDeepseekKey ? { apiKey: typedDeepseekKey } : {}),
+          ...(clearDeepseekKey && !typedDeepseekKey ? { clearKey: true } : {}),
+          baseUrl: deepseekBaseUrl.trim() || "https://api.deepseek.com",
+          model: deepseekModel.trim() || "deepseek-chat",
+        },
       } as Prefs);
       const root = document.documentElement;
       root.style.setProperty("--image-max-width", (result?.prefs?.imageMaxWidth ?? imageMaxWidth) + "px");
@@ -400,6 +524,9 @@ export default function SettingsDialog({
       setBusy(false);
     }
   };
+
+  const holidayYearList = holidayYears(holidayInfo?.years);
+  const holidaySourceList = holidaySources(holidayInfo?.sources);
 
   const body = (
       <>
@@ -698,6 +825,109 @@ export default function SettingsDialog({
 
           {tab === "ai" && (
             <>
+              <div className="dress-title">翻译来源</div>
+              <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
+                译文只显示在气泡下方给自己看，不发给 AI、不进聊天记录。这里选择由谁来做翻译：
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+                <button
+                  type="button"
+                  className={"btn" + (translationProvider === "dsh" ? " primary" : "")}
+                  style={{ textAlign: "left", whiteSpace: "normal", height: "auto", padding: "10px 12px", lineHeight: 1.5 }}
+                  onClick={() => { setTranslationProvider("dsh"); setDeepseekTestMessage(""); setDeepseekTestOk(null); }}
+                  aria-pressed={translationProvider === "dsh"}
+                >
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>插件桥接 DSH</div>
+                  <div style={{ fontSize: 11.5, opacity: 0.82, marginTop: 2 }}>走 DSH 插件当前模型，不用额外密钥；需要 DSH 与插件在线。</div>
+                </button>
+                <button
+                  type="button"
+                  className={"btn" + (translationProvider === "deepseek" ? " primary" : "")}
+                  style={{ textAlign: "left", whiteSpace: "normal", height: "auto", padding: "10px 12px", lineHeight: 1.5 }}
+                  onClick={() => { setTranslationProvider("deepseek"); setDeepseekTestMessage(""); setDeepseekTestOk(null); }}
+                  aria-pressed={translationProvider === "deepseek"}
+                >
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>DeepSeek API 密钥</div>
+                  <div style={{ fontSize: 11.5, opacity: 0.82, marginTop: 2 }}>主机直接调用 DeepSeek；不需要 DSH 插件在线，只把待译文本发出去。</div>
+                </button>
+              </div>
+              {translationProvider === "dsh" ? (
+                <div className="hint" style={{ textAlign: "left", marginBottom: 10, color: health?.pluginOnline ? undefined : "#d97706" }}>
+                  {health?.pluginOnline ? "DSH 插件在线：当前翻译可用。" : "DSH 插件不在线：插件桥接翻译暂时不可用；可改选 DeepSeek，或等插件上线。"}
+                </div>
+              ) : (
+                <>
+                  <div className="field">
+                    <label>DeepSeek API 密钥</label>
+                    <div className="row">
+                      <input
+                        type={showDeepseekKey ? "text" : "password"}
+                        value={deepseekKey}
+                        onChange={(event) => { setDeepseekKey(event.target.value); setDeepseekTestMessage(""); setDeepseekTestOk(null); }}
+                        placeholder={
+                          deepseekSavedKey && !clearDeepseekKey
+                            ? "已保存 " + deepseekKeyHint + "（留空保持不变）"
+                            : clearDeepseekKey && deepseekSavedKey
+                              ? "保存后将清除已保存密钥，请填新密钥"
+                              : "sk-..."
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        aria-label="DeepSeek API 密钥"
+                      />
+                      <button className="btn" onClick={() => setShowDeepseekKey(!showDeepseekKey)} type="button">
+                        {showDeepseekKey ? "隐藏" : "显示"}
+                      </button>
+                    </div>
+                    <div className="row" style={{ flexWrap: "wrap" }}>
+                      <button className="btn" type="button" onClick={() => void testDeepseek()} disabled={deepseekTesting || !deepseekKeyAvailable}>
+                        {deepseekTesting ? "测试中…" : "测试连接"}
+                      </button>
+                      {deepseekSavedKey && !clearDeepseekKey && (
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={() => { setClearDeepseekKey(true); setDeepseekKey(""); setDeepseekTestMessage(""); setDeepseekTestOk(null); }}
+                        >
+                          清除已保存密钥
+                        </button>
+                      )}
+                      {deepseekSavedKey && clearDeepseekKey && (
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={() => { setClearDeepseekKey(false); setDeepseekTestMessage(""); setDeepseekTestOk(null); }}
+                        >
+                          撤销清除
+                        </button>
+                      )}
+                      <span className="hint" style={{ textAlign: "left" }}>
+                        {typedDeepseekKey ? "保存后使用新密钥" : deepseekKeyAvailable ? "已保存密钥 " + deepseekKeyHint : "尚未配置密钥"}
+                      </span>
+                    </div>
+                    {deepseekTestMessage && (
+                      <div className="hint" style={{ textAlign: "left", color: deepseekTestOk ? "#15803d" : "#dc2626" }}>
+                        {(deepseekTestOk ? "✓ " : "✗ ") + deepseekTestMessage}
+                      </div>
+                    )}
+                    <div className="hint" style={{ textAlign: "left" }}>
+                      密钥只保存在这台电脑的数据目录（translation-deepseek.key），不会随聊天记录发送、不会下发给手机；测试连接只发一条固定探针，不发送聊天内容。
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>接口地址（一般不用改）</label>
+                    <input value={deepseekBaseUrl} onChange={(event) => setDeepseekBaseUrl(event.target.value)} placeholder="https://api.deepseek.com" spellCheck={false} />
+                  </div>
+                  <div className="field">
+                    <label>模型（一般不用改）</label>
+                    <input value={deepseekModel} onChange={(event) => setDeepseekModel(event.target.value)} placeholder="deepseek-chat" spellCheck={false} />
+                  </div>
+                  <div className="hint" style={{ textAlign: "left", marginBottom: 10, color: deepseekKeyAvailable ? undefined : "#d97706" }}>
+                    {deepseekKeyAvailable ? "DeepSeek 直连：主机直接调用接口，不依赖 DSH 插件在线。" : "填写 API 密钥后才能选择并保存 DeepSeek 翻译。"}
+                  </div>
+                </>
+              )}
+              <div style={{ height: 1, background: "var(--line)", margin: "12px 0" }} />
               <div className="dress-title">拟人（行为层）</div>
               <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
                 制造"不完美"：会走神、会犹豫、会手滑、会撤回。改完点保存，插件 10 秒内生效。
@@ -789,11 +1019,11 @@ export default function SettingsDialog({
                 <div>
                   <div style={{ fontSize: 13 }}>大肥鱼的性格和说话方式</div>
                   <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
-                    分七段编辑，也可以导入 .md；改完对新会话立刻生效
+                    人格卡 Markdown：可以直接编辑，也可以导入 .md，或用「人格选择题」生成；改完对新会话立刻生效
                   </div>
                 </div>
                 <div className="row">
-                  <a className="deco-action" href={getApiBase() + "/persona/template"} download>
+                  <a className="deco-action" href={getApiBase() + "/persona/template"} download title="下载新的人格卡参考（Markdown）">
                     下载参考模板
                   </a>
                   <button className="btn" onClick={() => onEditPersona?.()}>
@@ -967,7 +1197,7 @@ export default function SettingsDialog({
                 <div>
                   <div style={{ fontSize: 13 }}>每天早上播报今天的安排</div>
                   <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
-                    只在鲸聊运行时生效；当天有安排才会发；当天只发一次，12:00 前打开会补发。插件在线用 AI 播报，否则发固定摘要
+                    只在鲸聊运行时生效；当天有安排才播报安排，节日/节气祝福由下面开关单独控制；当天只发一次，12:00 前打开会补发。插件在线用 AI 播报，否则发固定摘要
                   </div>
                 </div>
                 <button
@@ -993,9 +1223,89 @@ export default function SettingsDialog({
                 />
               </div>
 
+              <div className="dress-title">节日 / 节气祝福</div>
+              <div className="row between">
+                <div>
+                  <div style={{ fontSize: 13 }}>节日/节气当天送祝福</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                    独立于早报开关：当天是法定节假日、传统节日、二十四节气或常见公历节日时，大肥鱼会在聊天里送 1–2 句祝福；没有日程也会送，AI 离线时用固定文案。
+                  </div>
+                </div>
+                <button
+                  className={"switch" + (calendarFestivalGreetings ? " on" : "")}
+                  onClick={() => setCalendarFestivalGreetings(!calendarFestivalGreetings)}
+                  aria-label="节日/节气祝福"
+                  aria-pressed={calendarFestivalGreetings}
+                />
+              </div>
+
+              <div className="dress-title">节假日数据</div>
+              <div className="holiday-panel">
+                <div className="holiday-panel-head">
+                  <div className="holiday-panel-intro">
+                    <div className="holiday-panel-title">法定节假日与调休</div>
+                    <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
+                      月历里的节日、节气与「休/班」角标来自内置数据（2024–2027）和公开日历数据；启动后及每天自动检查当前/下一年，只下载公开节假日数据，不上传聊天内容。
+                    </div>
+                  </div>
+                  <button
+                    className="btn"
+                    disabled={holidayRefreshing || holidayLoading}
+                    onClick={() => void refreshHoliday()}
+                    title="立即从公开数据源更新当前年和下一年的节假日安排"
+                  >
+                    {holidayRefreshing ? "更新中…" : "立即更新"}
+                  </button>
+                </div>
+                {holidayInfo ? (
+                  <div className="holiday-status">
+                    <div className="holiday-status-row">
+                      <span className="holiday-status-label">覆盖年份</span>
+                      <span className="holiday-status-value">
+                        {holidayYearList.length > 0
+                          ? holidayYearList.map((year) => (
+                              <span key={year} className="holiday-year-chip">{year}</span>
+                            ))
+                          : "暂无数据"}
+                      </span>
+                    </div>
+                    <div className="holiday-status-row">
+                      <span className="holiday-status-label">最近更新</span>
+                      <span className="holiday-status-value">{holidayUpdatedText(holidayInfo.updatedAt)}</span>
+                    </div>
+                    <div className="holiday-status-row">
+                      <span className="holiday-status-label">数据来源</span>
+                      <span className="holiday-status-value">
+                        {holidaySourceList.length > 0
+                          ? holidaySourceList.map((source) => (
+                              <span key={source} className="holiday-source-chip">{source}</span>
+                            ))
+                          : "内置数据"}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="holiday-status holiday-status-empty">
+                    {holidayLoading ? "正在读取节假日数据状态…" : "暂时读不到节假日数据状态"}
+                  </div>
+                )}
+                {holidayInfo?.lastError && (
+                  <div className="holiday-error">上次更新失败：{holidayInfo.lastError}（已继续使用现有数据）</div>
+                )}
+                {holidayError && holidayError !== holidayInfo?.lastError && (
+                  <div className="holiday-error">
+                    {holidayInfo ? "更新失败：" : "读取失败："}{holidayError}
+                    {holidayInfo ? "（已继续使用现有数据）" : ""}
+                    {!holidayInfo && (
+                      <button className="holiday-retry-btn" onClick={() => reloadHoliday()}>重试</button>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="hint" style={{ textAlign: "left", marginTop: 4, lineHeight: 1.8 }}>
                 提醒只在鲸聊运行时触发；完全退出后错过的，下次打开会补看（超过 7 天的只留在日历里，不再弹窗）。
-                「不发」只关到点聊天提醒，不影响早报；早报由上面的开关单独控制。
+                「不发」只关到点聊天提醒，不影响早报；早报和节日/节气祝福由上面的开关分别控制。
               </div>
             </>
           )}

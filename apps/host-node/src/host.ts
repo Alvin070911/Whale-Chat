@@ -28,7 +28,7 @@ import {
 } from "@whale/protocol";
 
 import { HostPaths, log } from "./paths.js";
-import { MessageStore, MediaRecord, Peer } from "./store.js";
+import { MessageStore, MediaRecord, Peer, TranslationRow } from "./store.js";
 import {
   CALENDAR_TICK_MS,
   CalendarError,
@@ -44,6 +44,32 @@ import { handleDeco } from "./deco-service.js";
 import { checkHello, checkPairRequest, createPairingSession, pairingUriOf, randomToken } from "./pairing-service.js";
 import { applyAck, type ReceiptDeps } from "./receipts-service.js";
 import { LinkPreviewer } from "./link-preview.js";
+import {
+  TRANSLATION_MAX_CHARS,
+  autoTranslationEnabled,
+  languageDisplayName,
+  normalizeConversationLanguage,
+  translationTargetFor,
+} from "./translation.js";
+import {
+  DEFAULT_DEEPSEEK_BASE_URL,
+  DEFAULT_DEEPSEEK_MODEL,
+  DeepSeekError,
+  buildDeepSeekTranslationMessages,
+  cleanDeepSeekTranslation,
+  deepseekChat,
+  deepseekKeyHint,
+  deepseekTestConnection,
+  normalizeDeepSeekBaseUrl,
+  normalizeDeepSeekModel,
+  validateDeepSeekBaseUrl,
+} from "./translation-deepseek.js";
+import {
+  createHolidayCalendar,
+  type CalendarDayInfo,
+  type HolidayCalendar,
+  type HolidayInfo,
+} from "./calendar-days.js";
 import {
   DecoCatalog,
   DecoSelection,
@@ -63,6 +89,39 @@ function localDate(): string {
   const now = new Date();
   const pad = (value: number) => String(value).padStart(2, "0");
   return now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+}
+
+const CONVERSATION_PERSONA_MAX = 20000;
+const CONVERSATION_RELATIONSHIP_MAX = 12;
+
+/** 本对话人格：保换行，trim，限长。 */
+function cleanConversationPersona(value: unknown): string {
+  return typeof value === "string" ? value.trim().slice(0, CONVERSATION_PERSONA_MAX) : "";
+}
+
+/** 关系标签：单行、限长。 */
+function cleanConversationRelationship(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/g, " ").trim().slice(0, CONVERSATION_RELATIONSHIP_MAX);
+}
+
+/** 头像 mediaId：仅允许安全字符；不合法按“未设置”处理。 */
+function cleanConversationAvatar(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const id = value.trim();
+  if (!id || id.length > 128 || !/^[A-Za-z0-9_.-]+$/.test(id)) return "";
+  return id;
+}
+
+/** 从 REST body / WS payload 中提取会话新字段（未给的字段保持 undefined，供部分更新）。 */
+export function conversationFieldsFrom(raw: Record<string, unknown>): ConversationExtra {
+  const fields: ConversationExtra = {};
+  if ("persona" in raw) fields.persona = typeof raw.persona === "string" ? raw.persona : "";
+  if ("language" in raw) fields.language = typeof raw.language === "string" ? raw.language : "zh";
+  if ("relationship" in raw) fields.relationship = typeof raw.relationship === "string" ? raw.relationship : "";
+  if ("avatarMediaId" in raw) fields.avatarMediaId = typeof raw.avatarMediaId === "string" ? raw.avatarMediaId : "";
+  if (typeof raw.autoTranslate === "boolean") fields.autoTranslate = raw.autoTranslate;
+  return fields;
 }
 import { loadIdentity } from "./identity.js";
 import { MediaHttpServer } from "./media-server.js";
@@ -88,6 +147,18 @@ export interface PairingSession {
 export interface HostPrefs {
   deviceName?: string;
   closeToTray?: boolean;
+  /** 翻译来源：dsh=插件桥接 DSH（默认）；deepseek=主机直连 DeepSeek API。 */
+  translationProvider?: "dsh" | "deepseek";
+  /** DeepSeek 接口地址 / 模型（密钥单独存放在 deepseekKeyPath，不在 prefs 里）。 */
+  translationDeepseekBaseUrl?: string;
+  translationDeepseekModel?: string;
+  /** 只读下发：DeepSeek 配置的脱敏视图（绝不包含密钥）。 */
+  translationDeepseek?: {
+    hasKey?: boolean;
+    keyHint?: string;
+    baseUrl?: string;
+    model?: string;
+  };
   [key: string]: unknown;
 }
 
@@ -110,6 +181,12 @@ export const SETTINGS_DEFAULT = {
   calendarMorningTime: "08:00",
   /** 聊天里的网址自动变成链接卡片 / 直链文件自动下载（默认开）。 */
   linkCards: true,
+  /** 节日/节气当天发祝福（独立于早报开关，默认开）。 */
+  calendarFestivalGreetings: true,
+  /** 翻译来源：默认继续用插件桥接 DSH；可切换为 DeepSeek API 密钥直连。 */
+  translationProvider: "dsh" as "dsh" | "deepseek",
+  translationDeepseekBaseUrl: DEFAULT_DEEPSEEK_BASE_URL,
+  translationDeepseekModel: DEFAULT_DEEPSEEK_MODEL,
 };
 
 export function newMessageId(): string {
@@ -149,6 +226,52 @@ export interface HostServiceOptions {
   linkPreviewResourceTimeoutMs?: number;
   linkPreviewCacheTtlMs?: number;
   linkPreviewLog?: (message: string) => void;
+  /** 测试用：翻译任务超时（毫秒）；默认 30000。 */
+  translationTimeoutMs?: number;
+  /** 测试用：DeepSeek 翻译请求的 fetch 注入；默认用全局 fetch。 */
+  deepseekFetch?: typeof fetch;
+  /** 测试用：节假日数据 fetch 注入（null 禁用联网）；默认用模块默认（生产联网、vitest 不自动联网）。 */
+  holidayFetch?: typeof fetch | null;
+  holidayNow?: () => number;
+  holidayAutoRefresh?: boolean;
+  holidayUpdateIntervalMs?: number;
+}
+
+export interface ConversationExtra {
+  persona?: string;
+  language?: string;
+  relationship?: string;
+  avatarMediaId?: string;
+  autoTranslate?: boolean;
+}
+
+/** 下发给客户端的译文记录。 */
+export interface TranslationRecord {
+  messageId: string;
+  chatId: string;
+  lang: string;
+  text: string;
+  sourceLang: string;
+  createdAt: number;
+}
+
+export class TranslationError extends Error {
+  constructor(message: string, readonly status: 400 | 404 | 503 = 400) {
+    super(message);
+    this.name = "TranslationError";
+  }
+}
+
+interface TranslationJob {
+  jobId: string;
+  messageId: string;
+  chatId: string;
+  targetLang: string;
+  text: string;
+  auto: boolean;
+  provider: "dsh" | "deepseek";
+  sourceLang: string;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export class HostService extends EventEmitter {
@@ -164,6 +287,14 @@ export class HostService extends EventEmitter {
   readonly paths: HostPaths;
   readonly store: MessageStore;
   private readonly linkPreviewer: LinkPreviewer;
+  private readonly translationTimeoutMs: number;
+  private readonly deepseekFetch?: typeof fetch;
+  private readonly translationJobs = new Map<string, TranslationJob>();
+  /** DeepSeek 直连：密钥只在主机内存/独立文件；进行中的请求可取消。 */
+  private deepseekApiKey = "";
+  private readonly deepseekAborts = new Map<string, AbortController>();
+  private readonly deepseekQueue: string[] = [];
+  private deepseekRunning = 0;
   identity: WhaleIdentity;
 
   state: HostState = "stopped";
@@ -191,6 +322,8 @@ export class HostService extends EventEmitter {
   uiOnline = false;
   /** 日历 / 任务 / 提醒：DB、重复展开、调度、早报、AI 兜底都在这里。 */
   readonly calendar: CalendarService;
+  /** 节假日/节气数据：内置 + 自动更新（holiday-cn）；供日历展示与早报祝福。 */
+  readonly holiday: HolidayCalendar;
   private calendarTimer: NodeJS.Timeout | null = null;
   private calendarLoopBusy = false;
 
@@ -234,6 +367,17 @@ export class HostService extends EventEmitter {
       cacheTtlMs: options.linkPreviewCacheTtlMs,
       log: options.linkPreviewLog ?? ((message) => log(this.paths, "链接卡片：" + message)),
     });
+    const timeout = Number(options.translationTimeoutMs);
+    this.translationTimeoutMs = Number.isFinite(timeout) && timeout > 0 ? timeout : 30000;
+    this.deepseekFetch = options.deepseekFetch;
+    this.holiday = createHolidayCalendar({
+      ...(options.holidayFetch !== undefined ? { fetch: options.holidayFetch } : {}),
+      ...(options.holidayNow ? { now: options.holidayNow } : {}),
+      ...(options.holidayAutoRefresh !== undefined ? { autoRefresh: options.holidayAutoRefresh } : {}),
+      ...(options.holidayUpdateIntervalMs !== undefined ? { updateIntervalMs: options.holidayUpdateIntervalMs } : {}),
+      dataDir: this.paths.root,
+      log: (message) => log(this.paths, "日历数据：" + message),
+    });
     this.runStartupChecks();
     this.calendar = new CalendarService({
       store: this.store,
@@ -245,6 +389,8 @@ export class HostService extends EventEmitter {
       resolveChat: () => this.resolveCalendarChat(),
       broadcastRefresh: () => this.send({ type: "calendar", op: "refresh", payload: {} }),
       log: (message) => log(this.paths, message),
+      dayInfo: (from, to) => this.holiday.days(from, to),
+      festivalNames: (date) => this.holiday.festivalNames(date),
     });
   }
 
@@ -414,8 +560,8 @@ export class HostService extends EventEmitter {
     return this.calendar.ensureHorizon(now);
   }
 
-  /** GET /calendar：区间条目 + 无日期任务。 */
-  calendarList(from?: unknown, to?: unknown): { items: CalendarItem[]; undated: CalendarItem[] } {
+  /** GET /calendar：区间条目 + 无日期任务 + 节日/节气元数据。 */
+  calendarList(from?: unknown, to?: unknown): { items: CalendarItem[]; undated: CalendarItem[]; days: CalendarDayInfo[] } {
     return this.calendar.list(from, to);
   }
 
@@ -426,8 +572,19 @@ export class HostService extends EventEmitter {
     items: CalendarItem[];
     undated: CalendarItem[];
     diaries: ReturnType<MessageStore["diariesBetween"]>;
+    days: CalendarDayInfo[];
   } {
     return this.calendar.state(from, to);
+  }
+
+  /** 节假日数据状态（设置页）。 */
+  holidayInfo(): HolidayInfo {
+    return this.holiday.info();
+  }
+
+  /** 立即检查更新（设置页按钮）。 */
+  async refreshHolidays(): Promise<HolidayInfo> {
+    return this.holiday.refresh();
   }
 
   createCalendarItem(raw: Record<string, unknown>): { item: CalendarItem; created: number } {
@@ -970,40 +1127,161 @@ export class HostService extends EventEmitter {
       // 配置坏了就用默认值
     }
     this.prefs = defaults;
-    this.normalizeCalendarPrefs();
+    this.normalizePrefs();
+    this.loadDeepSeekKey();
   }
 
-  /** 日历设置自愈：时间格式不对按 08:00、聊天模式不认识的按 ai、开关不是布尔按默认开。 */
-  private normalizeCalendarPrefs(): void {
+  private loadDeepSeekKey(): void {
+    try {
+      this.deepseekApiKey = existsSync(this.paths.deepseekKeyPath)
+        ? readFileSync(this.paths.deepseekKeyPath, "utf8").trim()
+        : "";
+    } catch (error) {
+      this.deepseekApiKey = "";
+      log(this.paths, "读取 DeepSeek 翻译密钥失败：" + String(error));
+    }
+  }
+
+  /** 设置自愈：日历字段 + 翻译来源 / DeepSeek 地址与模型；密钥不放在 prefs 里。 */
+  private normalizePrefs(): void {
     this.prefs.calendarMorningTime = normalizeCalendarMorningTime(this.prefs.calendarMorningTime);
     this.prefs.calendarChatMode = normalizeCalendarChatMode(this.prefs.calendarChatMode);
     if (typeof this.prefs.calendarMorningEnabled !== "boolean") this.prefs.calendarMorningEnabled = true;
     if (typeof this.prefs.calendarPopup !== "boolean") this.prefs.calendarPopup = true;
     if (typeof this.prefs.calendarWindowsNotify !== "boolean") this.prefs.calendarWindowsNotify = true;
     if (typeof this.prefs.linkCards !== "boolean") this.prefs.linkCards = true;
+    if (typeof this.prefs.calendarFestivalGreetings !== "boolean") this.prefs.calendarFestivalGreetings = true;
+    this.prefs.translationProvider = this.prefs.translationProvider === "deepseek" ? "deepseek" : "dsh";
+    this.prefs.translationDeepseekBaseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+    this.prefs.translationDeepseekModel = normalizeDeepSeekModel(this.prefs.translationDeepseekModel);
+    // translationDeepseek 只是下发给界面的脱敏视图；密钥永远不进 settings.json
+    const raw = this.prefs as Record<string, unknown>;
+    delete raw.translationDeepseek;
+    delete raw.translationDeepseekApiKey;
+  }
+
+  private saveDeepSeekKey(raw: string): void {
+    const key = raw.trim();
+    if (!key) {
+      this.deepseekApiKey = "";
+      if (existsSync(this.paths.deepseekKeyPath)) {
+        try {
+          unlinkSync(this.paths.deepseekKeyPath);
+        } catch (error) {
+          log(this.paths, "清除 DeepSeek 翻译密钥失败：" + String(error));
+          throw new TranslationError("清除 DeepSeek API 密钥失败，请检查数据目录权限");
+        }
+      }
+      log(this.paths, "DeepSeek 翻译密钥已清除");
+      return;
+    }
+    if (key.length > 512) throw new TranslationError("DeepSeek API 密钥太长");
+    try {
+      writeFileSync(this.paths.deepseekKeyPath, key, { encoding: "utf8", mode: 0o600 });
+    } catch (error) {
+      log(this.paths, "保存 DeepSeek 翻译密钥失败：" + String(error));
+      throw new TranslationError("保存 DeepSeek API 密钥失败，请检查数据目录权限");
+    }
+    this.deepseekApiKey = key;
+    log(this.paths, "DeepSeek 翻译密钥已更新");
   }
 
   async savePrefs(patch: HostPrefs): Promise<HostPrefs> {
-    this.prefs = { ...this.prefs, ...patch };
-    this.normalizeCalendarPrefs();
+    const incoming: Record<string, unknown> = { ...(patch as Record<string, unknown>) };
+    const deepseekPatch = incoming.translationDeepseek;
+    delete incoming.translationDeepseek;
+    delete incoming.translationDeepseekApiKey;
+    if (deepseekPatch && typeof deepseekPatch === "object") {
+      const ds = deepseekPatch as Record<string, unknown>;
+      const apiKey = typeof ds.apiKey === "string" ? ds.apiKey.trim() : "";
+      // apiKey 留空 = 保留已保存的密钥；clearKey=true 才清除。密钥只写独立文件，不进 settings.json
+      if (apiKey) this.saveDeepSeekKey(apiKey);
+      else if (ds.clearKey === true) this.saveDeepSeekKey("");
+      if (typeof ds.baseUrl === "string") incoming.translationDeepseekBaseUrl = ds.baseUrl;
+      if (typeof ds.model === "string") incoming.translationDeepseekModel = ds.model;
+    }
+    this.prefs = { ...this.prefs, ...(incoming as HostPrefs) };
+    this.normalizePrefs();
     try {
       writeFileSync(this.paths.settingsPath, JSON.stringify(this.prefs, null, 2), "utf8");
     } catch (error) {
       log(this.paths, "设置保存失败: " + String(error));
     }
     this.publish("status");
+    // 桌面 UI 若开着设置页 / 改的是翻译来源，也立刻同步（不含密钥）
+    this.publish("prefs", { prefs: this.prefsJson() });
     // 设置变了就推给已连接的手机，开了「跟随电脑端」的那端会立刻应用
     try {
       this.send({ type: "space", op: "prefs.state", payload: { prefs: this.prefsJson() } });
     } catch {
       // 没连手机就算了
     }
-    return this.prefs;
+    return this.prefsJson();
   }
 
   prefsJson(): HostPrefs {
-    this.normalizeCalendarPrefs();
-    return { ...SETTINGS_DEFAULT, ...this.prefs };
+    this.normalizePrefs();
+    const rest: Record<string, unknown> = { ...this.prefs };
+    delete rest.translationDeepseek;
+    delete rest.translationDeepseekApiKey;
+    return {
+      ...SETTINGS_DEFAULT,
+      ...rest,
+      translationDeepseek: this.deepseekPublicView(),
+    };
+  }
+
+  /** 给界面/手机看的 DeepSeek 配置状态（不含密钥，只露末 4 位）。 */
+  private deepseekPublicView(): NonNullable<HostPrefs["translationDeepseek"]> {
+    return {
+      hasKey: this.deepseekApiKey.length > 0,
+      keyHint: deepseekKeyHint(this.deepseekApiKey),
+      baseUrl: normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl),
+      model: normalizeDeepSeekModel(this.prefs.translationDeepseekModel),
+    };
+  }
+
+  private get translationProvider(): "dsh" | "deepseek" {
+    return this.prefs.translationProvider === "deepseek" ? "deepseek" : "dsh";
+  }
+
+  private deepseekConfig(): { apiKey: string; baseUrl: string; model: string } {
+    return {
+      apiKey: this.deepseekApiKey,
+      baseUrl: normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl),
+      model: normalizeDeepSeekModel(this.prefs.translationDeepseekModel),
+    };
+  }
+
+  /** 设置页「测试连接」：可传未保存的密钥/地址/模型；只发探针，不发送聊天内容，也不写设置。 */
+  async testDeepSeekConnection(
+    input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown } = {},
+  ): Promise<{ ok: true; model: string; latencyMs: number }> {
+    const typedKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+    const apiKey = typedKey || this.deepseekApiKey;
+    if (!apiKey) throw new TranslationError("请先填写 DeepSeek API 密钥");
+    if (apiKey.length > 512) throw new TranslationError("DeepSeek API 密钥太长");
+    const typedBase = typeof input.baseUrl === "string" ? input.baseUrl.trim() : "";
+    const invalidBase = validateDeepSeekBaseUrl(typedBase);
+    if (invalidBase) throw new TranslationError(invalidBase);
+    const baseUrl = normalizeDeepSeekBaseUrl(typedBase || this.prefs.translationDeepseekBaseUrl);
+    const typedModel = typeof input.model === "string" ? input.model.trim() : "";
+    const model = normalizeDeepSeekModel(typedModel || this.prefs.translationDeepseekModel);
+    try {
+      const result = await deepseekTestConnection({
+        apiKey,
+        baseUrl,
+        model,
+        ...(this.deepseekFetch ? { fetchImpl: this.deepseekFetch } : {}),
+        timeoutMs: 15000,
+      });
+      return { ok: true, model: result.model, latencyMs: result.latencyMs };
+    } catch (error) {
+      if (error instanceof DeepSeekError) {
+        throw new TranslationError(error.message, error.status === 400 ? 400 : 503);
+      }
+      throw new TranslationError(error instanceof Error ? error.message : "DeepSeek 连接测试失败", 503);
+    }
   }
 
   private seedConversations(): void {
@@ -1068,6 +1346,9 @@ export class HostService extends EventEmitter {
       removeSticker: (id) => this.removeSticker(id),
       getPersona: () => this.personaMarkdown(),
       setPersona: (markdown) => this.savePersona(markdown),
+      translations: (chatId) => this.translationsForChat(chatId),
+      translate: (messageId, options) => this.requestTranslation(messageId, options),
+      testTranslate: (input) => this.testDeepSeekConnection(input),
       sendSticker: (mediaId, name) => {
         // 手机发的表情包：直接进聊天流
         void this.addOutgoing({ type: "sticker", mediaId, name, size: 0 } as never, {
@@ -1093,6 +1374,8 @@ export class HostService extends EventEmitter {
         log(this.paths, "日历启动初始化失败: " + String(error));
       }
       this.startCalendarScheduler();
+      // 节假日/节气数据：先同步载入内置+缓存，后台检查更新（不阻塞启动；vitest 环境默认不联网）
+      void this.holiday.load().catch((error) => log(this.paths, "日历节日数据加载失败：" + String(error)));
     } catch (error) {
       this.state = "failed";
       this.lastError = String(error);
@@ -1104,6 +1387,8 @@ export class HostService extends EventEmitter {
 
   async stop(): Promise<void> {
     this.stopCalendarScheduler();
+    this.shutdownTranslations();
+    this.holiday.close();
     this.uiOnline = false;
     this.calendar.shutdown();
     try {
@@ -1134,7 +1419,9 @@ export class HostService extends EventEmitter {
 
   dispose(): void {
     this.stopCalendarScheduler();
+    this.shutdownTranslations();
     this.calendar.shutdown();
+    this.holiday.close();
     this.uiOnline = false;
     this.apiServer?.stop();
     this.mediaServer?.stop();
@@ -1333,9 +1620,13 @@ export class HostService extends EventEmitter {
         return;
       case "conversation.create": {
         // 手机端建会话：群聊已经删掉，只建 AI 会话。参数可能平铺，也可能在 body 里
-        const raw = frame as unknown as { kind?: string; title?: string; role?: string; body?: Record<string, unknown> };
-        const src = (raw.body ?? raw) as { kind?: string; title?: string; role?: string };
-        const created = await this.createConversation(String(src.title ?? ""), String(src.role ?? ""));
+        const raw = frame as unknown as Record<string, unknown> & { body?: Record<string, unknown> };
+        const src = (raw.body ?? raw) as Record<string, unknown>;
+        const created = await this.createConversation(
+          String(src.title ?? ""),
+          String(src.role ?? ""),
+          conversationFieldsFrom(src),
+        );
         this.send({ type: "conversation.created", conversation: created });
         await this.pushConversations();
         return;
@@ -1361,7 +1652,20 @@ export class HostService extends EventEmitter {
       return;
     }
     if (op === "conversation.create") {
-      await this.createConversation(String(payload.title ?? ""), String(payload.role ?? ""));
+      await this.createConversation(String(payload.title ?? ""), String(payload.role ?? ""), conversationFieldsFrom(payload));
+      await this.pushConversations();
+      return;
+    }
+    if (op === "conversation.update") {
+      const id = typeof payload.id === "string" ? payload.id.trim() : "";
+      if (!id) return;
+      const fields = conversationFieldsFrom(payload);
+      const updated = this.updateConversation(id, {
+        title: typeof payload.title === "string" ? payload.title : undefined,
+        role: typeof payload.role === "string" ? payload.role : undefined,
+        ...fields,
+      });
+      if (!updated) log(this.paths, "手机端更新会话失败：找不到 " + id);
       await this.pushConversations();
       return;
     }
@@ -1669,6 +1973,7 @@ export class HostService extends EventEmitter {
     const chatId = options.chatId ?? this.activeChatId;
     const payloads = await this.enrichPayloads(payload);
     let first: WhaleMessage | null = null;
+    const inserted: WhaleMessage[] = [];
     for (let index = 0; index < payloads.length; index += 1) {
       const message = this.insertOutgoingMessage(payloads[index]!, {
         sender,
@@ -1677,8 +1982,10 @@ export class HostService extends EventEmitter {
         replyTo: index === 0 ? options.replyTo : undefined,
         reasoning: index === 0 ? options.reasoning : undefined,
       });
+      inserted.push(message);
       if (!first) first = message;
     }
+    for (const message of inserted) this.maybeAutoTranslate(message);
     return first!;
   }
 
@@ -1707,6 +2014,7 @@ export class HostService extends EventEmitter {
     const payloads = await this.enrichPayloads(incoming.payload);
     this.unread += 1;
     this.unreadByChat[chatId] = (this.unreadByChat[chatId] ?? 0) + 1;
+    const inserted: WhaleMessage[] = [];
     for (let index = 0; index < payloads.length; index += 1) {
       const stored: WhaleMessage = {
         ...incoming,
@@ -1724,7 +2032,9 @@ export class HostService extends EventEmitter {
       this.messages.push(stored);
       this.publish("message", stored);
       this.send({ type: "msg", message: stored });
+      inserted.push(stored);
     }
+    for (const stored of inserted) this.maybeAutoTranslate(stored);
     // 回执对应用户发出去的那条（第一条保留原 id）；额外拆出来的资源消息不需要再回执
     this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
   }
@@ -1813,6 +2123,10 @@ export class HostService extends EventEmitter {
     this.messages = this.messages.map((m) => (m.id === id ? updated : m));
     this.publish("message-edit", updated);
     this.send({ type: "msg", message: updated });
+    // 旧译文作废；如果还开着自动翻译，按新文本重新翻
+    this.cancelTranslationJobsForMessage(id);
+    this.emitTranslation({ chatId: updated.chatId, messageId: id, status: "removed" });
+    this.maybeAutoTranslate(updated);
     return updated;
   }
 
@@ -1840,6 +2154,8 @@ export class HostService extends EventEmitter {
   deleteMessage(id: string): void {
     const target = this.messages.find((m) => m.id === id);
     this.store.delete(id);
+    this.cancelTranslationJobsForMessage(id);
+    this.emitTranslation({ chatId: target?.chatId ?? "", messageId: id, status: "removed" });
     this.store.recordDeletion(id);
     if (target) this.rememberForUndo(target);
     this.messages = this.messages.filter((m) => m.id !== id);
@@ -1861,6 +2177,320 @@ export class HostService extends EventEmitter {
     return major > 0 || minor >= 3;
   }
 
+  // ---------------- 对话翻译（#5） ----------------
+
+  private findConversation(chatId: string): ConversationInfo | null {
+    return this.conversations.find((item) => item.id === chatId) ?? this.store.conversations().find((item) => item.id === chatId) ?? null;
+  }
+
+  private findMessage(messageId: string): WhaleMessage | null {
+    return this.messages.find((item) => item.id === messageId) ?? this.store.messageById(messageId);
+  }
+
+  private translationRecord(row: TranslationRow): TranslationRecord {
+    return {
+      messageId: row.messageId,
+      chatId: row.chatId,
+      lang: row.lang,
+      text: row.text,
+      sourceLang: row.sourceLang,
+      createdAt: row.createdAt,
+    };
+  }
+
+  private emitTranslation(data: {
+    chatId: string;
+    messageId: string;
+    status: "pending" | "ready" | "error" | "removed";
+    lang?: string;
+    text?: string;
+    sourceLang?: string;
+    error?: string;
+    createdAt?: number;
+  }): void {
+    this.publish("translation", data);
+    try {
+      this.send({ type: "translation", ...data });
+    } catch {
+      // 手机没连就算了；UI 走 SSE
+    }
+  }
+
+  /** 读取当前有效的译文（按当前会话语言/消息方向重新过滤；旧语言版本的缓存不返回）。 */
+  translationsForChat(chatId?: string): TranslationRecord[] {
+    const chats = chatId
+      ? [this.findConversation(chatId)].filter((item): item is ConversationInfo => !!item)
+      : this.conversations.map((item) => item);
+    const out: TranslationRecord[] = [];
+    for (const chat of chats) {
+      if (chat.kind !== "ai") continue;
+      for (const row of this.store.translationsForChat(chat.id)) {
+        const message = this.findMessage(row.messageId);
+        if (!message) continue;
+        if (translationTargetFor(message, chat) !== row.lang) continue;
+        out.push(this.translationRecord(row));
+      }
+    }
+    out.sort((a, b) => a.createdAt - b.createdAt);
+    return out;
+  }
+
+  private hasPendingTranslation(messageId: string): boolean {
+    for (const job of this.translationJobs.values()) if (job.messageId === messageId) return true;
+    return false;
+  }
+
+  private createTranslationJob(message: WhaleMessage, chat: ConversationInfo, targetLang: string, auto: boolean): void {
+    const payload = message.payload as { type?: string; text?: string };
+    const text = String(payload.text ?? "").trim();
+    const jobId = "tr_" + Date.now().toString(36) + "_" + randomToken(4);
+    const timer = setTimeout(() => this.failTranslationJob(jobId, "翻译超时，请稍后重试"), this.translationTimeoutMs);
+    timer.unref?.();
+    const provider = this.translationProvider;
+    const sourceLang = targetLang === "zh" ? normalizeConversationLanguage(chat.language) : "zh";
+    this.translationJobs.set(jobId, {
+      jobId,
+      messageId: message.id,
+      chatId: chat.id,
+      targetLang,
+      text,
+      auto,
+      provider,
+      sourceLang,
+      timer,
+    });
+    if (provider === "deepseek") {
+      // 直连 DeepSeek：不经过插件、不发给插件事件流；先标 pending，再排队请求
+      this.emitTranslation({ chatId: chat.id, messageId: message.id, status: "pending", lang: targetLang });
+      this.deepseekQueue.push(jobId);
+      void this.drainDeepSeekQueue();
+      return;
+    }
+    // 给插件：只带原文与目标语言，不带聊天上下文；绝不会进入聊天 session
+    this.publish("translate", {
+      jobId,
+      messageId: message.id,
+      chatId: chat.id,
+      text,
+      targetLang,
+      sourceLang: "auto",
+    });
+    this.emitTranslation({ chatId: chat.id, messageId: message.id, status: "pending", lang: targetLang });
+  }
+
+  private abortDeepSeekJob(jobId: string): void {
+    const abort = this.deepseekAborts.get(jobId);
+    if (!abort) return;
+    this.deepseekAborts.delete(jobId);
+    try {
+      abort.abort();
+    } catch {
+      // 已经结束
+    }
+  }
+
+  /** DeepSeek 直连队列：最多 2 个并发；超时/取消的任务出队时自动跳过。 */
+  private async drainDeepSeekQueue(): Promise<void> {
+    while (this.deepseekRunning < 2 && this.deepseekQueue.length > 0) {
+      const jobId = this.deepseekQueue.shift()!;
+      const job = this.translationJobs.get(jobId);
+      if (!job || job.provider !== "deepseek") continue;
+      this.deepseekRunning += 1;
+      void this.runDeepSeekJob(job)
+        .catch((error) => log(this.paths, "DeepSeek 翻译异常：" + String(error)))
+        .finally(() => {
+          this.deepseekRunning -= 1;
+          void this.drainDeepSeekQueue();
+        });
+    }
+  }
+
+  /** 真正调用 DeepSeek：只发待译文本 + 目标语言；结果回到统一落库/事件路径。 */
+  private async runDeepSeekJob(job: TranslationJob): Promise<void> {
+    const config = this.deepseekConfig();
+    if (!config.apiKey) {
+      this.finishTranslationJob(job.jobId, { ok: false, error: "未配置 DeepSeek API 密钥，请在设置里填写" });
+      return;
+    }
+    const controller = new AbortController();
+    this.deepseekAborts.set(job.jobId, controller);
+    try {
+      const result = await deepseekChat(buildDeepSeekTranslationMessages(job.text, job.targetLang), {
+        apiKey: config.apiKey,
+        baseUrl: config.baseUrl,
+        model: config.model,
+        ...(this.deepseekFetch ? { fetchImpl: this.deepseekFetch } : {}),
+        signal: controller.signal,
+        timeoutMs: Math.min(25000, Math.max(1000, this.translationTimeoutMs - 500)),
+      });
+      const text = cleanDeepSeekTranslation(result.text);
+      if (!text) {
+        this.finishTranslationJob(job.jobId, { ok: false, error: "DeepSeek 没有返回译文" });
+        return;
+      }
+      this.finishTranslationJob(job.jobId, { ok: true, text, sourceLang: job.sourceLang });
+    } catch (error) {
+      // 已超时 / 已取消（任务已被移除）：不再重复报错
+      if (!this.translationJobs.has(job.jobId)) return;
+      this.finishTranslationJob(job.jobId, { ok: false, error: error instanceof Error ? error.message : "DeepSeek 翻译失败" });
+    } finally {
+      this.deepseekAborts.delete(job.jobId);
+    }
+  }
+
+  private failTranslationJob(jobId: string, error: string): void {
+    const job = this.translationJobs.get(jobId);
+    if (!job) return;
+    clearTimeout(job.timer);
+    this.translationJobs.delete(jobId);
+    this.abortDeepSeekJob(jobId);
+    this.emitTranslation({
+      chatId: job.chatId,
+      messageId: job.messageId,
+      status: "error",
+      lang: job.targetLang,
+      error: error || "翻译失败",
+    });
+  }
+
+  private cancelTranslationJobsForMessage(messageId: string): void {
+    for (const [jobId, job] of [...this.translationJobs]) {
+      if (job.messageId !== messageId) continue;
+      clearTimeout(job.timer);
+      this.translationJobs.delete(jobId);
+      this.abortDeepSeekJob(jobId);
+    }
+  }
+
+  private cancelTranslationJobsForChat(chatId: string): void {
+    for (const [jobId, job] of [...this.translationJobs]) {
+      if (job.chatId !== chatId) continue;
+      clearTimeout(job.timer);
+      this.translationJobs.delete(jobId);
+      this.abortDeepSeekJob(jobId);
+    }
+  }
+
+  private shutdownTranslations(): void {
+    for (const job of this.translationJobs.values()) clearTimeout(job.timer);
+    this.translationJobs.clear();
+    for (const abort of this.deepseekAborts.values()) {
+      try {
+        abort.abort();
+      } catch {
+        // 已经结束
+      }
+    }
+    this.deepseekAborts.clear();
+    this.deepseekQueue.length = 0;
+  }
+
+  /** 手动翻译（POST /translate）。返回已缓存译文或已排队；无需翻译返回 skipped。 */
+  requestTranslation(
+    messageIdRaw: unknown,
+    options: { force?: boolean } = {},
+  ): { ok: true; pending?: boolean; skipped?: boolean; translation?: TranslationRecord } {
+    const messageId = typeof messageIdRaw === "string" ? messageIdRaw.trim() : "";
+    if (!messageId) throw new TranslationError("缺少 messageId");
+    const message = this.findMessage(messageId);
+    if (!message) throw new TranslationError("消息不存在", 404);
+    const chat = this.findConversation(message.chatId);
+    if (!chat || chat.kind !== "ai") throw new TranslationError("只有 AI 对话支持翻译");
+    if (normalizeConversationLanguage(chat.language) === "zh") throw new TranslationError("当前对话没有设置外语");
+    const payload = message.payload as { type?: string; text?: string };
+    if (payload.type !== "text") throw new TranslationError("只有文字消息能翻译");
+    const text = String(payload.text ?? "").trim();
+    if (!text) throw new TranslationError("这条消息没有可翻译的文字");
+    if (text.length > TRANSLATION_MAX_CHARS) throw new TranslationError("消息太长，暂不翻译");
+    const target = translationTargetFor(message, chat);
+    if (!target) return { ok: true, skipped: true };
+    if (!options.force) {
+      const cached = this.store.translationFor(message.id, target);
+      if (cached) return { ok: true, translation: this.translationRecord(cached) };
+    }
+    if (this.hasPendingTranslation(message.id)) return { ok: true, pending: true };
+    if (this.translationProvider === "deepseek") {
+      if (!this.deepseekApiKey) throw new TranslationError("请先在设置中填写 DeepSeek API 密钥", 503);
+    } else if (!this.pluginOnline) {
+      throw new TranslationError("翻译需要 DSH 插件在线", 503);
+    }
+    this.createTranslationJob(message, chat, target, false);
+    return { ok: true, pending: true };
+  }
+
+  /** 新消息产生后按规则自动排翻译任务；翻译来源未就绪（插件离线 / 未配 DeepSeek 密钥）时静默跳过。 */
+  private maybeAutoTranslate(message: WhaleMessage): void {
+    const chat = this.findConversation(message.chatId);
+    if (!chat || !autoTranslationEnabled(chat)) return;
+    if (this.translationProvider === "deepseek") {
+      if (!this.deepseekApiKey) return;
+    } else if (!this.pluginOnline) {
+      return;
+    }
+    const target = translationTargetFor(message, chat);
+    if (!target) return;
+    if (this.store.translationFor(message.id, target)) return;
+    if (this.hasPendingTranslation(message.id)) return;
+    this.createTranslationJob(message, chat, target, true);
+  }
+
+  /** 插件回报翻译结果（POST /translate/result）。只接受插件桥接任务；过期/未知/直连任务安全忽略。 */
+  handleTranslationResult(raw: Record<string, unknown>): { ok: true; accepted: boolean } {
+    const jobId = typeof raw.jobId === "string" ? raw.jobId.trim() : "";
+    const job = this.translationJobs.get(jobId);
+    if (!job) return { ok: true, accepted: false };
+    if (job.provider !== "dsh") return { ok: true, accepted: false };
+    return this.finishTranslationJob(jobId, raw);
+  }
+
+  /** 结束一个翻译任务（DSH 插件回报与 DeepSeek 直连共用）：校验目标仍有效，存译文并发事件。 */
+  private finishTranslationJob(jobId: string, raw: Record<string, unknown>): { ok: true; accepted: boolean } {
+    const job = this.translationJobs.get(jobId);
+    if (!job) return { ok: true, accepted: false };
+    clearTimeout(job.timer);
+    this.translationJobs.delete(jobId);
+    this.abortDeepSeekJob(jobId);
+    const message = this.findMessage(job.messageId);
+    const chat = this.findConversation(job.chatId);
+    const targetNow = message && chat ? translationTargetFor(message, chat) : null;
+    if (!message || !chat || targetNow !== job.targetLang) return { ok: true, accepted: false };
+    if (raw.ok !== true) {
+      const error = typeof raw.error === "string" && raw.error.trim() ? raw.error.trim().slice(0, 200) : "翻译失败";
+      this.emitTranslation({ chatId: job.chatId, messageId: job.messageId, status: "error", lang: job.targetLang, error });
+      return { ok: true, accepted: true };
+    }
+    const text = typeof raw.text === "string" ? raw.text.trim().slice(0, 12000) : "";
+    if (!text) {
+      this.emitTranslation({ chatId: job.chatId, messageId: job.messageId, status: "error", lang: job.targetLang, error: "翻译结果为空" });
+      return { ok: true, accepted: true };
+    }
+    const sourceLang = typeof raw.sourceLang === "string" ? raw.sourceLang.trim().slice(0, 16) : "";
+    const row: TranslationRow = {
+      messageId: job.messageId,
+      chatId: job.chatId,
+      lang: job.targetLang,
+      text,
+      sourceLang,
+      createdAt: Date.now(),
+    };
+    this.store.saveTranslation(row);
+    this.emitTranslation({
+      chatId: row.chatId,
+      messageId: row.messageId,
+      status: "ready",
+      lang: row.lang,
+      text: row.text,
+      sourceLang: row.sourceLang,
+      createdAt: row.createdAt,
+    });
+    return { ok: true, accepted: true };
+  }
+
+  /** 测试/诊断用：当前等待结果的翻译任务数（插件桥接 + DeepSeek 直连）。 */
+  get pendingTranslationCount(): number {
+    return this.translationJobs.size;
+  }
+
   search(query: string): WhaleMessage[] {
     if (!query.trim()) return [];
     return this.store.search(query.trim());
@@ -1869,7 +2499,7 @@ export class HostService extends EventEmitter {
   // ---------------- 会话 ----------------
 
   /** 新建会话：群聊已经删掉了，现在只会建 AI 会话。 */
-  async createConversation(title: string, role: string): Promise<ConversationInfo> {
+  async createConversation(title: string, role: string, extra: ConversationExtra = {}): Promise<ConversationInfo> {
     const info: ConversationInfo = {
       id: "ai:" + randomToken(4),
       title: title.trim() || "AI 会话",
@@ -1878,6 +2508,11 @@ export class HostService extends EventEmitter {
       updatedAt: Date.now(),
       members: [],
       announce: "",
+      persona: cleanConversationPersona(extra.persona),
+      language: normalizeConversationLanguage(extra.language),
+      relationship: cleanConversationRelationship(extra.relationship),
+      avatarMediaId: cleanConversationAvatar(extra.avatarMediaId),
+      autoTranslate: extra.autoTranslate !== false,
     };
     this.store.saveConversation(info);
     this.conversations.push(info);
@@ -1890,6 +2525,7 @@ export class HostService extends EventEmitter {
     // 电脑 ↔ 手机这条对话是主对话，默认不允许删；只有 AI 会话能删
     if (!id.startsWith("ai:")) return;
     this.store.deleteConversation(id);
+    this.cancelTranslationJobsForChat(id);
     this.conversations = this.conversations.filter((c) => c.id !== id);
     this.messages = this.messages.filter((m) => m.chatId !== id);
     if (this.activeChatId === id) this.activeChatId = "chat";
@@ -1908,11 +2544,17 @@ export class HostService extends EventEmitter {
       behavior?: Record<string, number>;
       /** 本对话的语音覆盖：传 {} 就是恢复跟随插件配置 */
       voice?: Record<string, unknown>;
+      persona?: string;
+      language?: string;
+      relationship?: string;
+      avatarMediaId?: string;
+      autoTranslate?: boolean;
     },
   ): ConversationInfo | null {
     const index = this.conversations.findIndex((c) => c.id === id);
     if (index < 0) return null;
     const current = this.conversations[index]!;
+    const previousLanguage = normalizeConversationLanguage(current.language);
     const next: ConversationInfo = {
       ...current,
       title: patch.title !== undefined ? patch.title : current.title,
@@ -1921,12 +2563,25 @@ export class HostService extends EventEmitter {
       members: patch.members !== undefined ? patch.members : current.members ?? [],
       behavior: patch.behavior !== undefined ? normalizeConversationBehavior(patch.behavior) : current.behavior,
       voice: patch.voice !== undefined ? normalizeConversationVoice(patch.voice) : current.voice,
+      persona: patch.persona !== undefined ? cleanConversationPersona(patch.persona) : (current.persona ?? ""),
+      language: patch.language !== undefined ? normalizeConversationLanguage(patch.language) : previousLanguage,
+      relationship:
+        patch.relationship !== undefined
+          ? cleanConversationRelationship(patch.relationship)
+          : (current.relationship ?? ""),
+      avatarMediaId:
+        patch.avatarMediaId !== undefined
+          ? cleanConversationAvatar(patch.avatarMediaId)
+          : (current.avatarMediaId ?? ""),
+      autoTranslate:
+        patch.autoTranslate !== undefined ? patch.autoTranslate !== false : current.autoTranslate !== false,
     };
     if (next.behavior && !Object.keys(next.behavior).length) delete next.behavior;
     if (next.voice && !Object.keys(next.voice).length) delete next.voice;
     this.store.saveConversation(next);
     this.conversations[index] = next;
     this.publish("conversations");
+    if (next.language !== previousLanguage) this.cancelTranslationJobsForChat(id);
     return next;
   }
 

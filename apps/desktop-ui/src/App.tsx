@@ -11,6 +11,8 @@ import type {
   ReminderOpenPayload,
   State,
   TaskInfo,
+  TranslationEvent,
+  TranslationState,
   WhaleMessage,
 } from "./types";
 import { Shell, type Tab } from "./components/Shell";
@@ -28,19 +30,28 @@ import Composer from "./components/Composer";
 import { TaskBar } from "./components/TaskBar";
 import { ChatBackground } from "./deco/ChatBackground";
 import { normalizeDecoDoc, type DecoCatalog, type DecorationDoc, type DecoSelection } from "./deco/model";
-import { avatarOwnerOf, avatarUrlOf, cropSquareJpeg } from "./deco/avatar";
+import { avatarUrlOf, conversationAvatarUrl, cropSquareJpeg } from "./deco/avatar";
 import { AvatarPhoto } from "./deco/AvatarPhoto";
 import { PersonaDialog } from "./components/PersonaDialog";
 import { setMotionPref, useReducedMotion } from "./motion";
 import PairingDialog from "./components/PairingDialog";
 import SettingsDialog from "./components/SettingsDialog";
 import ConversationDialog from "./components/ConversationDialog";
+import NewAIConversationDialog from "./components/NewAIConversationDialog";
 import ChatSettingsDialog from "./components/ChatSettingsDialog";
 import { ChatIcon, CheckAllIcon, ChevronLeft, CloseIcon, DownloadIcon, QrIcon, SearchIcon, SettingsIcon, TrashIcon, UserIcon } from "./Icons";
 import { chatToImage, chatToMarkdown } from "./export";
 import { WhaleLogo } from "./Icons";
 import { previewText } from "./format";
 import { ConfirmHost, askConfirm } from "./confirm";
+import {
+  autoTranslateOn,
+  canTranslateMessage,
+  conversationLanguage,
+  isForeignAIConversation,
+  languageName,
+  relationshipLabel,
+} from "./conversation-options";
 
 /** 把命中的关键词包成高亮片段。 */
 function highlight(text: string, query: string): React.ReactNode {
@@ -163,8 +174,7 @@ export default function App() {
   }>({ self: null, peer: null, byUser: {} });
   const [avatars, setAvatars] = useState<Record<string, string>>({});
   const peerUserId = deco.peer?.user_id ?? null;
-  const avatarFor = (item: { kind: ConversationInfo["kind"] }) =>
-    avatarUrlOf(avatarOwnerOf(item, peerUserId), avatars);
+  const avatarFor = (item: ConversationInfo) => conversationAvatarUrl(item, avatars, peerUserId);
   const [decoCatalog, setDecoCatalog] = useState<DecoCatalog | null>(null);
   const [decoSelection, setDecoSelection] = useState<DecoSelection | null>(null);
   const [flyTarget, setFlyTarget] = useState<{ id: string; from: { x: number; y: number } } | null>(null);
@@ -188,10 +198,12 @@ export default function App() {
   /** 右键菜单 */
   const [msgMenu, setMsgMenu] = useState<{ message: WhaleMessage; x: number; y: number } | null>(null);
   const [searchResults, setSearchResults] = useState<WhaleMessage[] | null>(null);
-  const [newTitle, setNewTitle] = useState("");
-  const [newRole, setNewRole] = useState("");
-  /** 新建会话按钮正在等主机返回，防手快连点建出两个 */
-  const [creating, setCreating] = useState(false);
+  /** v1.4 #5：当前会话的译文状态（messageId → pending/ready/error）；切会话/语言变化时重拉 */
+  const [translations, setTranslations] = useState<Record<string, TranslationState>>({});
+  /** 译文代次：切会话/语言变化时 +1，用来丢弃旧语言/旧会话迟到的请求结果与 SSE */
+  const translationEpoch = useRef(0);
+  /** 当前会话语言最新值（SSE 回调里过滤旧 target 的迟到译文事件） */
+  const activeLanguageRef = useRef("zh");
   const [stickerIds, setStickerIds] = useState<Set<string>>(new Set());
   /** 表情包增删后 +1，输入框面板会跟着重拉 */
   const [stickerVersion, setStickerVersion] = useState(0);
@@ -227,6 +239,117 @@ export default function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
+
+  /**
+   * 拉当前会话的有效译文（主机已按当前语言/方向过滤，旧缓存不返回）。
+   * 合并时保留加载期间刚到的 pending，避免 SSE pending 被响应覆盖丢掉；其余以主机为准。
+   */
+  const loadTranslations = useCallback(async (chatId: string) => {
+    const since = Date.now();
+    try {
+      const data = await api.translations(chatId);
+      if (activeRef.current !== chatId) return;
+      setTranslations((current) => {
+        const next: Record<string, TranslationState> = {};
+        for (const record of data.translations ?? []) {
+          if (record.chatId && record.chatId !== chatId) continue;
+          next[record.messageId] = {
+            status: "ready",
+            lang: record.lang,
+            text: record.text,
+            sourceLang: record.sourceLang,
+            createdAt: record.createdAt,
+          };
+        }
+        for (const [messageId, state] of Object.entries(current)) {
+          if (next[messageId]) continue;
+          // 响应回来前刚到的 SSE 结果（pending / 刚完成的 ready）优先保留，避免被旧快照盖掉
+          if (state.status === "pending") next[messageId] = state;
+          else if (state.status === "ready" && state.createdAt && state.createdAt >= since) next[messageId] = state;
+        }
+        return next;
+      });
+    } catch {
+      // 拉不到译文不影响聊天（旧主机没有 /translations 时静默）
+    }
+  }, []);
+
+  /** 消息被删除/编辑、译文作废时，把这些消息的译文从界面移除。 */
+  const dropTranslations = useCallback((messageIds: string[]) => {
+    setTranslations((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const id of messageIds) {
+        if (next[id] !== undefined) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, []);
+
+  /** 右键「翻译 / 重新翻译」：手动请求主机；结果由响应 + SSE translation 共同更新。 */
+  const translateMessage = useCallback(
+    async (message: WhaleMessage, force = false) => {
+      const chatId = message.chatId;
+      const epoch = translationEpoch.current;
+      setTranslations((current) => {
+        const previous = current[message.id];
+        if (previous?.status === "pending") return current;
+        return {
+          ...current,
+          [message.id]: { ...(previous ?? {}), status: "pending", error: undefined },
+        };
+      });
+      try {
+        const result = await api.translateMessage(message.id, force);
+        // 等响应期间切了会话或改了语言：旧 target 的结果直接丢弃
+        if (activeRef.current !== chatId || translationEpoch.current !== epoch) return;
+        if (result.skipped) {
+          // 已是中文/纯符号等无需翻译：撤掉刚挂上的 pending，不留一个永远转圈的块
+          setTranslations((current) => {
+            const previous = current[message.id];
+            if (!previous || previous.status !== "pending") return current;
+            const next = { ...current };
+            if (previous.text) next[message.id] = { ...previous, status: "ready", error: undefined };
+            else delete next[message.id];
+            return next;
+          });
+          showToast("这条消息不需要翻译");
+          return;
+        }
+        if (result.translation) {
+          const record = result.translation;
+          setTranslations((current) => ({
+            ...current,
+            [message.id]: {
+              status: "ready",
+              lang: record.lang,
+              text: record.text,
+              sourceLang: record.sourceLang,
+              createdAt: record.createdAt,
+            },
+          }));
+        } else if (result.pending) {
+          setTranslations((current) => ({
+            ...current,
+            [message.id]: { ...(current[message.id] ?? {}), status: "pending", error: undefined },
+          }));
+        }
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : "翻译失败";
+        if (activeRef.current === chatId && translationEpoch.current === epoch) {
+          setTranslations((current) => ({
+            ...current,
+            [message.id]: { ...(current[message.id] ?? {}), status: "error", error: detail },
+          }));
+        }
+        showToast(detail || "翻译失败");
+      }
+    },
+    [showToast],
+  );
 
   /** 合并刷新：日历/日记事件与本地写操作在 120ms 内只触发一次重新拉取 */
   const bumpRefresh = useCallback((delay = 120) => {
@@ -382,6 +505,7 @@ export default function App() {
       if (dateParam && isValidDateStr(dateParam)) setCalendarDate(dateParam);
     }
     if (shot === "convsettings") setPersonaFor("ai:default");
+    if (shot === "new") setDialog("new");
     if (shot === "persona") setPersonaOpen(true);
     if (shot === "select") setSelecting(true);
     if (shot === "ai") { setTab("settings"); setShotTab("ai"); }
@@ -514,6 +638,7 @@ export default function App() {
         case "message-delete": {
           const payload = data as unknown as { id: string };
           setMessages((current) => current.filter((item) => item.id !== payload.id));
+          dropTranslations([payload.id]);
           setLatest((current) => {
             // 删掉的正好是预览那条：先把预览摘掉，稍后整份状态会重新拉一次
             const stale = Object.keys(current).find((key) => current[key]?.id === payload.id);
@@ -532,6 +657,34 @@ export default function App() {
           const edited = data as unknown as WhaleMessage;
           setMessages((current) => current.map((item) => (item.id === edited.id ? edited : item)));
           setLatest((current) => (current[edited.chatId]?.id === edited.id ? { ...current, [edited.chatId]: edited } : current));
+          // 编辑会清掉旧译文（主机随后发 removed，可能按新文本重新自动翻）；这里按主机有效译文对齐一次
+          if (edited.chatId === activeRef.current) void loadTranslations(edited.chatId);
+          break;
+        }
+        case "translation": {
+          // v1.4 #5：只处理当前打开的会话；切走期间完成的译文由 GET /translations 补回
+          const event = data as unknown as TranslationEvent;
+          if (!event || !event.messageId || !event.chatId || event.chatId !== activeRef.current) break;
+          // 旧语言 target 的迟到事件（如改语言前还在排队的 ja 译文）直接丢弃
+          if (event.lang && event.lang !== "zh" && event.lang !== activeLanguageRef.current) break;
+          setTranslations((current) => {
+            const previous = current[event.messageId];
+            if (event.status === "removed") {
+              if (!previous) return current;
+              const next = { ...current };
+              delete next[event.messageId];
+              return next;
+            }
+            const nextState: TranslationState = {
+              status: event.status,
+              lang: event.lang ?? previous?.lang,
+              text: event.status === "ready" ? (event.text ?? previous?.text) : previous?.text,
+              sourceLang: event.sourceLang ?? previous?.sourceLang,
+              error: event.status === "error" ? (event.error ?? previous?.error ?? "翻译失败") : undefined,
+              createdAt: event.createdAt ?? previous?.createdAt,
+            };
+            return { ...current, [event.messageId]: nextState };
+          });
           break;
         }
         case "conversations":
@@ -540,6 +693,12 @@ export default function App() {
         case "status":
           setHealth(data as unknown as Health);
           break;
+        case "prefs": {
+          // 主机保存设置后广播（不含 DeepSeek 密钥）：手机端改了翻译来源时桌面也立即同步
+          const next = (data as { prefs?: Prefs } | undefined)?.prefs;
+          if (next) setPrefs(next);
+          break;
+        }
         case "peer": {
           const payload = data as unknown as { peer: Health["peer"]; phoneOnline: boolean };
           setHealth((current) =>
@@ -616,7 +775,7 @@ export default function App() {
           break;
       }
     });
-  }, [ready, showToast]);
+  }, [ready, showToast, loadTranslations, dropTranslations]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -649,6 +808,17 @@ export default function App() {
     () => conversations.find((item) => item.id === active) ?? null,
     [conversations, active],
   );
+
+  /** 当前会话的对方语言（旧会话/空 = 中文）；仅作依赖用，语言变化时重新拉译文 */
+  const activeLanguage = conversationLanguage(conversation);
+  activeLanguageRef.current = activeLanguage;
+  useEffect(() => {
+    if (!ready) return;
+    // 切会话或会话语言变化：先清掉上一份译文，再按主机当前有效的译文重拉（旧语言缓存不显示）
+    translationEpoch.current += 1;
+    setTranslations({});
+    void loadTranslations(active);
+  }, [ready, active, activeLanguage, loadTranslations]);
 
   const selectChat = async (id: string) => {
     if (id === activeRef.current) return;
@@ -710,6 +880,7 @@ export default function App() {
     try {
       const result = await api.batchDelete(ids);
       setMessages((current) => current.filter((item) => !selectedIds.has(item.id)));
+      dropTranslations(ids);
       setSelectedIds(new Set());
       setSelecting(false);
       api.state().then(applySnapshot).catch(() => undefined);
@@ -751,6 +922,7 @@ export default function App() {
     try {
       await api.deleteMessage(id);
       setMessages((current) => current.filter((item) => item.id !== id));
+      dropTranslations([id]);
       api.state().then(applySnapshot).catch(() => undefined);
       showUndoBar([id], "已删除这条消息");
     } catch (cause) {
@@ -780,6 +952,13 @@ export default function App() {
     : health?.phoneOnline
       ? (health.peer ?? "手机") + " · 已连接"
       : "手机未连接";
+  const relationship = relationshipLabel(conversation);
+  /** 非中文 AI 对话：才显示语言/翻译标记与右键翻译 */
+  const foreignAI = isForeignAIConversation(conversation);
+  const autoTranslate = autoTranslateOn(conversation);
+  const menuCanTranslate = msgMenu ? canTranslateMessage(conversation, msgMenu.message) : false;
+  const menuTranslation = msgMenu ? translations[msgMenu.message.id] : undefined;
+  const headerAvatarUrl = conversationAvatarUrl(conversation, avatars, peerUserId) ?? "";
 
   const unreadTotal = Object.values(unreadByChat).reduce((sum, value) => sum + value, 0);
 
@@ -862,18 +1041,40 @@ export default function App() {
           <div className="chat-surface">
             <ChatBackground doc={deco.self?.chat_background ?? null} />
             <header className="chat-header">
+              {/* key 跟 URL 走：AvatarPhoto 在 url 从空变有、又命中缓存时不会重置 broken 状态，换 key 强制重挂载 */}
               <AvatarPhoto
-                url={avatarUrlOf(isAI ? "dsh" : peerUserId, avatars) ?? ""}
+                key={headerAvatarUrl || "chat-header-fallback"}
+                url={headerAvatarUrl}
                 className="avatar avatar-photo"
                 style={{ width: 40, height: 40 }}
                 fallback={
                   <div className={"avatar" + (isAI ? " ai" : "")}>{isAI ? <WhaleLogo size={20} /> : <ChatIcon size={18} />}</div>
                 }
               />
-              <div>
-                <div className="chat-title">{conversation?.title ?? "聊天"}</div>
+              <div className="chat-head-main">
+                <div className="chat-title">
+                  <span className="chat-title-name">{conversation?.title ?? "聊天"}</span>
+                  {relationship ? (
+                    <span className="rel-tag" title={"关系：" + relationship}>
+                      {relationship}
+                    </span>
+                  ) : null}
+                  {isAI && <span className="conv-tag">AI</span>}
+                </div>
                 <div className="chat-sub">
                   <span>{subtitle}</span>
+                  {foreignAI && (
+                    <span
+                      className="pill lang"
+                      title={
+                        "对方使用语言：" +
+                        languageName(activeLanguage) +
+                        (autoTranslate ? "；新消息自动翻译" : "；已关闭自动翻译（可右键手动翻译）")
+                      }
+                    >
+                      {languageName(activeLanguage)} · {autoTranslate ? "自动翻译" : "手动翻译"}
+                    </span>
+                  )}
                   {isAI && (
                     <span
                       className={
@@ -936,7 +1137,7 @@ export default function App() {
                 {conversation && (
                   <button
                     className="icon-btn"
-                    title={isAI ? "本对话设置（人设 / 拟人 / 音色）" : "聊天设置"}
+                    title={isAI ? "本对话设置（人格 / 关系 / 语言 / 头像 / 拟人 / 音色）" : "聊天设置"}
                     onClick={() => {
                       if (isAI) setPersonaFor(conversation.id);
                       else setChatSettingsFor(conversation.id);
@@ -1011,6 +1212,9 @@ export default function App() {
               chatId={active}
               deco={deco}
               avatars={avatars}
+              conversation={conversation}
+              translations={translations}
+              onTranslate={(item, force) => void translateMessage(item, force)}
               dark={(prefs.theme as string) !== "light"}
               flyId={flyTarget?.id ?? null}
               flyFrom={flyTarget?.from ?? null}
@@ -1109,11 +1313,15 @@ export default function App() {
               const target = conversations.find((item) => item.id === contactId);
               if (!target) return <div className="empty-hint">从左侧选择一位联系人</div>;
               const whaleId = "whale_" + target.id.replace(/[^a-z0-9]/gi, "").slice(0, 6);
+              const targetRelationship = relationshipLabel(target);
+              const targetForeignAI = isForeignAIConversation(target);
+              const targetAvatarUrl = avatarFor(target) ?? "";
               return (
                 <>
                   <div className="profile-head">
                     <AvatarPhoto
-                      url={avatarFor(target) ?? ""}
+                      key={targetAvatarUrl || "contact-fallback"}
+                      url={targetAvatarUrl}
                       className="avatar big avatar-photo"
                       fallback={
                         <div className={"avatar big" + (target.kind === "ai" ? " ai" : "")}>
@@ -1123,7 +1331,12 @@ export default function App() {
                     />
                     <div>
                       <div className="profile-name">
-                        {target.title}
+                        <span className="profile-name-text">{target.title}</span>
+                        {targetRelationship ? (
+                          <span className="rel-tag" title={"关系：" + targetRelationship}>
+                            {targetRelationship}
+                          </span>
+                        ) : null}
                         {target.kind === "ai" && <span className="conv-tag">AI</span>}
                       </div>
                       <div className="profile-sub">鲸聊号：{whaleId}</div>
@@ -1145,6 +1358,14 @@ export default function App() {
                     <div><span>备注名</span><strong>{target.title}</strong></div>
                     <div><span>来源</span><strong>局域网直连</strong></div>
                     <div><span>类型</span><strong>{target.kind === "ai" ? "AI 会话" : "本机"}</strong></div>
+                    {targetForeignAI && (
+                      <div>
+                        <span>对方语言</span>
+                        <strong>
+                          {languageName(conversationLanguage(target))} · {autoTranslateOn(target) ? "自动翻译" : "手动翻译"}
+                        </strong>
+                      </div>
+                    )}
                   </div>
                 </>
               );
@@ -1384,63 +1605,18 @@ export default function App() {
       )}
 
       {dialog === "new" && (
-        <div className="backdrop" onClick={() => setDialog(null)}>
-          <div className="dialog" onClick={(event) => event.stopPropagation()}>
-            <div className="dialog-head">
-              <div className="dialog-title">新建会话</div>
-              <button className="icon-btn" style={{ marginLeft: "auto" }} onClick={() => setDialog(null)}>
-                <CloseIcon size={16} />
-              </button>
-            </div>
-            <div className="dialog-body">
-              <div className="field">
-                <label>名字</label>
-                <input
-                  value={newTitle}
-                  onChange={(event) => setNewTitle(event.target.value)}
-                  placeholder="比如：女朋友"
-                  autoFocus
-                />
-              </div>
-              <div className="field">
-                <label>她是谁 / 怎么说话（人设，任务分配靠这个）</label>
-                <textarea
-                  value={newRole}
-                  onChange={(event) => setNewRole(event.target.value)}
-                  placeholder="比如：三句话以内，口语，别像客服"
-                />
-              </div>
-              <div className="hint" style={{ textAlign: "left", lineHeight: 1.7 }}>
-                群聊已经去掉了；和电脑、手机聊天直接用左边那条「聊天」。
-              </div>
-            </div>
-            <div className="dialog-foot">
-              <button className="btn" onClick={() => setDialog(null)}>取消</button>
-              <button
-                className="btn primary"
-                disabled={creating}
-                onClick={async () => {
-                  // 点一次只建一个：创建中把按钮锁住，等主机广播回来再进会话
-                  if (creating) return;
-                  setCreating(true);
-                  try {
-                    const result = await api.createConversation(newTitle.trim() || "AI 会话", newRole.trim());
-                    setNewTitle("");
-                    setNewRole("");
-                    setDialog(null);
-                    await selectChat(result.conversation.id);
-                  } catch (cause) {
-                    showToast(cause instanceof Error ? cause.message : "创建失败");
-                  } finally {
-                    setCreating(false);
-                  }
-                }}
-              >
-                {creating ? "创建中…" : "创建"}
-              </button>
-            </div>
-          </div>
-        </div>
+        <NewAIConversationDialog
+          onClose={() => setDialog(null)}
+          onCreated={async (next) => {
+            // 先关弹窗并把新会话并入列表（SSE 广播可能还没到），再切过去加载聊天记录
+            setDialog(null);
+            setConversations((current) =>
+              current.some((item) => item.id === next.id) ? current : [...current, next],
+            );
+            await selectChat(next.id);
+          }}
+          onToast={showToast}
+        />
       )}
 
       {searchResults !== null && (
@@ -1543,6 +1719,23 @@ export default function App() {
             >
               引用回复
             </button>
+            {menuCanTranslate && (
+              <button
+                disabled={menuTranslation?.status === "pending"}
+                onClick={() => {
+                  const target = msgMenu.message;
+                  const force = menuTranslation?.status === "ready" || menuTranslation?.status === "error";
+                  setMsgMenu(null);
+                  void translateMessage(target, force);
+                }}
+              >
+                {menuTranslation?.status === "pending"
+                  ? "翻译中…"
+                  : menuTranslation?.status === "ready" || menuTranslation?.status === "error"
+                    ? "重新翻译"
+                    : "翻译"}
+              </button>
+            )}
             {msgMenu.message.sender === "pc" && (msgMenu.message.payload?.text ?? "") !== "" && (
               <button
                 onClick={() => {
@@ -1610,6 +1803,10 @@ export default function App() {
                   try {
                     const result = await api.editMessage(editTarget.id, body);
                     setMessages((current) => current.map((item) => (item.id === result.message.id ? result.message : item)));
+                    // 编辑后旧译文作废（主机清缓存并发 removed；若开着自动翻译会按新文本重新排队）
+                    if (result.message.chatId === activeRef.current) {
+                      void loadTranslations(result.message.chatId);
+                    }
                     setEditTarget(null);
                     showToast("已修改");
                   } catch (error) {

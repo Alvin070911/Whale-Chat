@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type DiaryEntry } from "../api";
-import type { CalendarItem } from "../types";
+import type { CalendarDayInfo, CalendarItem } from "../types";
 import {
   KIND_LABEL,
   WEEKDAYS,
   addDaysStr,
   buildMonthCells,
+  dayInfoSummary,
   daysInMonth,
   formatDateCN,
+  holidayBadge,
   isOverdueItem,
   monthLabel,
   monthOf,
+  primaryFestival,
   shiftMonth,
   shortDayLabel,
   sortCalendarItems,
@@ -37,6 +40,7 @@ export default function CalendarSide({
   const [view, setView] = useState(() => monthOf(selectedDate));
   const [items, setItems] = useState<CalendarItem[]>([]);
   const [undated, setUndated] = useState<CalendarItem[]>([]);
+  const [days, setDays] = useState<CalendarDayInfo[]>([]);
   const [diaries, setDiaries] = useState<DiaryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
@@ -78,6 +82,7 @@ export default function CalendarSide({
         const undatedById = new Map<string, CalendarItem>();
         for (const item of [...monthData.undated, ...nearData.undated]) undatedById.set(item.id, item);
         setUndated([...undatedById.values()]);
+        setDays(monthData.days ?? []);
         setDiaries(diaryList);
         setLoadedOnce(true);
       })
@@ -112,6 +117,13 @@ export default function CalendarSide({
   };
 
   const diaryDates = useMemo(() => new Set(diaries.map((entry) => entry.date)), [diaries]);
+  const dayInfoByDate = useMemo(() => {
+    const map = new Map<string, CalendarDayInfo>();
+    for (const day of days) {
+      if (day && typeof day.date === "string") map.set(day.date, day);
+    }
+    return map;
+  }, [days]);
   const kindsByDate = useMemo(() => {
     const map = new Map<string, Set<CalendarItem["kind"]>>();
     for (const item of items) {
@@ -187,6 +199,10 @@ export default function CalendarSide({
       <div className="cal-grid cal-days" role="grid" aria-label={monthLabel(view.year, view.month) + " 月历"}>
         {cells.map((cell) => {
           const kinds = kindsByDate.get(cell.date);
+          const dayInfo = dayInfoByDate.get(cell.date);
+          const primary = primaryFestival(dayInfo);
+          const primaryCharCount = primary ? Array.from(primary.name).length : 0;
+          const badge = holidayBadge(dayInfo);
           const dots: string[] = [];
           if (diaryDates.has(cell.date)) dots.push("diary");
           if (kinds?.has("event")) dots.push("event");
@@ -196,16 +212,34 @@ export default function CalendarSide({
           if (!cell.inMonth) classes.push("other");
           if (cell.date === today) classes.push("today");
           if (cell.date === selectedDate) classes.push("selected");
+          if (primary) classes.push("has-festival");
+          if (badge) classes.push("has-holiday");
+          const dotsTitle = dots.length
+            ? dots.map((d) => ({ diary: "日记", event: "日程", task: "任务", reminder: "提醒" } as Record<string, string>)[d]).join("/")
+            : "";
+          const daySummary = dayInfoSummary(dayInfo);
+          const titleParts = [formatDateCN(cell.date)];
+          if (daySummary) titleParts.push(daySummary);
+          if (dotsTitle) titleParts.push(dotsTitle);
           return (
             <button
               key={cell.date}
               type="button"
               className={classes.join(" ")}
               onClick={() => chooseDate(cell.date)}
-              title={formatDateCN(cell.date) + (dots.length ? " · " + dots.map((d) => ({ diary: "日记", event: "日程", task: "任务", reminder: "提醒" } as Record<string, string>)[d]).join("/") : "")}
+              title={titleParts.join(" · ")}
               aria-pressed={cell.date === selectedDate}
             >
+              {badge && <span className={"cal-cell-holiday " + badge.kind} aria-hidden="true">{badge.label}</span>}
               <span className="cal-cell-num">{Number(cell.date.slice(8, 10))}</span>
+              {primary && (
+                <span
+                  className={"cal-cell-festival kind-" + primary.kind + (primaryCharCount > 3 ? " is-long" : "")}
+                  aria-hidden="true"
+                >
+                  {primary.name}
+                </span>
+              )}
               <span className="cal-dots">
                 {dots.slice(0, 3).map((dot) => (
                   <i key={dot} className={"cal-dot " + dot} />
@@ -297,7 +331,7 @@ export default function CalendarSide({
 
       <div className="cal-side-foot">
         <CalendarIcon size={13} />
-        <span>日记并入日历了：点日期看当天安排和日记</span>
+        <span>日记并入日历了：点日期看当天安排、节日和日记</span>
       </div>
     </div>
   );

@@ -25,7 +25,16 @@ const samples: WireFrame[] = [
     conversations: [
       { id: "chat", title: "聊天", kind: "chat", role: "", updatedAt: 0 },
       { id: "ai:default", title: "大肥鱼", kind: "ai", role: "鲸鱼", updatedAt: 5 },
+      {
+        id: "ai:luna", title: "小满", kind: "ai", role: "", updatedAt: 6,
+        persona: "# 人格卡 · 小满", language: "ja", relationship: "同学",
+        avatarMediaId: "abc123", autoTranslate: false,
+      },
     ],
+  },
+  {
+    type: "translation", chatId: "ai:luna", messageId: "m1", status: "ready",
+    lang: "zh", text: "辛苦啦", sourceLang: "ja", createdAt: 42,
   },
   { type: "call", callId: "c1", signal: "offer", media: "video", sdp: "v=0" },
   { type: "calendar", op: "get", payload: { from: "2026-12-01", to: "2026-12-31" } },
@@ -87,5 +96,28 @@ describe("控制帧", () => {
     expect(() =>
       frameFromJson({ v: 1, type: "calendar", body: { op: "state", payload: [] } }),
     ).toThrow();
+  });
+
+  it("会话新字段在 conversations 帧里不丢", () => {
+    const json = frameToJson({
+      type: "conversations",
+      conversations: [{
+        id: "ai:x", title: "x", kind: "ai", role: "", updatedAt: 1,
+        persona: "你是小满", language: "ja", relationship: "朋友", avatarMediaId: "m1", autoTranslate: false,
+      }],
+    });
+    const body = json["body"] as Record<string, unknown>;
+    const conv = (body["conversations"] as Record<string, unknown>[])[0]!;
+    expect(conv["persona"]).toBe("你是小满");
+    expect(conv["language"]).toBe("ja");
+    expect(conv["relationship"]).toBe("朋友");
+    expect(conv["avatarMediaId"]).toBe("m1");
+    expect(conv["autoTranslate"]).toBe(false);
+    const decoded = frameFromJson({ v: 1, type: "conversations", body });
+    expect(decoded.type).toBe("conversations");
+    if (decoded.type === "conversations") {
+      expect(decoded.conversations[0]?.persona).toBe("你是小满");
+      expect(decoded.conversations[0]?.autoTranslate).toBe(false);
+    }
   });
 });

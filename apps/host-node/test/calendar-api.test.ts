@@ -158,7 +158,8 @@ describe("REST /calendar", () => {
 
     const list = await call("GET", "/calendar", undefined, false);
     expect(list.status).toBe(200);
-    expect(Object.keys(list.body).sort()).toEqual(["items", "undated"]);
+    expect(Object.keys(list.body).sort()).toEqual(["days", "items", "undated"]);
+    expect(Array.isArray(list.body.days)).toBe(true);
     expect(list.body.items).toEqual([]);
     expect(list.body.undated).toEqual([]);
   });

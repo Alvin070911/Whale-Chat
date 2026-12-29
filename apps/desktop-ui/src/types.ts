@@ -80,6 +80,92 @@ export interface ConversationInfo {
   behavior?: Record<string, number>;
   /** 本对话独立的音色（缺省跟随全局/插件配置） */
   voice?: { mode?: "rvc" | "gpt"; id?: string; coverId?: string };
+  /** 本对话的完整人格 Markdown（空 = 跟随全局人格） */
+  persona?: string;
+  /** 对方使用语言代码：zh/ja/en/ko/fr/de/es/ru；空 = 中文 */
+  language?: string;
+  /** 关系标签：显示在名字右侧、AI 蓝牌左侧 */
+  relationship?: string;
+  /** 本对话对方头像 mediaId（空 = 沿用全局大肥鱼头像） */
+  avatarMediaId?: string;
+  /** 自动翻译（默认 true；仅非中文 AI 对话生效） */
+  autoTranslate?: boolean;
+}
+
+/** 主机下发的译文记录。 */
+export interface TranslationRecord {
+  messageId: string;
+  chatId: string;
+  /** 译文的目标语言 */
+  lang: string;
+  text: string;
+  sourceLang?: string;
+  createdAt: number;
+}
+
+/** SSE `translation` 事件 / WS translation 帧。 */
+export interface TranslationEvent {
+  chatId: string;
+  messageId: string;
+  status: "pending" | "ready" | "error" | "removed";
+  lang?: string;
+  text?: string;
+  sourceLang?: string;
+  error?: string;
+  createdAt?: number;
+}
+
+/** 桌面端当前会话的译文显示状态（由 GET /translations 与 SSE translation 合并得到）。 */
+export interface TranslationState {
+  status: "pending" | "ready" | "error";
+  lang?: string;
+  text?: string;
+  sourceLang?: string;
+  error?: string;
+  createdAt?: number;
+}
+
+// ---------- 人格选择题 ----------
+
+export type PersonaQuizMode = "simple" | "detailed";
+
+export interface PersonaQuizOption {
+  id: string;
+  label: string;
+}
+
+export interface PersonaQuizQuestion {
+  id: string;
+  title: string;
+  hint?: string;
+  mode: "both" | "detailed";
+  multi?: boolean;
+  maxSelect?: number;
+  options: PersonaQuizOption[];
+  allowCustom?: boolean;
+  customPlaceholder?: string;
+}
+
+export interface PersonaQuizMeta {
+  version: number;
+  title: string;
+  intro: string;
+  modes: { id: PersonaQuizMode; label: string; description: string; count: number }[];
+  questions: PersonaQuizQuestion[];
+  relationshipPresets?: string[];
+}
+
+export interface PersonaQuizAnswer {
+  selected: string[];
+  custom?: string;
+}
+
+export interface PersonaQuizResult {
+  ok: boolean;
+  markdown: string;
+  filename: string;
+  name: string;
+  relationship: string;
 }
 
 export interface Health {
@@ -140,6 +226,22 @@ export interface Prefs {
   calendarMorningEnabled?: boolean;
   /** 日历：早报时间 HH:mm（默认 08:00） */
   calendarMorningTime?: string;
+  /** 日历：节日/节气当天发祝福（独立于早报开关，默认开） */
+  calendarFestivalGreetings?: boolean;
+  /** 翻译来源：dsh=插件桥接 DSH（默认）；deepseek=主机直连 DeepSeek API */
+  translationProvider?: "dsh" | "deepseek";
+  /**
+   * DeepSeek 翻译配置：读取时只拿到脱敏状态（hasKey/keyHint/baseUrl/model）；
+   * 保存时通过 apiKey 写入/更新、clearKey 清除；密钥不会从主机回传。
+   */
+  translationDeepseek?: {
+    hasKey?: boolean;
+    keyHint?: string;
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    clearKey?: boolean;
+  };
   /** 聊天：网址自动抓取成微信风链接卡片（默认开；关闭后新消息不抓取、按普通文字发送） */
   linkCards?: boolean;
   [key: string]: unknown;
@@ -251,6 +353,27 @@ export interface CalendarItem {
   author: CalendarAuthor;
   createdAt: number;
   updatedAt: number;
+}
+
+/** 节日/节气的类型，用于展示优先级与样式。 */
+export type CalendarFestivalKind = "statutory" | "traditional" | "solarTerm" | "gregorian";
+
+export interface CalendarDayInfo {
+  date: string;
+  /** 法定节假日放假 / 调休上班 */
+  holiday?: "rest" | "work";
+  /** 官方假期名（如 春节；调休上班日也带） */
+  holidayName?: string;
+  /** 按展示优先级排序、已去重 */
+  festivals: { name: string; kind: CalendarFestivalKind }[];
+}
+
+/** 节假日数据状态（设置页展示）。 */
+export interface HolidayInfo {
+  updatedAt: number;
+  years: number[];
+  sources: string[];
+  lastError?: string;
 }
 
 /** 新建条目入参 */

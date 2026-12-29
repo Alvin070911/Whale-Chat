@@ -23,6 +23,21 @@ export function avatarUrlOf(owner: string | null, avatars: Record<string, string
   return media ? mediaUrl(media) : null;
 }
 
+/**
+ * v1.4 一个会话该显示的头像：本对话自己设了头像（avatarMediaId）就优先用它，
+ * 否则退回全局（AI 会话 → 大肥鱼 dsh；单聊 → 对端设备；群聊 → 无头像）。
+ */
+export function conversationAvatarUrl(
+  item: (Pick<ConversationInfo, "kind"> & { avatarMediaId?: string }) | null | undefined,
+  avatars: Record<string, string>,
+  peerUserId?: string | null,
+): string | null {
+  const custom = item?.avatarMediaId?.trim();
+  if (custom) return mediaUrl(custom);
+  if (!item) return null;
+  return avatarUrlOf(avatarOwnerOf(item, peerUserId), avatars);
+}
+
 /** 居中裁成正方形并缩到 size，输出 JPEG 字节（头像统一走这里）。 */
 export async function cropSquareJpeg(raw: Uint8Array, size = 256): Promise<Uint8Array> {
   const bitmap = await createImageBitmap(new Blob([raw as unknown as BlobPart]));

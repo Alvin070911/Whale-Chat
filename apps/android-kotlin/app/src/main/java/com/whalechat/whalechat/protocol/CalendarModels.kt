@@ -9,6 +9,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.time.LocalDate
 
 /**
  * 日历 / 任务 / 提醒的数据模型（与主机 CalendarItem、DiaryRow 字段一一对应）。
@@ -166,6 +167,121 @@ data class CalendarDiary(
     }
 }
 
+/** 节日/节气的类型（与主机 CalendarFestivalKind 一致）。 */
+const val CALENDAR_FESTIVAL_STATUTORY = "statutory"
+const val CALENDAR_FESTIVAL_TRADITIONAL = "traditional"
+const val CALENDAR_FESTIVAL_SOLAR_TERM = "solarTerm"
+const val CALENDAR_FESTIVAL_GREGORIAN = "gregorian"
+
+/** 法定节假日放假 / 调休上班。 */
+const val CALENDAR_HOLIDAY_REST = "rest"
+const val CALENDAR_HOLIDAY_WORK = "work"
+
+/** 展示优先级：法定节日 > 传统节日 > 24 节气 > 常见公历节日（数值越小越优先）。 */
+fun festivalKindPriority(kind: String?): Int = when (kind) {
+    CALENDAR_FESTIVAL_STATUTORY -> 0
+    CALENDAR_FESTIVAL_TRADITIONAL -> 1
+    CALENDAR_FESTIVAL_SOLAR_TERM -> 2
+    CALENDAR_FESTIVAL_GREGORIAN -> 3
+    else -> 4
+}
+
+/** 未知/缺省的节日类型回退为公历节日：旧/坏数据也能展示，且不会抢法定/传统/节气的优先级。 */
+fun normalizeFestivalKind(kind: String?): String = when (kind?.trim()) {
+    CALENDAR_FESTIVAL_STATUTORY -> CALENDAR_FESTIVAL_STATUTORY
+    CALENDAR_FESTIVAL_TRADITIONAL -> CALENDAR_FESTIVAL_TRADITIONAL
+    CALENDAR_FESTIVAL_SOLAR_TERM -> CALENDAR_FESTIVAL_SOLAR_TERM
+    CALENDAR_FESTIVAL_GREGORIAN -> CALENDAR_FESTIVAL_GREGORIAN
+    else -> CALENDAR_FESTIVAL_GREGORIAN
+}
+
+/** 休班值归一化：只认 rest / work，其它（含 null、空串、未知值）一律当作没有休班信息。 */
+fun normalizeHoliday(holiday: String?): String? = when (holiday?.trim()) {
+    CALENDAR_HOLIDAY_REST -> CALENDAR_HOLIDAY_REST
+    CALENDAR_HOLIDAY_WORK -> CALENDAR_HOLIDAY_WORK
+    else -> null
+}
+
+/**
+ * 按展示优先级稳定排序并按名称去重（同名保留优先级更高者）。
+ * 主机已排序去重；客户端解析时再做一遍，旧数据/异常顺序也能正确展示主标签。
+ */
+fun sortCalendarFestivals(festivals: List<CalendarFestival>): List<CalendarFestival> {
+    val seen = HashSet<String>()
+    return festivals
+        .filter { it.name.isNotBlank() }
+        .sortedBy { festivalKindPriority(it.kind) }
+        .filter { seen.add(it.name) }
+}
+
+/** 一个节日/节气：名称 + 类型（statutory / traditional / solarTerm / gregorian）。 */
+data class CalendarFestival(
+    val name: String,
+    val kind: String = CALENDAR_FESTIVAL_GREGORIAN,
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("name", JsonPrimitive(name))
+        put("kind", JsonPrimitive(kind))
+    }
+
+    companion object {
+        fun fromJson(obj: JsonObject?): CalendarFestival? {
+            if (obj == null) return null
+            val name = obj.calString("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return CalendarFestival(name = name, kind = normalizeFestivalKind(obj.calString("kind")))
+        }
+
+        fun listFromJson(array: JsonArray?): List<CalendarFestival> =
+            sortCalendarFestivals(array?.mapNotNull { fromJson(it as? JsonObject) } ?: emptyList())
+    }
+}
+
+/**
+ * 某一天的节日/节气/休班信息（主机 CalendarDayInfo，按日期升序）。
+ * holiday: rest=法定放假 / work=调休上班；holidayName 官方假期名（调休上班日也带）；
+ * festivals 已按展示优先级排序并去重。缺字段/坏数据安全降级，不抛异常。
+ */
+data class CalendarDayInfo(
+    val date: String,
+    val holiday: String? = null,
+    val holidayName: String? = null,
+    val festivals: List<CalendarFestival> = emptyList(),
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("date", JsonPrimitive(date))
+        put("holiday", holiday.toJsonValue())
+        put("holidayName", holidayName.toJsonValue())
+        put("festivals", JsonArray(festivals.map { it.toJson() }))
+    }
+
+    companion object {
+        private val DATE_RE = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+        private fun isDateStr(value: String): Boolean {
+            if (!DATE_RE.matches(value)) return false
+            return runCatching { LocalDate.parse(value) }.isSuccess
+        }
+
+        fun fromJson(obj: JsonObject?): CalendarDayInfo? {
+            if (obj == null) return null
+            val date = obj.calString("date")?.trim() ?: return null
+            if (!isDateStr(date)) return null
+            return CalendarDayInfo(
+                date = date,
+                holiday = normalizeHoliday(obj.calString("holiday")),
+                holidayName = obj.calString("holidayName")?.trim()?.takeIf { it.isNotEmpty() },
+                festivals = CalendarFestival.listFromJson(obj["festivals"] as? JsonArray),
+            )
+        }
+
+        /** 数组里坏条目跳过；结果按日期升序并按日期去重（保留先出现的）。 */
+        fun listFromJson(array: JsonArray?): List<CalendarDayInfo> {
+            val parsed = array?.mapNotNull { fromJson(it as? JsonObject) } ?: emptyList()
+            return parsed.sortedBy { it.date }.distinctBy { it.date }
+        }
+    }
+}
+
 /** 主机 calendar.state 的一整份快照：区间内条目 + 无日期待办 + 该区间只读日记。 */
 data class CalendarState(
     val from: String,
@@ -173,6 +289,8 @@ data class CalendarState(
     val items: List<CalendarItem> = emptyList(),
     val undated: List<CalendarItem> = emptyList(),
     val diaries: List<CalendarDiary> = emptyList(),
+    /** 区间内每天的节日/节气/休班（旧缓存/旧主机没有该字段 → 空列表）。 */
+    val days: List<CalendarDayInfo> = emptyList(),
 ) {
     fun toJson(): JsonObject = buildJsonObject {
         put("from", JsonPrimitive(from))
@@ -180,6 +298,7 @@ data class CalendarState(
         put("items", JsonArray(items.map { it.toJson() }))
         put("undated", JsonArray(undated.map { it.toJson() }))
         put("diaries", JsonArray(diaries.map { it.toJson() }))
+        put("days", JsonArray(days.map { it.toJson() }))
     }
 
     companion object {
@@ -193,6 +312,7 @@ data class CalendarState(
                 items = CalendarItem.listFromJson(obj["items"] as? JsonArray),
                 undated = CalendarItem.listFromJson(obj["undated"] as? JsonArray),
                 diaries = CalendarDiary.listFromJson(obj["diaries"] as? JsonArray),
+                days = CalendarDayInfo.listFromJson(obj["days"] as? JsonArray),
             )
         }
     }

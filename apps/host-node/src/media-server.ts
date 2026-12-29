@@ -3,6 +3,13 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
+import {
+  PERSONA_REFERENCE_DOWNLOAD_NAME,
+  PersonaQuizError,
+  generatePersonaFromQuiz,
+  personaQuizMeta,
+  readPersonaReference,
+} from "./persona-quiz.js";
 
 export interface MediaOptions {
   store: MessageStore;
@@ -19,6 +26,11 @@ export interface MediaOptions {
   removeSticker?: (id: string) => void;
   getPersona?: () => string;
   setPersona?: (markdown: string) => void;
+  /** v1.4：翻译查询与手动翻译（手机经 47801 触发；结果另走 WS translation 帧）。 */
+  translations?: (chatId?: string) => unknown[];
+  translate?: (messageId: unknown, options?: { force?: boolean }) => unknown;
+  /** v1.4：翻译来源连接测试（DeepSeek API）；手机设置页经 47801 调用。 */
+  testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
 }
 
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
@@ -142,6 +154,86 @@ export class MediaHttpServer {
       response.end('{"ok":true}');
       return true;
     }
+    if (url.pathname === "/persona/quiz" && request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify(personaQuizMeta()));
+      return true;
+    }
+    if (url.pathname === "/persona/quiz" && request.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      try {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        const result = generatePersonaFromQuiz(payload);
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(result));
+      } catch (error) {
+        const status = error instanceof PersonaQuizError ? error.status : 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : "生成人格卡失败" }));
+      }
+      return true;
+    }
+    if (url.pathname === "/persona/template" && request.method === "GET") {
+      try {
+        const data = Buffer.from(readPersonaReference(), "utf8");
+        response.writeHead(200, {
+          "content-type": "text/markdown; charset=utf-8",
+          "content-disposition": 'attachment; filename="' + PERSONA_REFERENCE_DOWNLOAD_NAME + '"',
+          "content-length": String(data.byteLength),
+          "cache-control": "no-store",
+        });
+        response.end(data);
+      } catch {
+        response.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+        response.end('{"error":"人格参考模板还没生成"}');
+      }
+      return true;
+    }
+    if (url.pathname === "/translations" && request.method === "GET") {
+      const chatId = (url.searchParams.get("chatId") ?? "").trim();
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ translations: this.options.translations?.(chatId || undefined) ?? [] }));
+      return true;
+    }
+    if (url.pathname === "/translate/test" && request.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      try {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+          apiKey?: unknown;
+          baseUrl?: unknown;
+          model?: unknown;
+        };
+        const result = await this.options.testTranslate?.({
+          apiKey: payload.apiKey,
+          baseUrl: payload.baseUrl,
+          model: payload.model,
+        });
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(result ?? { ok: false, error: "翻译测试服务未就绪" }));
+      } catch (error) {
+        const status = Number((error as { status?: number })?.status) || 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : "DeepSeek 连接测试失败" }));
+      }
+      return true;
+    }
+    if (url.pathname === "/translate" && request.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      try {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { messageId?: unknown; force?: unknown };
+        const result = this.options.translate?.(payload.messageId, { force: payload.force === true });
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(result ?? { ok: false, error: "翻译服务未就绪" }));
+      } catch (error) {
+        const status = Number((error as { status?: number })?.status) || 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : "翻译失败" }));
+      }
+      return true;
+    }
     return false;
   }
 
@@ -183,7 +275,20 @@ export class MediaHttpServer {
       this.serveDeco(url.pathname.slice("/deco/".length), response);
       return;
     }
-    if (["/stickers", "/sticker", "/sticker-add", "/persona", "/deco-delete"].includes(url.pathname)) {
+    if (
+      [
+        "/stickers",
+        "/sticker",
+        "/sticker-add",
+        "/persona",
+        "/persona/quiz",
+        "/persona/template",
+        "/translations",
+        "/translate",
+        "/translate/test",
+        "/deco-delete",
+      ].includes(url.pathname)
+    ) {
       if (!this.options.authorize(request)) {
         response.writeHead(401, { "content-type": "application/json; charset=utf-8" });
         response.end('{"error":"unauthorized"}');

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { DiaryRow, MessageStore } from "./store.js";
+import type { CalendarDayInfo } from "./calendar-days.js";
 
 // ============================================================================
 // 日历 / 任务 / 提醒：类型、纯函数（校验、提醒时间、重复展开、固定文案）与调度服务
@@ -55,6 +56,8 @@ export interface CalendarChatEvent {
   items: CalendarItem[];
   fixedText: string;
   date?: string;
+  /** 当天节日/节气（早报祝福用；无则不出现） */
+  festivals?: string[];
 }
 
 export interface CalendarRange {
@@ -523,12 +526,15 @@ export function calendarFixedText(items: CalendarItem[]): string {
     .join("\n");
 }
 
-/** 早报固定摘要（纯函数）：☀️ 今天有 N 件事：\n· 09:00 开会（日程）… */
-export function calendarMorningText(items: CalendarItem[]): string {
+/** 早报固定摘要（纯函数）：☀️ 今天有 N 件事：\n· 09:00 开会（日程）…；有节日/节气时追加祝福行。 */
+export function calendarMorningText(items: CalendarItem[], festivals: string[] = []): string {
   const lines = items.map(
     (item) => "· " + (item.startTime ?? "全天") + " " + item.title + "（" + calendarKindName(item.kind) + "）",
   );
-  return "☀️ 今天有 " + items.length + " 件事：\n" + lines.join("\n");
+  const parts: string[] = [];
+  if (items.length > 0) parts.push("☀️ 今天有 " + items.length + " 件事：\n" + lines.join("\n"));
+  if (festivals.length > 0) parts.push("今天是" + festivals.join("、") + "，愿你今天过得开心。");
+  return parts.join("\n");
 }
 
 export function normalizeCalendarChatMode(raw: unknown): CalendarChatMode {
@@ -580,6 +586,10 @@ export interface CalendarServiceDeps {
   /** 广播 WS calendar 帧 refresh 给所有已连接手机。 */
   broadcastRefresh: () => void;
   log: (message: string) => void;
+  /** 节日/节气元数据（v1.4）：[from,to] 每天一条；未接入时为空。 */
+  dayInfo?: (from: string, to: string) => CalendarDayInfo[];
+  /** 某天节日/节气名称（v1.4 早报祝福用；未接入时为空）。 */
+  festivalNames?: (date: string) => string[];
 }
 
 /**
@@ -768,13 +778,14 @@ export class CalendarService {
     return { from, to };
   }
 
-  /** GET /calendar：区间内条目 + 无日期任务；调用前先扩写 horizon。 */
-  list(fromRaw?: unknown, toRaw?: unknown): { items: CalendarItem[]; undated: CalendarItem[] } {
+  /** GET /calendar：区间内条目 + 无日期任务 + 节日/节气元数据；调用前先扩写 horizon。 */
+  list(fromRaw?: unknown, toRaw?: unknown): { items: CalendarItem[]; undated: CalendarItem[]; days: CalendarDayInfo[] } {
     const { from, to } = this.parseRange(fromRaw, toRaw);
     this.ensureHorizon();
     return {
       items: this.deps.store.calendarBetween(from, to).map(toCalendarItem),
       undated: this.deps.store.calendarUndated().map(toCalendarItem),
+      days: this.safeDays(from, to),
     };
   }
 
@@ -782,7 +793,7 @@ export class CalendarService {
   state(
     fromRaw?: unknown,
     toRaw?: unknown,
-  ): { from: string; to: string; items: CalendarItem[]; undated: CalendarItem[]; diaries: DiaryRow[] } {
+  ): { from: string; to: string; items: CalendarItem[]; undated: CalendarItem[]; diaries: DiaryRow[]; days: CalendarDayInfo[] } {
     const { from, to } = this.parseRange(fromRaw, toRaw);
     this.ensureHorizon();
     return {
@@ -791,7 +802,27 @@ export class CalendarService {
       items: this.deps.store.calendarBetween(from, to).map(toCalendarItem),
       undated: this.deps.store.calendarUndated().map(toCalendarItem),
       diaries: this.deps.store.diariesBetween(from, to),
+      days: this.safeDays(from, to),
     };
+  }
+
+  /** 节日数据坏了也不能拖垮日历主流程。 */
+  private safeDays(from: string, to: string): CalendarDayInfo[] {
+    try {
+      return this.deps.dayInfo?.(from, to) ?? [];
+    } catch (error) {
+      this.deps.log("读取节日/节气元数据失败：" + String(error));
+      return [];
+    }
+  }
+
+  private safeFestivalNames(date: string): string[] {
+    try {
+      return this.deps.festivalNames?.(date) ?? [];
+    } catch (error) {
+      this.deps.log("读取当天节日/节气失败：" + String(error));
+      return [];
+    }
   }
 
   // ---------- 重复展开 / 扩写 ----------
@@ -1086,24 +1117,35 @@ export class CalendarService {
 
   /**
    * 早报检查（可由测试传固定 now）：
-   * 08:00（或 prefs.calendarMorningTime）≤ 本地时间 ≤ 12:00、当天未发过、今天有未完成安排才发；
-   * 今天没有安排也记 meta；12:00 后不补发；AI 模式只看插件是否在线（不受 calendarChatMode 影响）。
+   * 08:00（或 prefs.calendarMorningTime）≤ 本地时间 ≤ 12:00、当天未发过；
+   * 普通早报：今天有未完成安排才发（calendarMorningEnabled，默认开）；
+   * 节日/节气祝福：当天有节日/节气就发，即使没安排（calendarFestivalGreetings，默认开、独立）；
+   * 两者同时有则合并成一条；都没内容时（若早报开）记 meta；12:00 后不补发。
+   * AI 模式只看插件是否在线（不受 calendarChatMode 影响）。
    */
   async morningCheck(now = Date.now()): Promise<void> {
     const prefs = this.deps.prefs();
-    if (prefs.calendarMorningEnabled === false) return;
+    const morningEnabled = prefs.calendarMorningEnabled !== false;
+    const festivalEnabled = prefs.calendarFestivalGreetings !== false;
+    if (!morningEnabled && !festivalEnabled) return;
     const morningTime = normalizeCalendarMorningTime(prefs.calendarMorningTime);
     const nowMinutes = localMinutesOfDay(now);
     const startMinutes = calendarTimeToMinutes(morningTime);
     if (nowMinutes < startMinutes || nowMinutes > CALENDAR_MORNING_DEADLINE_MINUTES) return;
     const today = localDateAt(now);
     if (this.deps.store.getMeta(CALENDAR_MORNING_META_KEY) === today) return;
-    const rows = this.deps.store.calendarItemsOnDate(today).filter((row) => !row.done);
-    // 今天没安排也标记：之后新增当天安排不再补发早报
+    const rows = morningEnabled
+      ? this.deps.store.calendarItemsOnDate(today).filter((row) => !row.done)
+      : [];
+    const festivals = festivalEnabled ? this.safeFestivalNames(today) : [];
+    // 今天没内容也标记（早报开着时）：之后新增当天安排不再补发早报
+    if (rows.length === 0 && festivals.length === 0) {
+      if (morningEnabled) this.deps.store.setMeta(CALENDAR_MORNING_META_KEY, today);
+      return;
+    }
     this.deps.store.setMeta(CALENDAR_MORNING_META_KEY, today);
-    if (rows.length === 0) return;
     const items = rows.map(toCalendarItem);
-    const fixedText = calendarMorningText(items);
+    const fixedText = calendarMorningText(items, festivals);
     const target = this.deps.resolveChat();
     if (this.deps.pluginOnline() && target.isAi) {
       const batchId = newBatchId();
@@ -1115,6 +1157,7 @@ export class CalendarService {
         items,
         fixedText,
         date: today,
+        ...(festivals.length > 0 ? { festivals } : {}),
       };
       this.deps.publish("calendar-chat", event);
       return;
