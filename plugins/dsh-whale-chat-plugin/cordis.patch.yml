@@ -1,0 +1,47 @@
+- insert:
+    - id: whale-chat
+      name: 'dsh-whale-chat'
+      config:
+        api: 'http://127.0.0.1:47802'
+        pollMs: 2000
+        # ---- 发言格式（对齐《NapCat 拟人化》的数值化约束）----
+        maxBubbles: 3        # 一轮最多几条；1~2 条最像真人
+        maxChars: 30         # 单条最多几个字，超了在句读处切开
+        gapMinMs: 1200       # 条与条之间的最小间隔
+        gapMaxMs: 3000       # 最大间隔（打字是要时间的）
+        # ---- 行为层：制造"不完美" ----
+        ignoreRate: 0.05     # 5% 的消息不回（走神/没看到）
+        observeMinMs: 8000   # 看到消息先缓 8~25 秒再判断
+        observeMaxMs: 25000
+        typoRate: 0.03       # 3% 的条会手滑打错一个字（中段换位）
+        recallRate: 0.02     # 2% 的条发出去又撤回
+        proactiveMaxPerDay: 2    # 一天最多主动开口 2 次；0 = 关闭
+        proactiveMinGapMs: 3600000   # 两次主动之间至少 1 小时
+        proactiveIdleMs: 2700000     # 安静 45 分钟以上才考虑主动
+        showReasoning: true
+        # ---- 语音：走声音插件注册的工具 ----
+        # 新版 dsh-voice-studio 注册 voice_studio，旧版 dsh-dfy-voice 注册 dfy_voice，两种都认
+        # 引擎：gpt = 质量好但慢；rvc = 快。具体音色在桌面「本对话设置」下拉框里选（读本机真实音色）
+        dfyVoiceMode: 'gpt'
+        dfyVoiceId: ''        # 留空 = 用声音插件里的默认说话音色（模型不会上传，不写死 id）
+        dfyCoverVoiceId: ''   # 留空 = 用声音插件里的默认翻唱音色
+        dfyVoiceTimeoutMs: 600000
+        voiceLog: ''          # 翻唱进度日志；留空自动找 ~/.dsh/voice-studio 或 ~/.dsh/dfy-voice
+        edgeTtsPython: ''     # 唱歌（demucs 分人声）用的 python，跟语音合成无关
+        # ---- 语音转写（听懂主人发的语音 / 音频文件）----
+        asrEnabled: true
+        asrLanguage: 'zh'
+        # 本地 faster-whisper（asr/setup.mjs 装到 ~/.whale-asr）；装好就走本地，不花钱
+        asrPython: ''          # 留空 = ~/.whale-asr/venv/Scripts/python.exe
+        asrModelDir: ''        # 留空 = ~/.whale-asr/models/faster-whisper-small
+        asrTimeoutMs: 120000
+        # 没装本地模型时的退路：硅基流动 SenseVoice
+        asrApiKey: ''
+        asrApiUrl: 'https://api.siliconflow.cn/v1/audio/transcriptions'
+        asrApiModel: 'FunAudioLLM/SenseVoiceSmall'
+        # 主人发语音时回复要不要也发一条语音：off = 只回文字（默认），mirror = 文字 + 语音
+        voiceReplyMode: 'off'
+        # 画图：pollinations 免 key；off 只用本地卡片
+        imageSource: 'pollinations'
+        imageWidth: 768
+        imageHeight: 768

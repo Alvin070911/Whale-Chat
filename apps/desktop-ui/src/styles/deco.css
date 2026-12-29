@@ -1,0 +1,609 @@
+/* ==========================================================================
+   装扮渲染 —— 规范第 6 章 / 3.2 图层树
+   ========================================================================== */
+
+/* ---- 头像框：三层结构 ---- */
+.avatar-slot {
+  position: relative;
+  flex: none;
+  display: block;
+}
+.avatar-slot > .avatar-slot-core {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+/* 头像可能是内圈尺寸（比 slot 大），要允许溢出、且不能被压成 slot 大小 */
+.avatar-slot > .avatar-slot-core > .avatar {
+  flex: none;
+  width: 100%;
+  height: 100%;
+}
+.avatar-frame {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.avatar-frame.behind {
+  z-index: 15;
+}
+.avatar-frame.front {
+  z-index: 25;
+}
+/* 框和头像内核要一起飘：只飘框的话，任一时刻头像都相对框偏了 amplitude 那么多，
+   看起来就是「头像没装正」。同一组动画变量保证两者同步。 */
+.avatar-frame.float,
+.avatar-slot-core.float {
+  animation: deco-float var(--deco-float-dur, var(--duration-deco-float)) var(--ease-standard) infinite alternate;
+}
+@keyframes deco-float {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, calc(var(--deco-float, 3px) * -1), 0);
+  }
+}
+
+/* ---- 挂件（z30，不拦触摸） ---- */
+.pendant-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 30;
+  display: block;
+}
+.pendant {
+  position: absolute;
+  translate: -50% -50%;
+  display: block;
+  pointer-events: none;
+}
+.pendant img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.pendant[data-anchor="bubble_top_left"] {
+  left: 0;
+  top: 0;
+  margin-left: var(--ox, 0);
+  margin-top: var(--oy, 0);
+}
+.pendant[data-anchor="bubble_top_right"] {
+  right: 0;
+  top: 0;
+  margin-right: var(--ox, 0);
+  margin-top: var(--oy, 0);
+}
+.pendant[data-anchor="bubble_bottom_left"] {
+  left: 0;
+  bottom: 0;
+  margin-left: var(--ox, 0);
+  margin-bottom: var(--oy, 0);
+}
+.pendant[data-anchor="bubble_bottom_right"] {
+  right: 0;
+  bottom: 0;
+  margin-right: var(--ox, 0);
+  margin-bottom: var(--oy, 0);
+}
+.pendant[data-anchor="avatar_top_center"] {
+  left: 50%;
+  top: 0;
+  margin-top: var(--oy, 0);
+}
+.pendant[data-anchor="avatar_bottom_center"] {
+  left: 50%;
+  bottom: 0;
+  margin-bottom: var(--oy, 0);
+}
+.pendant[data-anchor="avatar_left_center"] {
+  left: 0;
+  top: 50%;
+  margin-left: var(--ox, 0);
+}
+.pendant[data-anchor="avatar_right_center"] {
+  right: 0;
+  top: 50%;
+  margin-right: var(--ox, 0);
+}
+.pendant-float {
+  animation: pendant-float var(--dur, var(--duration-deco-float)) var(--ease-standard) infinite alternate;
+}
+@keyframes pendant-float {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, calc(var(--amp, 5px) * -1), 0);
+  }
+}
+.pendant-spin {
+  animation: pendant-spin calc(var(--dur, 3000ms) * 2) var(--ease-linear) infinite;
+}
+@keyframes pendant-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---- 九宫格气泡 ---- */
+.bubble-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+.bubble.deco {
+  /* border-image 自带圆角，必须清掉基础样式的 radius/背景，否则叠一层双角 */
+  border-radius: 0;
+  background: transparent;
+  background-clip: border-box;
+  max-width: 100%;
+  word-break: break-word;
+}
+/* 自定义气泡 = 默认气泡换色：圆角、内边距、行高全部继承 .bubble，不重画几何 */
+.bubble.bubble-skin {
+  position: relative;
+  border-width: 1px;
+  border-style: solid;
+}
+
+/* 角饰贴在上角，不占布局 */
+.bubble.has-ornament::before,
+.bubble.has-ornament::after {
+  content: "";
+  position: absolute;
+  top: -14px;
+  width: 26px;
+  height: 17px;
+  background-repeat: no-repeat;
+  background-size: contain;
+  pointer-events: none;
+}
+.bubble.has-ornament::before {
+  left: 10px;
+  background-image: var(--orn-left);
+}
+.bubble.has-ornament::after {
+  right: 10px;
+  background-image: var(--orn-right);
+}
+
+.bubble-anim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  overflow: hidden;
+  z-index: 0;
+}
+.bubble-anim img {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  /* 基础样式里 .bubble img 有个给图片消息用的黑色占位底，
+     这层流光必须透明，否则整块气泡会被压暗、看起来「粗」 */
+  background: transparent;
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+}
+.bubble-content {
+  position: relative;
+  z-index: 1;
+  display: block;
+}
+.bubble.deco.media {
+  padding: 0;
+  overflow: visible;
+}
+.bubble.deco img,
+.bubble.deco video {
+  border-radius: 6px;
+  max-width: 100%;
+  display: block;
+}
+.bubble.deco .voice-card {
+  color: inherit;
+}
+.bubble.deco .voice-bar span {
+  background: currentColor;
+  opacity: 0.45;
+}
+.bubble.deco .file-card {
+  color: inherit;
+}
+
+/* ---- 聊天面板容器：背景层要有个参照物 ---- */
+.chat-surface {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  isolation: isolate;
+}
+.chat-surface > .chat-header,
+.chat-surface > .messages,
+.chat-surface > .composer-wrap {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---- 聊天背景动态装饰（7.8，只动 transform） ---- */
+.chat-bg {
+  position: absolute;
+  inset: -18%;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.13;
+  filter: blur(48px) saturate(1.2);
+  contain: strict;
+}
+[data-theme="dark"] .chat-bg {
+  opacity: 0.2;
+}
+.chat-bg-blob {
+  position: absolute;
+  width: 38%;
+  height: 38%;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, var(--c, #3fd2c7), transparent 68%);
+  will-change: transform;
+  animation-name: bg-drift;
+  animation-timing-function: var(--ease-linear);
+  animation-iteration-count: infinite;
+}
+.chat-bg-blob:nth-child(1) {
+  left: 2%;
+  top: 6%;
+}
+.chat-bg-blob:nth-child(2) {
+  right: 4%;
+  top: 28%;
+  animation-direction: alternate-reverse;
+}
+.chat-bg-blob:nth-child(3) {
+  left: 26%;
+  bottom: 2%;
+  animation-direction: reverse;
+}
+@keyframes bg-drift {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(14%, -10%, 0) scale(1.12);
+  }
+  66% {
+    transform: translate3d(-8%, 12%, 0) scale(0.94);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.chat-bg.still .chat-bg-blob {
+  animation: none;
+}
+
+/* ---- 头像选择 ---- */
+.avatar-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.avatar-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line, #2a3550);
+  background: #1b2334;
+  color: #dfe7f5;
+}
+.avatar-preview {
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #7cc7ff, #3f6cff);
+  font-size: 24px;
+}
+.avatar-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.avatar-fallback {
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.25));
+}
+.avatar-name {
+  font-size: 12px;
+  color: #c9d6ea;
+}
+.me-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 6px;
+  border-radius: 14px;
+  background: var(--surface2, #1b2334);
+  cursor: pointer;
+}
+.me-hero .profile-name {
+  font-size: 15px;
+  font-weight: 600;
+  /* 卡片永远是深底，文字不能跟着主题走 */
+  color: #eef4ff;
+}
+.me-hero .profile-sub {
+  color: #9fb0c9;
+}
+/* 没有自定义头像时的占位：底色和图标都要看得见，否则看起来像「空的」 */
+.msg-row .avatar:not(.ai) {
+  background: linear-gradient(140deg, rgba(124, 199, 255, 0.22), rgba(63, 108, 255, 0.18));
+  color: #cfe2ff;
+}
+.msg-row .avatar.ai {
+  color: #bfefff;
+}
+.avatar-photo {
+  background: var(--surface2, #1b2334);
+}
+
+/* ---- 装扮选择器 ---- */
+.deco-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 8px;
+}
+.deco-card {
+  position: relative;
+  border: 1px solid var(--line, #2a3550);
+  border-radius: 12px;
+  /* 卡片本身永远用深色底（预览图在深底上更准），所以文字色也写死成浅色，
+     不能跟着主题的 --text 走，否则浅色主题下是「深灰字 + 深蓝底」看不清 */
+  background: #1b2334;
+  color: #dfe7f5;
+  padding: 8px 6px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: transform var(--duration-fast) var(--ease-spring-soft),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+.deco-card:hover {
+  transform: translateY(-2px);
+}
+.deco-card.on {
+  border-color: var(--accent, #4f8cff);
+  box-shadow: 0 0 0 1px var(--accent, #4f8cff) inset;
+}
+.deco-card .deco-thumb {
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  position: relative;
+  flex: none;
+}
+/* 里面这颗是「头像」本身，比整框小一圈，框才有一圈露在外面 */
+.deco-card .deco-thumb::before {
+  content: "";
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #7cc7ff, #3f6cff);
+}
+.deco-card .deco-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.deco-card .deco-bub {
+  width: 56px;
+  height: 26px;
+  border: 5px solid transparent;
+  border-color: transparent;
+  box-sizing: border-box;
+}
+.deco-card .deco-name {
+  position: relative;
+  z-index: 1;
+  font-size: 11px;
+  color: #c9d6ea;
+  opacity: 0.95;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+/* 上传 / 模型下载 */
+.deco-actions {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+.deco-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  border: 1px solid #2c3a52;
+  /* 固定配色：这里在深色底上，用主题变量会变成黑字黑底 */
+  background: #1b2334;
+  color: #dfe7f5;
+  cursor: pointer;
+  text-decoration: none;
+}
+.deco-action:hover {
+  border-color: #6a8cff;
+  color: #ffffff;
+}
+
+/* ---- AI 人格编辑 ---- */
+.persona-dialog .dialog-body {
+  max-height: 68vh;
+  overflow: auto;
+}
+.persona-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.persona-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+.persona-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.persona-field {
+  display: block;
+}
+.persona-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+.persona-label > span:first-child {
+  font-size: 13px;
+  font-weight: 600;
+}
+.persona-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.persona-field textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 9px 11px;
+  border-radius: 9px;
+  /* 跟随主题：浅色对话框里就是白底黑字 */
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.persona-preview {
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.7;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+  margin: 0;
+  color: var(--text);
+}
+/* 窄屏时对话框铺满 */
+@media (max-width: 860px) {
+  .persona-dialog {
+    width: 96vw !important;
+  }
+}
+
+/* 数字输入：小长方形 + 旁边标范围 */
+.number-field {
+  margin-bottom: 10px;
+}
+.number-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.field .number-input {
+  width: 74px;
+  flex: none;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: right;
+  /* 窄一点的长方形：去掉小箭头占用 */
+  -moz-appearance: textfield;
+}
+.number-input::-webkit-outer-spin-button,
+.number-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.number-unit {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 26px;
+}
+.number-range {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* 输入框面板里的表情包 */
+.sticker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.sticker-row button {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface2, #1b2334);
+  overflow: hidden;
+  cursor: pointer;
+}
+.sticker-row button:hover {
+  border-color: var(--accent, #3d7dff);
+}
+.sticker-row img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
