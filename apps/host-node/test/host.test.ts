@@ -148,6 +148,9 @@ describe("MessageStore 删除墓碑", () => {
       expect(store.deletedMessageIds("device-a")).toEqual(["stale-message-id"]);
       store.acknowledgeDeletions("device-a", ["stale-message-id"]);
       expect(store.deletedMessageIds("device-a")).toEqual([]);
+      // A device paired later must still receive the old deletion, even after all
+      // currently paired devices have ACKed and the delivery tombstone is collected.
+      expect(store.allDeletedMessageIds()).toEqual(["stale-message-id"]);
       expect(store.hasDeletion("stale-message-id")).toBe(true);
       store.close();
 
