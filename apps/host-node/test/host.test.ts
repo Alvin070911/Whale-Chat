@@ -137,17 +137,43 @@ describe("MessageStore 删除墓碑", () => {
 });
 
 describe("MessageStore 持久化同步游标", () => {
-  it("删除墓碑可跨离线累积，并在客户端确认后清除", () => {
+  it("删除墓碑按配对设备分别确认，离线设备不会漏收删除记录", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-deletions-"));
+    const dbPath = path.join(dir, "messages.sqlite");
+    const peer = (deviceId: string) => ({
+      deviceId, name: deviceId, publicKeyBase64: "test-key", pairedAt: Date.now(),
+    });
     try {
-      const store = MessageStore.open(path.join(dir, "messages.sqlite"));
+      const store = MessageStore.open(dbPath);
+      store.savePeer(peer("device-a"));
+      store.savePeer(peer("device-b"));
       const ids = Array.from({ length: 650 }, (_, index) => "deleted-" + index);
       ids.forEach((id) => store.recordDeletion(id));
-      expect(store.deletedMessageIds()).toHaveLength(650);
-      store.acknowledgeDeletions(ids.slice(0, 600));
-      expect(store.deletedMessageIds()).toHaveLength(50);
-      expect(store.deletedMessageIds()).toEqual(ids.slice(600).reverse());
+
+      expect(store.deletedMessageIds("device-a")).toHaveLength(650);
+      expect(store.deletedMessageIds("device-b")).toHaveLength(650);
+
+      // Acknowledging on one phone must not clear tombstones for the offline phone.
+      store.acknowledgeDeletions("device-a", ids.slice(0, 600));
+      expect(store.deletedMessageIds("device-a")).toHaveLength(50);
+      expect(store.deletedMessageIds("device-b")).toHaveLength(650);
+
+      // A newly paired device also starts with every retained tombstone pending.
+      store.savePeer(peer("device-c"));
+      expect(store.deletedMessageIds("device-c")).toHaveLength(650);
       store.close();
+
+      const reopened = MessageStore.open(dbPath);
+      expect(reopened.deletedMessageIds("device-a")).toHaveLength(50);
+      expect(reopened.deletedMessageIds("device-b")).toHaveLength(650);
+      reopened.acknowledgeDeletions("device-b", ids);
+      expect(reopened.deletedMessageIds("device-b")).toHaveLength(0);
+      expect(reopened.deletedMessageIds("device-a")).toHaveLength(0);
+      // device-c has not acknowledged yet, so the tombstones must remain.
+      expect(reopened.deletedMessageIds("device-c")).toHaveLength(650);
+      reopened.acknowledgeDeletions("device-c", ids);
+      expect(reopened.deletedMessageIds()).toHaveLength(0);
+      reopened.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
