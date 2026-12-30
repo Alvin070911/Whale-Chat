@@ -96,38 +96,62 @@ interface CachedResolution {
 /** 兼容 127.0.0.0/8、10/8、172.16/12、192.168/16、100.64/10、链路本地、组播、保留地址、IPv6 内网。 */
 export function isPrivateIp(address: string): boolean {
   let addr = String(address ?? "").trim().toLowerCase();
-  addr = addr.replace(/^\[|\]$/g, "");
+  addr = addr.replace(/^\\[|\\]$/g, "");
   const zone = addr.indexOf("%");
   if (zone >= 0) addr = addr.slice(0, zone);
   if (!addr) return true;
+
   if (isIP(addr) === 4) {
     const parts = addr.split(".").map((part) => Number(part));
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
     const [a, b] = parts as [number, number, number, number];
     if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // shared address space
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
-    if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a === 198 && b === 51 && parts[2] === 100) return true;
-    if (a === 203 && b === 0 && parts[2] === 113) return true;
-    if (a >= 224) return true;
+    if (a === 192 && b === 0) return true; // IETF protocol assignments
+    if (a === 192 && b === 88 && parts[2] === 99) return true; // deprecated 6to4 relay anycast
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+    if (a === 198 && b === 51 && parts[2] === 100) return true; // documentation
+    if (a === 203 && b === 0 && parts[2] === 113) return true; // documentation
+    if (a >= 224) return true; // multicast and reserved
     return false;
   }
+
   if (isIP(addr) === 6) {
-    if (addr === "::" || addr === "::1") return true;
-    if (addr.startsWith("::ffff:")) {
-      const mapped = addr.slice(7);
-      if (isIP(mapped) === 4) return isPrivateIp(mapped);
+    // Expand enough of the address to recognize IPv4-compatible and IPv4-mapped
+    // forms even when the embedded IPv4 address is written in hexadecimal.
+    let normalized = addr;
+    if (normalized.includes(".")) {
+      const lastColon = normalized.lastIndexOf(":");
+      const ipv4 = normalized.slice(lastColon + 1);
+      if (isIP(ipv4) !== 4) return true;
+      const octets = ipv4.split(".").map(Number);
+      const high = ((octets[0] ?? 0) << 8) | (octets[1] ?? 0);
+      const low = ((octets[2] ?? 0) << 8) | (octets[3] ?? 0);
+      normalized = normalized.slice(0, lastColon + 1) + high.toString(16) + ":" + low.toString(16);
     }
-    const first = addr.split(":")[0] ?? "";
-    const n = parseInt(first || "0", 16);
-    if (n >= 0xfc00 && n <= 0xfdff) return true; // fc00::/7
-    if (n >= 0xfe80 && n <= 0xfebf) return true; // fe80::/10
-    if (n >= 0xff00) return true; // 组播
-    if (addr.startsWith("2001:db8:")) return true;
+    const halves = normalized.split("::");
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves.length > 1 && halves[1] ? halves[1].split(":") : [];
+    const fill = halves.length > 1 ? 8 - left.length - right.length : 0;
+    const words = (halves.length > 1 ? [...left, ...Array(fill).fill("0"), ...right] : left)
+      .map((word) => Number.parseInt(word || "0", 16));
+    if (words.length !== 8 || words.some((word) => !Number.isInteger(word) || word < 0 || word > 0xffff)) return true;
+
+    const [a, b, c, d, e, f] = words as [number, number, number, number, number, number, number, number];
+    if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0) return true; // ::/96
+    if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) return true; // ::ffff:0:0/96
+    if (a >= 0xfc00 && a <= 0xfdff) return true; // unique-local
+    if (a === 0xfe80 || (a >= 0xfe80 && a <= 0xfebf)) return true; // link-local
+    if (a >= 0xff00) return true; // multicast
+    if (a === 0x2001 && (b === 0x0002 || (b >= 0x0010 && b <= 0x002f) || b === 0x0db8)) return true;
+    if (a === 0x2002) return true; // 6to4 embeds an IPv4 address
+    if (a === 0x0064 && b === 0xff9b && (c === 0 || c === 1)) return true; // NAT64 well-known/local-use
+    // Only global-unicast 2000::/3 is accepted. This rejects unspecified,
+    // loopback, site-local, and other special-purpose IPv6 ranges by default.
+    if (a < 0x2000 || a > 0x3fff) return true;
     return false;
   }
   return true;
