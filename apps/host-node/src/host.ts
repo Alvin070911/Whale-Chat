@@ -1568,7 +1568,7 @@ export class HostService extends EventEmitter {
       const frame = frameFromJson(json);
       // Only hello / pair.request are allowed in clear text. Every operational frame
       // must be authenticated by this socket's own paired SecureChannel.
-      if (frame.type !== "hello" && frame.type !== "pair.request") {
+      if (this.connections.has(socket) || (frame.type !== "hello" && frame.type !== "pair.request")) {
         this.rawSend(socket, { v: 1, type: "error", body: { code: "unauthorized", message: "操作帧必须使用已配对设备的加密通道" } });
         socket.close();
         return;
@@ -1628,7 +1628,7 @@ export class HostService extends EventEmitter {
         await this.onCalendarFrame(socket, frame.op, frame.payload);
         return;
       case "ping":
-        this.send({ type: "pong" });
+        this.sendToSocket(socket, { type: "pong" });
         return;
       case "conversation.create": {
         // 手机端建会话：群聊已经删掉，只建 AI 会话。参数可能平铺，也可能在 body 里
@@ -1639,7 +1639,7 @@ export class HostService extends EventEmitter {
           String(src.role ?? ""),
           conversationFieldsFrom(src),
         );
-        this.send({ type: "conversation.created", conversation: created });
+        this.sendToSocket(socket, { type: "conversation.created", conversation: created });
         await this.pushConversations();
         return;
       }
