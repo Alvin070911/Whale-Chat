@@ -211,9 +211,12 @@ async function fetchPinned(
       for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
         responseHeaders.append(incoming.rawHeaders[index]!, incoming.rawHeaders[index + 1]!);
       }
-      const body = Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+      const status = incoming.statusCode ?? 502;
+      const body = status === 204 || status === 205 || status === 304
+        ? null
+        : Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
       resolve(new Response(body, {
-        status: incoming.statusCode ?? 502,
+        status,
         statusText: incoming.statusMessage,
         headers: responseHeaders,
       }));
