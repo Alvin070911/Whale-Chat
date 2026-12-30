@@ -2163,9 +2163,12 @@ export class HostService extends EventEmitter {
       if (!entry) continue;
       clearTimeout(entry.timer);
       this.undoBuffer.delete(id);
-      this.store.insert(entry.message);
+      // Give the restored message a fresh sequence so offline peers whose cursor
+      // already passed the original sequence can receive it through incremental sync.
+      const restoredMessage = { ...entry.message, seq: (this.maxSeq = this.store.nextSeq()) };
+      this.store.insert(restoredMessage);
       this.store.forgetDeletion(id);
-      this.send({ type: "msg", message: entry.message });
+      this.send({ type: "msg", message: restoredMessage });
       restored.push(id);
     }
     if (restored.length > 0) {
