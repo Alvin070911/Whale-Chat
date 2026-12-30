@@ -24,14 +24,15 @@ Introduce a protocol/storage migration before enabling compaction:
 1. Assign every deletion a monotonically increasing host deletion sequence, independent of message sequence.
 2. Persist a host ledger generation (random 128-bit identifier) and a compacted-through deletion sequence.
 3. Each paired device stores the generation and the highest contiguous deletion sequence it has durably applied. ACKs must be sent only after its local SQLite deletion transaction commits.
-4. A device that presents an unknown generation, a cursor older than the retained fence, or an invalid/non-contiguous cursor must receive a full resynchronization snapshot before it is allowed to send messages.
+4. A device that presents an unknown generation, a cursor older than the retained fence, or an invalid/non-contiguous cursor must receive both a deletion snapshot and a full message-history resync before it is allowed to send messages.
 5. A compaction checkpoint is safe only up to the minimum durable cursor of **all still-authorized paired devices**. Offline devices hold the fence back; they are never silently expired by age.
 6. Explicitly unpairing a device revokes its authority to reconnect under the old identity. Re-pairing creates a new device epoch and requires a full snapshot before message submission.
 7. After the host has committed a snapshot/fence and all active devices have acknowledged it, the host may remove individual old IDs and retain only the compacted fence plus a bounded recent delta.
 
 ## Required protocol protections
 
-- The host must reject ordinary message frames until a device has completed the current-generation sync barrier.
+- The host must reject ordinary message frames until both barriers complete: the deletion snapshot ACK and a separate full-history completion ACK.
+- The client persists a full-sync-pending marker before rebuilding history and clears it only after the host confirms the final history page. If the process dies after the deletion snapshot ACK but before the history ACK, reconnect must repeat the full history reset.
 - A stale device must not be allowed to claim a newer cursor.
 - Snapshot creation and fence advancement must be atomic from the host's perspective.
 - Device identity reuse must not inherit the previous device's cursor unless the pairing flow proves continuity.
@@ -43,10 +44,12 @@ Introduce a protocol/storage migration before enabling compaction:
 - [x] Host schema migration for generation, monotonic event sequence, per-device delivered/ACK cursors, and compaction candidate.
 - [x] Android 0.4.0+ generation/cursor handshake and paged full-snapshot barrier.
 - [x] Final Android snapshot page and local deletion mutations are committed atomically before ACK.
-- [x] Host gates new message/edit/delete operations while the deletion barrier is pending.
+- [x] Host gates new message/edit/delete operations until both deletion-snapshot and full-history ACKs complete.
+- [x] Android persists full-sync-pending across process/database reopen and repeats full history after an interrupted completion handshake.
 - [x] New device epochs start at cursor zero; unpair removes the old epoch and its cursor.
 - [x] Host regression tests cover offline reconnect, re-pair, stale generation, cursor forgery, concurrent delete/ACK/undo, and backup restore.
-- [x] Android Robolectric and emulator instrumentation tests cover WAL reopen and the commit-before-ACK crash boundary.
+- [x] Android Robolectric and emulator instrumentation tests cover WAL reopen and close/reopen simulation of the commit-before-ACK crash boundary.
+- [ ] OS-level force-stop/crash injection on an emulator and physical Android handset.
 - [ ] Real-device process-kill testing on a physical Android handset.
 - [ ] Operational telemetry and long-duration soak testing.
 - [ ] Bounded deletion-ID compaction. This remains intentionally disabled.

@@ -141,7 +141,7 @@ export interface FrameBase { frameId?: string }
 export interface HelloFrame extends FrameBase {
   type: "hello"; deviceId: string; deviceName: string; platform: string;
   appVersion: string; since: number;
-  deletionGeneration?: string; deletionCursor?: number;
+  deletionGeneration?: string; deletionCursor?: number; fullSyncPending?: boolean;
 }
 export interface WelcomeFrame extends FrameBase {
   type: "welcome"; serverName: string; cursor: number; paired: boolean;
@@ -162,6 +162,12 @@ export interface TypingFrame extends FrameBase { type: "typing"; chatId: string;
 export interface SyncRequestFrame extends FrameBase { type: "sync.req"; after: number; limit: number }
 export interface SyncResponseFrame extends FrameBase {
   type: "sync.res"; messages: WhaleMessage[]; cursor: number; hasMore: boolean;
+}
+export interface SyncCompleteFrame extends FrameBase {
+  type: "sync.complete"; generation: string; cursor: number;
+}
+export interface SyncCompleteAckFrame extends FrameBase {
+  type: "sync.complete.ack"; generation: string; cursor: number;
 }
 export interface ConversationsFrame extends FrameBase {
   type: "conversations"; conversations: ConversationInfo[];
@@ -225,7 +231,7 @@ export interface ErrorFrame extends FrameBase { type: "error"; code: string; mes
 
 export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
-  | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | ConversationsFrame
+  | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | SyncCompleteFrame | SyncCompleteAckFrame | ConversationsFrame
   | DeleteFrame | DeletionsFrame | DeletionsAckFrame | DeletionSnapshotFrame | DeletionSnapshotAckFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
   | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame;
 
@@ -250,6 +256,7 @@ function bodyToJson(frame: WireFrame): Json {
         appVersion: frame.appVersion, since: frame.since,
         ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
         ...(frame.deletionCursor !== undefined ? { deletionCursor: frame.deletionCursor } : {}),
+        ...(frame.fullSyncPending !== undefined ? { fullSyncPending: frame.fullSyncPending } : {}),
       };
     case "welcome":
       return {
@@ -280,6 +287,9 @@ function bodyToJson(frame: WireFrame): Json {
         messages: frame.messages.map(messageToJson),
         cursor: frame.cursor, hasMore: frame.hasMore,
       };
+    case "sync.complete":
+    case "sync.complete.ack":
+      return { generation: frame.generation, cursor: frame.cursor };
     case "conversations":
       return { conversations: frame.conversations.map(conversationToJson) };
     case "translation":
@@ -350,6 +360,7 @@ export function frameFromJson(json: Json): WireFrame {
         since: optInt(body, "since") ?? 0,
         deletionGeneration: optString(body, "deletionGeneration"),
         deletionCursor: optInt(body, "deletionCursor"),
+        fullSyncPending: optBool(body, "fullSyncPending"),
       };
     case "welcome":
       return {
@@ -399,6 +410,16 @@ export function frameFromJson(json: Json): WireFrame {
         after: reqInt(body, "after"),
         limit: optInt(body, "limit") ?? 200,
       };
+    case "sync.complete":
+    case "sync.complete.ack": {
+      const cursor = reqInt(body, "cursor");
+      if (cursor < 0) throw new ProtocolError("full sync cursor 无效", "cursor");
+      return {
+        ...base, type,
+        generation: reqNonEmptyString(body, "generation"),
+        cursor,
+      };
+    }
     case "sync.res": {
       const raw = body["messages"];
       if (!Array.isArray(raw)) throw new ProtocolError("messages 应为数组", "messages");

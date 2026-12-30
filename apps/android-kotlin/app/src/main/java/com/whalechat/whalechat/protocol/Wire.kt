@@ -61,6 +61,7 @@ object Wire {
         since: Long,
         deletionGeneration: String? = null,
         deletionCursor: Long = 0L,
+        fullSyncPending: Boolean = false,
     ): String =
         frame(
             "hello",
@@ -72,6 +73,7 @@ object Wire {
                 put("since", JsonPrimitive(since))
                 if (deletionGeneration != null) put("deletionGeneration", JsonPrimitive(deletionGeneration))
                 put("deletionCursor", JsonPrimitive(deletionCursor))
+                if (fullSyncPending) put("fullSyncPending", JsonPrimitive(true))
             },
         ).toString()
 
@@ -175,6 +177,15 @@ object Wire {
             buildJsonObject {
                 put("after", JsonPrimitive(after))
                 put("limit", JsonPrimitive(limit))
+            },
+        ).toString()
+
+    fun syncComplete(generation: String, cursor: Long): String =
+        frame(
+            "sync.complete",
+            buildJsonObject {
+                put("generation", JsonPrimitive(generation))
+                put("cursor", JsonPrimitive(cursor))
             },
         ).toString()
 

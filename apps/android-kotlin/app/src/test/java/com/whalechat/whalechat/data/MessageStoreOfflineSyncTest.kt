@@ -281,6 +281,33 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun fullSyncPendingMarkerSurvivesRestartUntilHostAcknowledgesCompletion() {
+        val first = MessageStore(context)
+        try {
+            first.setFullSyncPending(true)
+            assertTrue(first.fullSyncPending())
+        } finally {
+            first.close()
+        }
+
+        val reopened = MessageStore(context)
+        try {
+            assertTrue(reopened.fullSyncPending())
+            reopened.setFullSyncPending(false)
+            assertTrue(!reopened.fullSyncPending())
+        } finally {
+            reopened.close()
+        }
+
+        val verified = MessageStore(context)
+        try {
+            assertTrue(!verified.fullSyncPending())
+        } finally {
+            verified.close()
+        }
+    }
+
+    @Test
     fun serverSyncCursorAdvancesPastDeletedTailAndPersistsAcrossRestart() {
         val first = MessageStore(context)
         first.upsert(message("tail-1", 1))

@@ -63,6 +63,33 @@ class MessageStoreRecoveryInstrumentedTest {
     }
 
     @Test
+    fun fullSyncPendingMarkerSurvivesDatabaseReopenUntilHostAck() {
+        context.deleteDatabase("whalechat.db")
+        val first = MessageStore(context)
+        try {
+            first.setFullSyncPending(true)
+        } finally {
+            first.close()
+        }
+
+        val reopened = MessageStore(context)
+        try {
+            assertTrue(reopened.fullSyncPending())
+            reopened.setFullSyncPending(false)
+        } finally {
+            reopened.close()
+        }
+
+        val verified = MessageStore(context)
+        try {
+            assertTrue(!verified.fullSyncPending())
+        } finally {
+            verified.close()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
     fun serverCursorPersistsEvenWhenTheHighestMessageRowWasDeleted() {
         context.deleteDatabase("whalechat.db")
         val store = MessageStore(context)

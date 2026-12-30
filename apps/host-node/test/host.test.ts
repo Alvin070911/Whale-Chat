@@ -683,7 +683,25 @@ describe("host-node 与手机端协议互通", () => {
         generation: snapshot.generation,
         through: snapshot.through,
       });
-      const acceptedMessage = { ...rejectedMessage, id: "p0-accepted-after-deletion-ack" };
+      const welcome = client.take("welcome").find((frame) => frame.type === "welcome");
+      if (!welcome || welcome.type !== "welcome") throw new Error("full sync welcome missing");
+      let after = 0;
+      while (true) {
+        const start = client.received.length;
+        client.send({ type: "sync.req", after, limit: 200 });
+        const response = await client.waitForNext("sync.res", start);
+        if (response.type !== "sync.res") throw new Error("full sync response missing");
+        after = response.cursor;
+        if (!response.hasMore) break;
+      }
+      client.send({
+        type: "sync.complete",
+        generation: snapshot.generation,
+        cursor: welcome.cursor,
+      });
+      const syncAck = await client.waitFor("sync.complete.ack");
+      expect(syncAck.type).toBe("sync.complete.ack");
+      const acceptedMessage = { ...rejectedMessage, id: "p0-accepted-after-full-sync-ack" };
       client.send({ type: "msg", message: acceptedMessage });
       await waitForMessage(client, acceptedMessage.id);
       expect(host.store.messageById(acceptedMessage.id)).not.toBeNull();
@@ -694,6 +712,110 @@ describe("host-node 与手机端协议互通", () => {
       ).valid).toBe(true);
     } finally {
       client.close();
+    }
+  });
+
+  it("删除快照已确认但全量历史未确认时断线，重连仍必须从头同步", async () => {
+    const first = await pairNew("全量同步中断恢复设备", "0.4.0");
+    const firstPages = await first.waitForSnapshotPages();
+    const firstSnapshot = firstPages[firstPages.length - 1]!;
+    const firstWelcome = first.take("welcome").find((frame) => frame.type === "welcome");
+    if (!firstWelcome || firstWelcome.type !== "welcome") throw new Error("initial full sync welcome missing");
+    const paired = first.take("pair.ok").find((frame) => frame.type === "pair.ok");
+    if (!paired || paired.type !== "pair.ok") throw new Error("pair response missing device ID");
+    first.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: firstSnapshot.snapshotId,
+      generation: firstSnapshot.generation,
+      through: firstSnapshot.through,
+    });
+
+    // Simulate process death after the deletion checkpoint was committed and ACKed,
+    // but before the host receives the separate full-history completion ACK.
+    let after = 0;
+    while (true) {
+      const start = first.received.length;
+      first.send({ type: "sync.req", after, limit: 200 });
+      const response = await first.waitForNext("sync.res", start);
+      if (response.type !== "sync.res") throw new Error("initial history page missing");
+      after = response.cursor;
+      if (!response.hasMore) break;
+    }
+    first.close();
+    await first.waitClosed();
+
+    const reconnect = await newClient();
+    reconnect.identity = first.identity;
+    reconnect.master = deriveSessionSecret(reconnect.identity, fromB64(host.publicKeyBase64));
+    reconnect.channel = SecureChannel.forClient(reconnect.master);
+    reconnect.sendPlain({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "全量同步中断恢复设备",
+      platform: "android",
+      appVersion: "0.4.0",
+      since: firstWelcome.cursor,
+      deletionGeneration: firstSnapshot.generation,
+      deletionCursor: firstSnapshot.through,
+      fullSyncPending: true,
+    });
+    try {
+      const welcome = await reconnect.waitFor("welcome");
+      expect(welcome.type === "welcome" && welcome.fullSyncRequired).toBe(true);
+      const pages = await reconnect.waitForSnapshotPages();
+      const snapshot = pages[pages.length - 1]!;
+      reconnect.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: snapshot.snapshotId,
+        generation: snapshot.generation,
+        through: snapshot.through,
+      });
+      const blockedMessage: WhaleMessage = {
+        id: "p0-blocked-until-full-history-ack",
+        chatId: "chat",
+        sender: "mobile",
+        ts: Date.now(),
+        seq: 0,
+        status: "sending",
+        payload: { type: "text", text: "删除快照 ACK 不等于全量历史完成" },
+      };
+      const blockedStart = reconnect.received.length;
+      reconnect.send({ type: "msg", message: blockedMessage });
+      const blocked = await reconnect.waitForNext("error", blockedStart);
+      expect(blocked.type === "error" && blocked.code).toBe("deletion_sync_required");
+      expect(host.store.messageById(blockedMessage.id)).toBeNull();
+
+      let cursor = 0;
+      while (true) {
+        const start = reconnect.received.length;
+        reconnect.send({ type: "sync.req", after: cursor, limit: 200 });
+        const response = await reconnect.waitForNext("sync.res", start);
+        if (response.type !== "sync.res") throw new Error("reconnect history page missing");
+        cursor = response.cursor;
+        if (!response.hasMore) break;
+      }
+      reconnect.send({
+        type: "sync.complete",
+        generation: snapshot.generation,
+        cursor: welcome.type === "welcome" ? welcome.cursor : 0,
+      });
+      const complete = await reconnect.waitFor("sync.complete.ack");
+      expect(complete.type).toBe("sync.complete.ack");
+
+      const message: WhaleMessage = {
+        id: "p0-message-after-full-history-ack",
+        chatId: "chat",
+        sender: "mobile",
+        ts: Date.now(),
+        seq: 0,
+        status: "sending",
+        payload: { type: "text", text: "全量历史确认后才允许发送" },
+      };
+      reconnect.send({ type: "msg", message });
+      await waitForMessage(reconnect, message.id);
+      expect(host.store.messageById(message.id)).not.toBeNull();
+    } finally {
+      reconnect.close();
     }
   });
 

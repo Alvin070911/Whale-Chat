@@ -183,6 +183,31 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         }
     }
 
+    /** Durable marker: keep requesting an authoritative history reset until the host ACKs it. */
+    fun fullSyncPending(): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT value FROM deletion_meta WHERE key = 'full_sync_pending'",
+            null,
+        ).use { cursor ->
+            return cursor.moveToFirst() && cursor.getString(0) == "1"
+        }
+    }
+
+    fun setFullSyncPending(pending: Boolean) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val value = ContentValues().apply {
+                put("key", "full_sync_pending")
+                put("value", if (pending) "1" else "0")
+            }
+            db.insertWithOnConflict("deletion_meta", null, value, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     /** Read the last deletion snapshot only after its local SQLite commit. */
     fun deletionCheckpoint(): DeletionCheckpoint {
         var generation: String? = null

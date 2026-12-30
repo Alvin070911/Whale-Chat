@@ -96,6 +96,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private val frameLock = Mutex()
     private val deletionSnapshotAccumulator = DeletionSnapshotAccumulator()
     private var pendingFullSyncReset = false
+    private var fullSyncInProgress = false
+    private var syncTargetGeneration: String? = null
     private var pendingWelcomeServices = false
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
@@ -978,6 +980,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         since = maxSeq,
                         deletionGeneration = deletionCheckpoint.generation,
                         deletionCursor = deletionCheckpoint.sequence,
+                        fullSyncPending = store.fullSyncPending(),
                     ),
                 )
                 val saved = master ?: prefs.master()
@@ -1109,12 +1112,17 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 frame.str("serverName")?.let { _hostName.value = it }
                 val cursor = frame.long("cursor") ?: 0L
                 syncTargetCursor = cursor
+                syncTargetGeneration = frame.str("deletionGeneration")
                 pendingFullSyncReset = frame.bool("fullSyncRequired") == true
+                fullSyncInProgress = pendingFullSyncReset
+                if (fullSyncInProgress) store.setFullSyncPending(true)
                 pendingWelcomeServices = frame.bool("deletionSyncRequired") == true
                 if (pendingFullSyncReset) {
-                    send(Wire.syncRequest(0L))
+                    syncPageCursor = 0L
+                    send(Wire.syncRequest(syncPageCursor))
                 } else if (cursor > maxSeq) {
-                    send(Wire.syncRequest(maxSeq))
+                    syncPageCursor = maxSeq
+                    send(Wire.syncRequest(syncPageCursor))
                 }
                 // A 0.4 host gates ordinary requests until the complete deletion
                 // snapshot is committed and ACKed; defer reconnect refreshes until then.
@@ -1203,13 +1211,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     // Clear once, then rebuild from the authoritative sequence-ordered snapshot.
                     store.clearMessagesForFullSync()
                     _messages.value = emptyList()
-                    _translations.value = emptyMap()
                     maxSeq = 0L
                     pendingFullSyncReset = false
                 }
                 list.forEach { applyIncoming(ChatMessage.fromJson(it)) }
+                // Keep the pagination cursor separate from maxSeq: live message frames
+                // may advance maxSeq while older history pages are still being fetched.
+                val responseCursor = frame.long("cursor") ?: syncPageCursor
+                syncPageCursor = maxOf(syncPageCursor, responseCursor)
                 if (frame.bool("hasMore") == true) {
-                    send(Wire.syncRequest(maxSeq))
+                    send(Wire.syncRequest(syncPageCursor))
                 } else {
                     // The last active message may have been deleted. Advance to the
                     // welcome high-water mark so reconnect does not replay the same tail forever.
@@ -1217,8 +1228,27 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         maxSeq = syncTargetCursor
                         store.advanceMessageCursor(syncTargetCursor)
                     }
-                    // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
-                    refreshTranslations(null)
+                    // Keep the durable pending marker until the host confirms this
+                    // final page. If the process dies before the ACK, reconnect repeats full sync.
+                    if (fullSyncInProgress) {
+                        val generation = syncTargetGeneration
+                        if (generation != null) send(Wire.syncComplete(generation, syncTargetCursor))
+                    } else {
+                        // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
+                        refreshTranslations(null)
+                    }
+                }
+            }
+
+            "sync.complete.ack" -> {
+                val generation = frame.str("generation")
+                val cursor = frame.long("cursor")
+                if (fullSyncInProgress && generation != null &&
+                    generation == syncTargetGeneration && cursor == syncTargetCursor) {
+                    store.setFullSyncPending(false)
+                    fullSyncInProgress = false
+                    syncTargetGeneration = null
+                    flushPendingWelcomeServices()
                 }
             }
 
@@ -1308,23 +1338,6 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 }
             }
         }
-    }
-
-    /** Refresh reconnect-only data after the host has accepted the deletion barrier ACK. */
-    private fun flushPendingWelcomeServices() {
-        if (!pendingWelcomeServices) return
-        pendingWelcomeServices = false
-        requestWelcomeServices()
-    }
-
-    private fun requestWelcomeServices() {
-        requestDeco()
-        // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
-        sendSpace("list")
-        // 日历：按当前范围（或默认范围）补拉一次
-        onCalendarConnected()
-        // 翻译：重连后重新拉一次当前有效的译文
-        refreshTranslations(null)
     }
 
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */

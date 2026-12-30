@@ -341,6 +341,11 @@ export class HostService extends EventEmitter {
     appVersion: string;
     deletionSyncRequired: boolean;
     deletionSnapshotId: string | null;
+    deletionSnapshotAcked: boolean;
+    fullSyncRequired: boolean;
+    historySyncStarted: boolean;
+    historySyncReady: boolean;
+    historySyncTarget: number;
   }>();
   private channel: SecureChannel | null = null;
   private sessionSecret: Buffer | null = null;
@@ -1680,6 +1685,7 @@ export class HostService extends EventEmitter {
       frame.type !== "deletions.ack" &&
       frame.type !== "ack" &&
       frame.type !== "sync.req" &&
+      frame.type !== "sync.complete" &&
       frame.type !== "ping"
     ) {
       this.sendToSocket(socket, {
@@ -1727,11 +1733,32 @@ export class HostService extends EventEmitter {
         entry.deletionSnapshotId = null;
         const state = this.store.deletionLedgerState();
         if (frame.generation === state.generation && frame.through >= state.currentSequence) {
-          entry.deletionSyncRequired = false;
+          entry.deletionSnapshotAcked = true;
+          // A full-history reset is a separate barrier. Keep ordinary requests gated
+          // until the final sync page has been acknowledged by the host.
+          entry.deletionSyncRequired = entry.fullSyncRequired;
         } else {
+          entry.deletionSnapshotAcked = false;
           entry.deletionSyncRequired = true;
           this.pushDeletionSnapshot(socket);
         }
+        return;
+      }
+      case "sync.complete": {
+        const entry = this.connections.get(socket);
+        if (!entry || !entry.fullSyncRequired || !entry.historySyncReady || !entry.deletionSnapshotAcked ||
+            frame.generation !== this.store.deletionLedgerState().generation ||
+            frame.cursor !== entry.historySyncTarget || frame.cursor > this.maxSeq) return;
+        entry.fullSyncRequired = false;
+        entry.historySyncReady = false;
+        if (entry.deletionSnapshotAcked && entry.deletionSnapshotId === null) {
+          entry.deletionSyncRequired = false;
+        }
+        this.sendToSocket(socket, {
+          type: "sync.complete.ack",
+          generation: frame.generation,
+          cursor: frame.cursor,
+        });
         return;
       }
       case "typing":
@@ -1739,12 +1766,18 @@ export class HostService extends EventEmitter {
         this.publish("typing");
         return;
       case "sync.req": {
+        const entry = this.connections.get(socket);
+        if (entry?.fullSyncRequired && frame.after === 0) entry.historySyncStarted = true;
         const found = this.store.after(frame.after, frame.limit);
+        const hasMore = found.length >= frame.limit;
+        if (entry?.fullSyncRequired && entry.historySyncStarted && !hasMore) {
+          entry.historySyncReady = true;
+        }
         this.sendToSocket(socket, {
           type: "sync.res",
           messages: found,
           cursor: found.length ? found[found.length - 1]!.seq : frame.after,
-          hasMore: found.length >= frame.limit,
+          hasMore,
         });
         return;
       }
@@ -1958,6 +1991,22 @@ export class HostService extends EventEmitter {
     for (const [socket, connection] of this.connections) {
       if (!this.supportsDeletionBarrier(connection.appVersion)) continue;
       connection.deletionSyncRequired = true;
+      connection.deletionSnapshotAcked = false;
+      connection.fullSyncRequired = true;
+      connection.historySyncStarted = false;
+      connection.historySyncReady = false;
+      connection.historySyncTarget = this.maxSeq;
+      this.sendToSocket(socket, {
+        type: "welcome",
+        serverName: this.deviceName,
+        cursor: this.maxSeq,
+        paired: true,
+        deletionGeneration: this.store.deletionLedgerState().generation,
+        deletionSequence: this.store.deletionLedgerState().currentSequence,
+        deletionFence: this.store.deletionLedgerState().compactedThrough,
+        deletionSyncRequired: true,
+        fullSyncRequired: true,
+      });
       this.pushDeletionSnapshot(socket);
     }
   }
@@ -1996,7 +2045,9 @@ export class HostService extends EventEmitter {
       ledger = this.store.deletionLedgerState();
       validation = this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0);
     }
-    const fullSyncRequired = usesDeletionBarrier && (!validation?.valid || messageCursorAhead || forgedDeletionCursor);
+    const fullSyncRequired = usesDeletionBarrier && (
+      !validation?.valid || messageCursorAhead || forgedDeletionCursor || hello.fullSyncPending === true
+    );
     const deletionSyncRequired = usesDeletionBarrier && (fullSyncRequired || (hello.deletionCursor ?? 0) < ledger.currentSequence);
     if (usesDeletionBarrier && validation?.valid && hello.deletionGeneration) {
       // A client may have committed the snapshot locally while its ACK was lost.
@@ -2014,6 +2065,11 @@ export class HostService extends EventEmitter {
       appVersion,
       deletionSyncRequired,
       deletionSnapshotId: null,
+      deletionSnapshotAcked: false,
+      fullSyncRequired,
+      historySyncStarted: false,
+      historySyncReady: false,
+      historySyncTarget: this.maxSeq,
     });
     this.publish("status");
     this.sendToSocket(socket, {
@@ -2049,6 +2105,7 @@ export class HostService extends EventEmitter {
     const snapshotId = randomUUID();
     if (!this.store.markDeletionEventsDelivered(entry.peer.deviceId, state.generation, state.currentSequence)) return;
     entry.deletionSyncRequired = true;
+    entry.deletionSnapshotAcked = false;
     entry.deletionSnapshotId = snapshotId;
     for (let page = 0; page < pages; page += 1) {
       this.sendToSocket(socket, {
@@ -2102,6 +2159,11 @@ export class HostService extends EventEmitter {
       appVersion,
       deletionSyncRequired: usesDeletionBarrier,
       deletionSnapshotId: null,
+      deletionSnapshotAcked: false,
+      fullSyncRequired: usesDeletionBarrier,
+      historySyncStarted: false,
+      historySyncReady: false,
+      historySyncTarget: this.maxSeq,
     });
     this.pairing = null;
     this.phoneOnline = true;
