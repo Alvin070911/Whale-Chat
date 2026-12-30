@@ -2187,8 +2187,7 @@ export class HostService extends EventEmitter {
       // Give the restored message a fresh sequence so offline peers whose cursor
       // already passed the original sequence can receive it through incremental sync.
       const restoredMessage = { ...entry.message, seq: (this.maxSeq = this.store.nextSeq()) };
-      this.store.insert(restoredMessage);
-      this.store.forgetDeletion(id);
+      this.store.restoreDeletedMessage(restoredMessage);
       this.send({ type: "msg", message: restoredMessage });
       restored.push(id);
     }
@@ -2202,10 +2201,9 @@ export class HostService extends EventEmitter {
 
   deleteMessage(id: string): void {
     const target = this.messages.find((m) => m.id === id);
-    this.store.delete(id);
+    this.store.deleteAndRecordDeletion(id);
     this.cancelTranslationJobsForMessage(id);
     this.emitTranslation({ chatId: target?.chatId ?? "", messageId: id, status: "removed" });
-    this.store.recordDeletion(id);
     if (target) this.rememberForUndo(target);
     this.messages = this.messages.filter((m) => m.id !== id);
     this.publish("message-delete", { id });
