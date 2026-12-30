@@ -69,7 +69,10 @@ export class MediaHttpServer {
       });
     });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
       server.listen(port, "0.0.0.0", () => {
         const address = server.address();
         if (address && typeof address === "object") this.port = address.port;
