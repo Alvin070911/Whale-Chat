@@ -161,6 +161,37 @@ describe("MessageStore 删除墓碑", () => {
     }
   });
 
+  it("消息删除和撤销在数据库中原子更新消息行与删除墓碑", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-atomic-delete-"));
+    const dbPath = path.join(dir, "messages.sqlite");
+    try {
+      const store = MessageStore.open(dbPath);
+      const message: WhaleMessage = {
+        id: "atomic-message",
+        chatId: "chat",
+        sender: "pc",
+        ts: Date.now(),
+        seq: 1,
+        status: "sent",
+        payload: { type: "text", text: "atomic" },
+      };
+      store.insert(message);
+      store.deleteAndRecordDeletion(message.id);
+      expect(store.messageById(message.id)).toBeNull();
+      expect(store.hasDeletion(message.id)).toBe(true);
+      expect(store.deletedMessageIds()).toContain(message.id);
+
+      const restored = { ...message, seq: 2 };
+      store.restoreDeletedMessage(restored);
+      expect(store.messageById(message.id)?.seq).toBe(2);
+      expect(store.hasDeletion(message.id)).toBe(false);
+      expect(store.deletedMessageIds()).not.toContain(message.id);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 describe("MessageStore 持久化同步游标", () => {
   it("删除墓碑按配对设备分别确认，离线设备不会漏收删除记录", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-deletions-"));
