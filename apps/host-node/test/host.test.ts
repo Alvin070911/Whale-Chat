@@ -1251,6 +1251,49 @@ describe("HostService WebSocket lifecycle", () => {
     }
   }, 20000);
 
+  it("stop 后可在同一 HostService 实例上重新启动全部监听", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-restart-"));
+    const host2 = new HostService(resolvePaths(dir));
+    host2.wsPort = 0;
+    host2.mediaPort = 0;
+    host2.apiPort = 0;
+
+    const probe = async (): Promise<void> => {
+      const ws = await fetch("http://127.0.0.1:" + host2.wsPort + "/");
+      expect(ws.status).toBe(200);
+      expect(await ws.text()).toBe("whalechat-ws");
+
+      const media = await fetch("http://127.0.0.1:" + host2.mediaPort + "/restart-probe");
+      expect(media.status).toBe(404);
+
+      const api = await fetch("http://127.0.0.1:" + host2.apiPort + "/state", {
+        headers: { "x-whale-token": host2.apiToken },
+      });
+      expect(api.status).toBe(200);
+    };
+
+    try {
+      host2.init();
+      await host2.start();
+      expect(host2.state).toBe("running");
+      await probe();
+
+      await host2.stop();
+      expect(host2.state).toBe("stopped");
+      await expect(fetch("http://127.0.0.1:" + host2.apiPort + "/state", {
+        headers: { "x-whale-token": host2.apiToken },
+        signal: AbortSignal.timeout(500),
+      })).rejects.toBeTruthy();
+
+      await host2.start();
+      expect(host2.state).toBe("running");
+      await probe();
+    } finally {
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
   it("直接 dispose 时等待全部服务关闭，且并发 dispose 只执行一次", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-dispose-"));
     const host2 = new HostService(resolvePaths(dir));
