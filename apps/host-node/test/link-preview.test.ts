@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { LinkPreviewer, isPrivateIp, type LinkResolution } from "../src/link-preview.js";
+import { LinkPreviewer, isPrivateIp, pinnedLookupResult, type LinkResolution } from "../src/link-preview.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
 const PDF = Buffer.from("%PDF-1.4\nhello pdf\n");
@@ -327,6 +327,15 @@ describe("直链资源 → 原生消息", () => {
     ]);
     const outputs = await previewer.enrich("https://example.com/big.png");
     expect(outputs).toEqual([{ type: "text", text: "https://example.com/big.png" }]);
+  });
+});
+
+describe("固定 DNS lookup 回调", () => {
+  it("按 Node 的 all 选项返回地址数组或单地址", () => {
+    expect(pinnedLookupResult("203.0.113.10", 4, false)).toBe("203.0.113.10");
+    expect(pinnedLookupResult("203.0.113.10", 4, true)).toEqual([
+      { address: "203.0.113.10", family: 4 },
+    ]);
   });
 });
 
