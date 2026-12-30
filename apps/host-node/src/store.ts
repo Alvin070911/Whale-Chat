@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
 import {
   MessageStatus, WhaleMessage, messageFromJson, messageToJson, toMessageStatus,
 } from "@whale/protocol";
@@ -483,6 +484,56 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       db.prepare("DELETE FROM meta WHERE key = 'deleted_ids'").run();
     }
     db.exec("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) SELECT id, deleted_at FROM deleted_messages");
+    // Ordered deletion events provide a durable generation/sequence checkpoint.
+    // The permanent ID ledger remains authoritative; this log is not compacted yet.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS deletion_events (
+        seq INTEGER PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('deleted', 'restored')),
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_deletion_events_message ON deletion_events(message_id, seq);
+      CREATE TABLE IF NOT EXISTS deletion_devices (
+        device_id TEXT PRIMARY KEY,
+        generation TEXT NOT NULL,
+        acknowledged_seq INTEGER NOT NULL DEFAULT 0,
+        delivered_seq INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    const generationRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_generation'").get() as Row | undefined;
+    if (!generationRow) {
+      db.prepare("INSERT INTO meta(key, value) VALUES('deletion_generation', ?)").run(randomUUID());
+    }
+    const sequenceRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_sequence'").get() as Row | undefined;
+    if (!sequenceRow) db.prepare("INSERT INTO meta(key, value) VALUES('deletion_sequence', '0')").run();
+    const fenceRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_compacted_through'").get() as Row | undefined;
+    if (!fenceRow) db.prepare("INSERT INTO meta(key, value) VALUES('deletion_compacted_through', '0')").run();
+    const eventSchemaRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_event_schema'").get() as Row | undefined;
+    if (!eventSchemaRow) {
+      // Backfill the currently active legacy IDs exactly once. Historical IDs remain
+      // protected by deleted_message_ids; no TTL or automatic compaction is enabled.
+      let sequence = Number(db.prepare("SELECT value FROM meta WHERE key = 'deletion_sequence'").get() as { value: string } | undefined)?.value ?? 0;
+      const insertEvent = db.prepare(
+        "INSERT OR IGNORE INTO deletion_events(seq, message_id, action, created_at) VALUES(?, ?, 'deleted', ?)",
+      );
+      const legacyRows = db.prepare(
+        "SELECT id, deleted_at FROM deleted_message_ids ORDER BY deleted_at ASC, rowid ASC",
+      ).all() as Row[];
+      for (const row of legacyRows) {
+        sequence += 1;
+        insertEvent.run(sequence, text(row, "id"), int(row, "deleted_at"));
+      }
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'deletion_sequence'").run(String(sequence));
+      db.prepare("INSERT INTO meta(key, value) VALUES('deletion_event_schema', '1')").run();
+    }
+    const currentGeneration = String(
+      (db.prepare("SELECT value FROM meta WHERE key = 'deletion_generation'").get() as { value: string }).value,
+    );
+    db.prepare(
+      "INSERT OR IGNORE INTO deletion_devices(device_id, generation, acknowledged_seq, delivered_seq) " +
+      "SELECT device_id, ?, 0, 0 FROM peers",
+    ).run(currentGeneration);
     db.exec(`
       CREATE TABLE IF NOT EXISTS stickers (
       id TEXT PRIMARY KEY,
@@ -656,13 +707,25 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       .prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(key, value);
   }
-  /** Durable deletion tombstone: peers may be offline across arbitrarily many deletions. */
+  private appendDeletionEvent(id: string, action: "deleted" | "restored"): number {
+    const next = this.deletionLedgerState().currentSequence + 1;
+    this.db.prepare(
+      "INSERT INTO deletion_events(seq, message_id, action, created_at) VALUES(?, ?, ?, ?)",
+    ).run(next, id, action, Date.now());
+    this.setMeta("deletion_sequence", String(next));
+    return next;
+  }
+
+  /** Durable deletion tombstone and ordered event: peers may be offline indefinitely. */
   recordDeletion(id: string): void {
     if (!id) return;
     const deletedAt = Date.now();
     this.transaction(() => {
+      if (!this.hasDeletion(id)) {
+        this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+        this.appendDeletionEvent(id, "deleted");
+      }
       this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
-      this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
     });
   }
 
@@ -671,9 +734,10 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return !!this.db.prepare("SELECT 1 FROM deleted_message_ids WHERE id = ?").get(id);
   }
 
-  /** Undoing a deletion removes its tombstone before the next peer reconnects. */
+  /** Undoing a deletion appends a restoration event; the sequence itself never rewinds. */
   forgetDeletion(id: string): void {
     this.transaction(() => {
+      if (this.hasDeletion(id)) this.appendDeletionEvent(id, "restored");
       this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM deleted_message_ids WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM deletion_acks WHERE message_id = ?").run(id);
@@ -698,6 +762,126 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       .prepare("SELECT id FROM deleted_message_ids ORDER BY deleted_at DESC, rowid DESC")
       .all() as Row[];
     return rows.map((row) => text(row, "id"));
+  }
+
+  /** Durable host deletion checkpoint used by the staged generation/fence rollout. */
+  deletionLedgerState(): { generation: string; currentSequence: number; compactedThrough: number } {
+    const generation = this.getMeta("deletion_generation");
+    if (!generation) throw new Error("deletion ledger generation is missing");
+    const parse = (key: string): number => {
+      const value = Number(this.getMeta(key) ?? "0");
+      if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid deletion ledger value: " + key);
+      return value;
+    };
+    return {
+      generation,
+      currentSequence: parse("deletion_sequence"),
+      compactedThrough: parse("deletion_compacted_through"),
+    };
+  }
+
+  /**
+   * Rotate the host epoch after a detected database rollback. Preserve the permanent
+   * ID ledger, rebuild a contiguous snapshot sequence, and invalidate every peer cursor.
+   */
+  rotateDeletionGenerationForRestore(): { generation: string; currentSequence: number; compactedThrough: number } {
+    const generation = randomUUID();
+    this.transaction(() => {
+      this.db.exec("DELETE FROM deletion_events");
+      this.setMeta("deletion_generation", generation);
+      this.setMeta("deletion_sequence", "0");
+      this.setMeta("deletion_compacted_through", "0");
+      this.db.prepare(
+        "UPDATE deletion_devices SET generation = ?, acknowledged_seq = 0, delivered_seq = 0",
+      ).run(generation);
+      const deleted = this.db.prepare(
+        "SELECT id, deleted_at FROM deleted_message_ids ORDER BY deleted_at ASC, rowid ASC",
+      ).all() as Row[];
+      for (const row of deleted) {
+        this.appendDeletionEvent(text(row, "id"), "deleted");
+      }
+    });
+    return this.deletionLedgerState();
+  }
+
+  deletionEventsAfter(
+    sequence: number,
+    limit = 500,
+  ): { sequence: number; messageId: string; action: "deleted" | "restored"; createdAt: number }[] {
+    const rows = this.db.prepare(
+      "SELECT seq, message_id, action, created_at FROM deletion_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+    ).all(Math.max(0, Math.floor(sequence)), safeQueryLimit(limit, 500)) as Row[];
+    return rows.map((row) => ({
+      sequence: int(row, "seq"),
+      messageId: text(row, "message_id"),
+      action: text(row, "action") as "deleted" | "restored",
+      createdAt: int(row, "created_at"),
+    }));
+  }
+
+  /** Record the highest event sequence actually sent to a currently paired device. */
+  markDeletionEventsDelivered(deviceId: string, generation: string, through: number): boolean {
+    const state = this.deletionLedgerState();
+    if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
+        through < state.compactedThrough || through > state.currentSequence ||
+        !this.findPeer(deviceId)) return false;
+    const result = this.db.prepare(
+      "UPDATE deletion_devices SET delivered_seq = MAX(delivered_seq, ?) WHERE device_id = ? AND generation = ?",
+    ).run(through, deviceId, generation);
+    if (Number(result.changes) > 0) return true;
+    const existing = this.db.prepare(
+      "SELECT delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+    ).get(deviceId, generation) as Row | undefined;
+    return !!existing && int(existing, "delivered_seq") >= through;
+  }
+
+  /** Accept only monotonic ACKs bounded by the sequence the host actually delivered. */
+  acknowledgeDeletionCursor(deviceId: string, generation: string, through: number): boolean {
+    const state = this.deletionLedgerState();
+    if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
+        through < state.compactedThrough || through > state.currentSequence) return false;
+    const current = this.db.prepare(
+      "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+    ).get(deviceId, generation) as Row | undefined;
+    if (!current) return false;
+    const acknowledged = int(current, "acknowledged_seq");
+    const delivered = int(current, "delivered_seq");
+    if (through < acknowledged || through > delivered) return false;
+    this.db.prepare(
+      "UPDATE deletion_devices SET acknowledged_seq = ? WHERE device_id = ? AND generation = ?",
+    ).run(through, deviceId, generation);
+    return true;
+  }
+
+  /** A reconnect cursor must match this host generation and cannot exceed its durable ACK. */
+  validateDeletionCursor(
+    deviceId: string,
+    generation: string | null | undefined,
+    cursor: number,
+  ): { valid: boolean; reason: "ok" | "unknown-device" | "generation-mismatch" | "invalid-cursor" | "below-fence" | "ahead-of-ack" | "stale-cursor" } {
+    const state = this.deletionLedgerState();
+    if (!this.findPeer(deviceId)) return { valid: false, reason: "unknown-device" };
+    if (!generation || generation !== state.generation) return { valid: false, reason: "generation-mismatch" };
+    if (!Number.isSafeInteger(cursor) || cursor < 0) return { valid: false, reason: "invalid-cursor" };
+    if (cursor < state.compactedThrough) return { valid: false, reason: "below-fence" };
+    const row = this.db.prepare(
+      "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+    ).get(deviceId, generation) as Row | undefined;
+    if (!row || cursor < int(row, "acknowledged_seq")) return { valid: false, reason: "stale-cursor" };
+    if (cursor > int(row, "delivered_seq")) return { valid: false, reason: "ahead-of-ack" };
+    return { valid: true, reason: "ok" };
+  }
+
+  /** Safe checkpoint candidate: the minimum contiguous ACK among every still-authorized device. */
+  deletionCompactionCandidate(): number {
+    const state = this.deletionLedgerState();
+    const peers = this.listPeers();
+    if (peers.length === 0) return state.currentSequence;
+    const cursors = this.db.prepare(
+      "SELECT device_id, acknowledged_seq FROM deletion_devices WHERE generation = ?",
+    ).all(state.generation) as Row[];
+    const byDevice = new Map(cursors.map((row) => [text(row, "device_id"), int(row, "acknowledged_seq")]));
+    return peers.reduce((minimum, peer) => Math.min(minimum, byDevice.get(peer.deviceId) ?? 0), state.currentSequence);
   }
 
   /** ACKs are scoped to the authenticated socket's device; retain a tombstone until every paired device applies it. */
@@ -1282,20 +1466,24 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("DELETE FROM messages WHERE id = ?").run(id);
   }
 
-  /** Atomically remove a message and persist both its pending delivery tombstone and permanent ID guard. */
+  /** Atomically remove a message and persist both its tombstone and ordered deletion event. */
   deleteAndRecordDeletion(id: string): void {
     if (!id) return;
     const deletedAt = Date.now();
     this.transaction(() => {
       this.delete(id);
+      if (!this.hasDeletion(id)) {
+        this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+        this.appendDeletionEvent(id, "deleted");
+      }
       this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
-      this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
     });
   }
 
-  /** Atomically restore an undone deletion and release its ID from both tombstone ledgers. */
+  /** Atomically restore an undone deletion and append its ordered restoration event. */
   restoreDeletedMessage(message: WhaleMessage): void {
     this.transaction(() => {
+      if (this.hasDeletion(message.id)) this.appendDeletionEvent(message.id, "restored");
       this.insert(message);
       this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(message.id);
       this.db.prepare("DELETE FROM deleted_message_ids WHERE id = ?").run(message.id);
@@ -1469,11 +1657,17 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     };
   }
 
-  /** 保存（或更新）一台设备，不再清掉其他设备。 */
+  /** 保存（或更新）一台设备，不再清掉其他设备；新设备 epoch 从当前 generation 的 0 游标开始。 */
   savePeer(peer: Peer): void {
-    this.db
-      .prepare("INSERT OR REPLACE INTO peers(device_id, name, public_key, paired_at) VALUES(?, ?, ?, ?)")
-      .run(peer.deviceId, peer.name, peer.publicKeyBase64, peer.pairedAt);
+    this.transaction(() => {
+      this.db
+        .prepare("INSERT OR REPLACE INTO peers(device_id, name, public_key, paired_at) VALUES(?, ?, ?, ?)")
+        .run(peer.deviceId, peer.name, peer.publicKeyBase64, peer.pairedAt);
+      const generation = this.deletionLedgerState().generation;
+      this.db.prepare(
+        "INSERT OR IGNORE INTO deletion_devices(device_id, generation, acknowledged_seq, delivered_seq) VALUES(?, ?, 0, 0)",
+      ).run(peer.deviceId, generation);
+    });
   }
 
   /** 所有已配对设备（最新在前）。 */
@@ -1503,11 +1697,17 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   }
 
   removePeer(deviceId: string): void {
-    this.db.prepare("DELETE FROM peers WHERE device_id = ?").run(deviceId);
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM peers WHERE device_id = ?").run(deviceId);
+      this.db.prepare("DELETE FROM deletion_devices WHERE device_id = ?").run(deviceId);
+    });
   }
 
   clearPeer(): void {
-    this.db.exec("DELETE FROM peers");
+    this.transaction(() => {
+      this.db.exec("DELETE FROM peers");
+      this.db.exec("DELETE FROM deletion_devices");
+    });
   }
 
   saveMedia(record: MediaRecord): void {

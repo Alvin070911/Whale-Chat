@@ -53,7 +53,15 @@ object Wire {
         put("body", body)
     }
 
-    fun hello(deviceId: String, name: String, platform: String, appVersion: String, since: Long): String =
+    fun hello(
+        deviceId: String,
+        name: String,
+        platform: String,
+        appVersion: String,
+        since: Long,
+        deletionGeneration: String? = null,
+        deletionCursor: Long = 0L,
+    ): String =
         frame(
             "hello",
             buildJsonObject {
@@ -62,6 +70,8 @@ object Wire {
                 put("platform", JsonPrimitive(platform))
                 put("appVersion", JsonPrimitive(appVersion))
                 put("since", JsonPrimitive(since))
+                if (deletionGeneration != null) put("deletionGeneration", JsonPrimitive(deletionGeneration))
+                put("deletionCursor", JsonPrimitive(deletionCursor))
             },
         ).toString()
 
@@ -69,7 +79,7 @@ object Wire {
         token: String,
         deviceName: String,
         publicKeyBase64: String,
-        appVersion: String = "0.3.0",
+        appVersion: String = "0.4.0",
     ): String =
         frame(
             "pair.request",
@@ -137,6 +147,16 @@ object Wire {
             "deletions.ack",
             buildJsonObject {
                 put("ids", kotlinx.serialization.json.JsonArray(ids.map { JsonPrimitive(it) }))
+            },
+        ).toString()
+
+    fun deletionSnapshotAck(snapshotId: String, generation: String, through: Long): String =
+        frame(
+            "deletion.snapshot.ack",
+            buildJsonObject {
+                put("snapshotId", JsonPrimitive(snapshotId))
+                put("generation", JsonPrimitive(generation))
+                put("through", JsonPrimitive(through))
             },
         ).toString()
 

@@ -10,8 +10,15 @@ import com.whalechat.whalechat.protocol.Wire
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
+/** 本地删除同步检查点。 */
+data class DeletionCheckpoint(val generation: String?, val sequence: Long)
+
 /** 手机本地 SQLite：聊过的消息和会话列表，断网也能看。 */
-class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db", null, 4) {
+class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db", null, 5) {
+    init {
+        // WAL keeps committed message/cursor transactions durable across process restarts.
+        setWriteAheadLoggingEnabled(true)
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -34,6 +41,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN sender_id TEXT") }
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq)")
         db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS deletion_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execSQL(
             "INSERT OR IGNORE INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0))",
         )
@@ -75,6 +83,9 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
             db.execSQL(
                 "INSERT OR IGNORE INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0))",
             )
+        }
+        if (oldVersion < 5) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS deletion_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         }
     }
 
@@ -118,23 +129,83 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
      * Apply a server deletion batch atomically. The sync high-water mark is deliberately
      * retained so a restart cannot request history from before messages already observed.
      */
-    fun deleteMany(ids: Collection<String>): Int {
+    fun deleteMany(ids: Collection<String>): Int = applyDeletionBatch(ids)
+
+    /**
+     * Atomically apply a deletion page and, on the final page, persist its host
+     * generation/cursor in the same SQLite transaction. A crash before the last
+     * page leaves the old cursor so the host safely replays the full snapshot.
+     */
+    fun applyDeletionBatch(
+        ids: Collection<String>,
+        checkpointGeneration: String? = null,
+        checkpointSequence: Long? = null,
+    ): Int {
+        require((checkpointGeneration == null) == (checkpointSequence == null)) {
+            "deletion checkpoint generation and sequence must be supplied together"
+        }
+        require(checkpointSequence == null || checkpointSequence >= 0L) {
+            "deletion checkpoint sequence must not be negative"
+        }
         val uniqueIds = ids.asSequence().filter { it.isNotBlank() }.distinct().toList()
-        if (uniqueIds.isEmpty()) return 0
+        if (uniqueIds.isEmpty() && checkpointGeneration == null) return 0
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val statement = db.compileStatement("DELETE FROM messages WHERE id = ?")
-            val removed = try {
-                uniqueIds.sumOf { id ->
-                    statement.bindString(1, id)
-                    statement.executeUpdateDelete().also { statement.clearBindings() }
+            var removed = 0
+            if (uniqueIds.isNotEmpty()) {
+                val statement = db.compileStatement("DELETE FROM messages WHERE id = ?")
+                try {
+                    removed = uniqueIds.sumOf { id ->
+                        statement.bindString(1, id)
+                        statement.executeUpdateDelete().also { statement.clearBindings() }
+                    }
+                } finally {
+                    statement.close()
                 }
-            } finally {
-                statement.close()
+            }
+            if (checkpointGeneration != null && checkpointSequence != null) {
+                val generation = ContentValues().apply {
+                    put("key", "generation")
+                    put("value", checkpointGeneration)
+                }
+                val sequence = ContentValues().apply {
+                    put("key", "sequence")
+                    put("value", checkpointSequence.toString())
+                }
+                db.insertWithOnConflict("deletion_meta", null, generation, SQLiteDatabase.CONFLICT_REPLACE)
+                db.insertWithOnConflict("deletion_meta", null, sequence, SQLiteDatabase.CONFLICT_REPLACE)
             }
             db.setTransactionSuccessful()
             return removed
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Read the last deletion snapshot only after its local SQLite commit. */
+    fun deletionCheckpoint(): DeletionCheckpoint {
+        var generation: String? = null
+        var sequence = 0L
+        readableDatabase.rawQuery("SELECT key, value FROM deletion_meta", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                when (cursor.getString(0)) {
+                    "generation" -> generation = cursor.getString(1)
+                    "sequence" -> sequence = cursor.getString(1).toLongOrNull() ?: 0L
+                }
+            }
+        }
+        return DeletionCheckpoint(generation, sequence)
+    }
+
+    /** Reset local messages only when the host explicitly requires an authoritative full-history sync. */
+    fun clearMessagesForFullSync() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("messages", null, null)
+            db.execSQL("UPDATE app_meta SET value = 0 WHERE key = 'message_seq'")
+            db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
@@ -166,6 +237,23 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
             if (cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getLong(0)
         }
         return 0L
+    }
+
+    /** Advance the durable sync high-water mark to the host's welcome cursor after the final page. */
+    fun advanceMessageCursor(sequence: Long) {
+        require(sequence >= 0L) { "message cursor must not be negative" }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("INSERT OR IGNORE INTO app_meta(key, value) VALUES('message_seq', 0)")
+            db.execSQL(
+                "UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'",
+                arrayOf(sequence),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     private fun query(sql: String, args: Array<String>? = null): List<ChatMessage> {

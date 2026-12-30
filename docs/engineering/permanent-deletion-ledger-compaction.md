@@ -13,7 +13,9 @@ A TTL or age-based cleanup of `deleted_message_ids` is unsafe. An offline device
 
 A deleted ID is safe to forget only if the system can prove that no accepted peer can ever replay it. The current protocol does not provide that proof: message IDs are opaque, peers may be offline indefinitely, and a newly paired device receives the full historical deleted-ID set.
 
-Therefore this change deliberately does **not** delete rows from `deleted_message_ids`.
+The host now persists a deletion generation, ordered delete/restore event sequence, per-device delivered and acknowledged cursors, and a compacted-through fence. Android 0.4.0+ sends its generation/cursor on reconnect, applies generation-bound paged snapshots, stores the cursor in the same SQLite transaction as the final page, and ACKs only after commit. The host rejects mutating frames until the snapshot barrier is acknowledged. Legacy clients remain on the existing per-ID tombstone protocol.
+
+This release deliberately does **not** delete rows from `deleted_message_ids` or advance the compaction fence.
 
 ## Recommended bounded representation: generation + sequence fence
 
@@ -36,13 +38,19 @@ Introduce a protocol/storage migration before enabling compaction:
 - Undo-delete must issue a new message sequence and must be represented after the fence so it cannot be hidden by compaction.
 - Backups and database restore must preserve generation/fence consistency. Restoring a DB older than a device cursor must force a new generation and full resync.
 
-## Rollout plan
+## Current rollout status
 
-1. Add schema and protocol fields behind a disabled feature flag.
-2. Add host tests for offline devices, unpair/re-pair, stale generation, cursor forgery, DB restore, and concurrent delete/ACK.
-3. Add Android persistent cursor/generation tests, including crash between local deletion and ACK.
-4. Enable full-snapshot barrier while retaining the existing permanent ID ledger.
-5. Collect telemetry on device cursors and compaction eligibility.
-6. Enable bounded compaction only after all supported clients implement the barrier.
+- [x] Host schema migration for generation, monotonic event sequence, per-device delivered/ACK cursors, and compaction candidate.
+- [x] Android 0.4.0+ generation/cursor handshake and paged full-snapshot barrier.
+- [x] Final Android snapshot page and local deletion mutations are committed atomically before ACK.
+- [x] Host gates new message/edit/delete operations while the deletion barrier is pending.
+- [x] New device epochs start at cursor zero; unpair removes the old epoch and its cursor.
+- [x] Host regression tests cover offline reconnect, re-pair, stale generation, cursor forgery, concurrent delete/ACK/undo, and backup restore.
+- [x] Android Robolectric and emulator instrumentation tests cover WAL reopen and the commit-before-ACK crash boundary.
+- [ ] Real-device process-kill testing on a physical Android handset.
+- [ ] Operational telemetry and long-duration soak testing.
+- [ ] Bounded deletion-ID compaction. This remains intentionally disabled.
 
-Until those steps ship, the current permanent ID ledger is intentionally unbounded. This trades disk growth for deletion correctness and is safer than a TTL-based cleanup.
+A backup restore that presents a client cursor beyond the host's durably delivered cursor triggers a full authoritative message resync and a fresh deletion snapshot. The restored host database remains authoritative; backups cannot reconstruct mutations that were never included in the restored image.
+
+Until every supported client has the barrier and long-offline behavior is operationally verified, the permanent ID ledger is intentionally unbounded. This trades disk growth for deletion correctness and is safer than a TTL-based cleanup.

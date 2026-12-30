@@ -141,9 +141,12 @@ export interface FrameBase { frameId?: string }
 export interface HelloFrame extends FrameBase {
   type: "hello"; deviceId: string; deviceName: string; platform: string;
   appVersion: string; since: number;
+  deletionGeneration?: string; deletionCursor?: number;
 }
 export interface WelcomeFrame extends FrameBase {
   type: "welcome"; serverName: string; cursor: number; paired: boolean;
+  deletionGeneration?: string; deletionSequence?: number; deletionFence?: number;
+  deletionSyncRequired?: boolean; fullSyncRequired?: boolean;
 }
 export interface PairRequestFrame extends FrameBase {
   type: "pair.request"; token: string; deviceName: string; devicePublicKey: string; appVersion?: string;
@@ -167,6 +170,16 @@ export interface DeleteFrame extends FrameBase { type: "delete"; messageId: stri
 /** 删除墓碑：手机重连时拿这份列表清掉本地残留（主机已经删掉的消息）。 */
 export interface DeletionsFrame extends FrameBase { type: "deletions"; ids: string[] }
 export interface DeletionsAckFrame extends FrameBase { type: "deletions.ack"; ids: string[] }
+/** Complete deletion snapshot page; the client ACKs only after all pages are committed locally. */
+export interface DeletionSnapshotFrame extends FrameBase {
+  type: "deletion.snapshot";
+  snapshotId: string; generation: string; through: number;
+  page: number; pages: number; ids: string[];
+}
+export interface DeletionSnapshotAckFrame extends FrameBase {
+  type: "deletion.snapshot.ack";
+  snapshotId: string; generation: string; through: number;
+}
 export interface CallFrame extends FrameBase {
   type: "call"; callId: string; signal: CallSignal; media: string;
   sdp?: string; candidate?: string;
@@ -213,7 +226,7 @@ export interface ErrorFrame extends FrameBase { type: "error"; code: string; mes
 export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
   | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | ConversationsFrame
-  | DeleteFrame | DeletionsFrame | DeletionsAckFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
+  | DeleteFrame | DeletionsFrame | DeletionsAckFrame | DeletionSnapshotFrame | DeletionSnapshotAckFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
   | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame;
 
 export function frameToJson(frame: WireFrame): Json {
@@ -235,9 +248,18 @@ function bodyToJson(frame: WireFrame): Json {
       return {
         deviceId: frame.deviceId, deviceName: frame.deviceName, platform: frame.platform,
         appVersion: frame.appVersion, since: frame.since,
+        ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
+        ...(frame.deletionCursor !== undefined ? { deletionCursor: frame.deletionCursor } : {}),
       };
     case "welcome":
-      return { serverName: frame.serverName, cursor: frame.cursor, paired: frame.paired };
+      return {
+        serverName: frame.serverName, cursor: frame.cursor, paired: frame.paired,
+        ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
+        ...(frame.deletionSequence !== undefined ? { deletionSequence: frame.deletionSequence } : {}),
+        ...(frame.deletionFence !== undefined ? { deletionFence: frame.deletionFence } : {}),
+        ...(frame.deletionSyncRequired !== undefined ? { deletionSyncRequired: frame.deletionSyncRequired } : {}),
+        ...(frame.fullSyncRequired !== undefined ? { fullSyncRequired: frame.fullSyncRequired } : {}),
+      };
     case "pair.request":
       return {
         token: frame.token, deviceName: frame.deviceName, devicePublicKey: frame.devicePublicKey,
@@ -282,6 +304,13 @@ function bodyToJson(frame: WireFrame): Json {
     case "deletions":
     case "deletions.ack":
       return { ids: frame.ids };
+    case "deletion.snapshot":
+      return {
+        snapshotId: frame.snapshotId, generation: frame.generation, through: frame.through,
+        page: frame.page, pages: frame.pages, ids: frame.ids,
+      };
+    case "deletion.snapshot.ack":
+      return { snapshotId: frame.snapshotId, generation: frame.generation, through: frame.through };
     case "space":
     case "deco":
     case "calendar":
@@ -319,6 +348,8 @@ export function frameFromJson(json: Json): WireFrame {
         platform: reqString(body, "platform"),
         appVersion: optString(body, "appVersion") ?? "",
         since: optInt(body, "since") ?? 0,
+        deletionGeneration: optString(body, "deletionGeneration"),
+        deletionCursor: optInt(body, "deletionCursor"),
       };
     case "welcome":
       return {
@@ -326,6 +357,11 @@ export function frameFromJson(json: Json): WireFrame {
         serverName: reqString(body, "serverName"),
         cursor: reqInt(body, "cursor"),
         paired: optBool(body, "paired") ?? true,
+        deletionGeneration: optString(body, "deletionGeneration"),
+        deletionSequence: optInt(body, "deletionSequence"),
+        deletionFence: optInt(body, "deletionFence"),
+        deletionSyncRequired: optBool(body, "deletionSyncRequired"),
+        fullSyncRequired: optBool(body, "fullSyncRequired"),
       };
     case "pair.request":
       return {
@@ -423,6 +459,33 @@ export function frameFromJson(json: Json): WireFrame {
       const raw = body["ids"];
       const list = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
       return { ...base, type, ids: list };
+    }
+    case "deletion.snapshot": {
+      const raw = body["ids"];
+      if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+        throw new ProtocolError("deletion snapshot ids 应为字符串数组", "ids");
+      }
+      const page = reqInt(body, "page");
+      const pages = reqInt(body, "pages");
+      const through = reqInt(body, "through");
+      if (pages < 1 || page < 0 || page >= pages || through < 0) {
+        throw new ProtocolError("deletion snapshot 页信息无效", "page");
+      }
+      return {
+        ...base, type, snapshotId: reqNonEmptyString(body, "snapshotId"),
+        generation: reqNonEmptyString(body, "generation"), through, page, pages,
+        ids: raw as string[],
+      };
+    }
+    case "deletion.snapshot.ack": {
+      const through = reqInt(body, "through");
+      if (through < 0) throw new ProtocolError("deletion snapshot cursor 无效", "through");
+      return {
+        ...base, type,
+        snapshotId: reqNonEmptyString(body, "snapshotId"),
+        generation: reqNonEmptyString(body, "generation"),
+        through,
+      };
     }
     case "space":
     case "deco":

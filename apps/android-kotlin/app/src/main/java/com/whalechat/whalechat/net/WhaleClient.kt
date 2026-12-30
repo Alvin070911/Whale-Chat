@@ -91,8 +91,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private var reconnectJob: Job? = null
     private var retry = 0
     private var closing = false
-    private var maxSeq = 0L
+    private var maxSeq = store.maxSeq()
+    private var syncTargetCursor = 0L
     private val frameLock = Mutex()
+    private var pendingDeletionSnapshotId: String? = null
+    private var pendingDeletionSnapshotGeneration: String? = null
+    private var pendingDeletionSnapshotThrough: Long? = null
+    private var pendingDeletionSnapshotPages = 0
+    private val receivedDeletionSnapshotPages = mutableSetOf<Int>()
+    private var lastAppliedDeletionSnapshotId: String? = null
+    private var pendingFullSyncReset = false
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages
@@ -964,13 +972,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     )
                     return
                 }
+                val deletionCheckpoint = store.deletionCheckpoint()
                 webSocket.send(
                     Wire.hello(
                         deviceId = prefs.deviceId ?: "",
                         name = prefs.deviceName,
                         platform = "android",
-                        appVersion = "0.3.0",
+                        appVersion = "0.4.0",
                         since = maxSeq,
+                        deletionGeneration = deletionCheckpoint.generation,
+                        deletionCursor = deletionCheckpoint.sequence,
                     ),
                 )
                 val saved = master ?: prefs.master()
@@ -984,6 +995,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 if (socket !== webSocket || closing) return
                 scope.launch {
                     frameLock.withLock {
+                        // A callback may already be queued when reconnect replaces the socket.
+                        // Re-check inside the serialized critical section before it can mutate SQLite.
+                        if (socket !== webSocket || closing) return@withLock
                         try {
                             handleRaw(text)
                         } catch (error: Exception) {
@@ -1098,7 +1112,13 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 retry = 0
                 frame.str("serverName")?.let { _hostName.value = it }
                 val cursor = frame.long("cursor") ?: 0L
-                if (cursor > maxSeq) send(Wire.syncRequest(maxSeq))
+                syncTargetCursor = cursor
+                pendingFullSyncReset = frame.bool("fullSyncRequired") == true
+                if (pendingFullSyncReset) {
+                    send(Wire.syncRequest(0L))
+                } else if (cursor > maxSeq) {
+                    send(Wire.syncRequest(maxSeq))
+                }
                 requestDeco()
                 // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
                 sendSpace("list")
@@ -1185,10 +1205,24 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
             "sync.res" -> {
                 val list = frame.array("messages") ?: return
+                if (pendingFullSyncReset) {
+                    // A generation mismatch or host restore invalidates the incremental cursor.
+                    // Clear once, then rebuild from the authoritative sequence-ordered snapshot.
+                    store.clearMessagesForFullSync()
+                    _messages.value = emptyList()
+                    maxSeq = 0L
+                    pendingFullSyncReset = false
+                }
                 list.forEach { applyIncoming(ChatMessage.fromJson(it)) }
                 if (frame.bool("hasMore") == true) {
                     send(Wire.syncRequest(maxSeq))
                 } else {
+                    // The last active message may have been deleted. Advance to the
+                    // welcome high-water mark so reconnect does not replay the same tail forever.
+                    if (syncTargetCursor > maxSeq) {
+                        maxSeq = syncTargetCursor
+                        store.advanceMessageCursor(syncTargetCursor)
+                    }
                     // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
                     refreshTranslations(null)
                 }
@@ -1218,6 +1252,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 }
             }
 
+            "deletion.snapshot" -> handleDeletionSnapshot(frame)
+
             "calendar" -> handleCalendarFrame(frame)
 
             "call" -> onCall?.invoke(frame)
@@ -1228,6 +1264,60 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 _error.value = frame.str("message") ?: "出错了"
                 if (frame.str("code") == "unpaired") _status.value = ClientStatus.Error
             }
+        }
+    }
+
+    /** Apply a complete paged deletion snapshot and ACK only after the final SQLite commit. */
+    private fun handleDeletionSnapshot(frame: Frame) {
+        val snapshotId = frame.str("snapshotId") ?: return
+        val generation = frame.str("generation") ?: return
+        val through = frame.long("through") ?: return
+        val page = frame.int("page") ?: return
+        val pages = frame.int("pages") ?: return
+        if (through < 0L || pages <= 0 || page !in 0 until pages) return
+
+        if (snapshotId == lastAppliedDeletionSnapshotId) {
+            send(Wire.deletionSnapshotAck(snapshotId, generation, through))
+            return
+        }
+        if (pendingDeletionSnapshotId != snapshotId) {
+            pendingDeletionSnapshotId = snapshotId
+            pendingDeletionSnapshotGeneration = generation
+            pendingDeletionSnapshotThrough = through
+            pendingDeletionSnapshotPages = pages
+            receivedDeletionSnapshotPages.clear()
+        }
+        if (
+            pendingDeletionSnapshotGeneration != generation ||
+            pendingDeletionSnapshotThrough != through ||
+            pendingDeletionSnapshotPages != pages ||
+            page in receivedDeletionSnapshotPages
+        ) return
+
+        val ids = (frame.body["ids"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            ?: emptyList()
+        val complete = receivedDeletionSnapshotPages.size + 1 == pages
+        // The final page's deletions and the new host cursor commit atomically.
+        store.applyDeletionBatch(
+            ids,
+            checkpointGeneration = if (complete) generation else null,
+            checkpointSequence = if (complete) through else null,
+        )
+        receivedDeletionSnapshotPages.add(page)
+        val drop = ids.toSet()
+        if (drop.isNotEmpty()) {
+            _messages.value = _messages.value.filterNot { it.id in drop }
+            _translations.value = removeTranslations(_translations.value, drop)
+        }
+        if (receivedDeletionSnapshotPages.size == pages) {
+            lastAppliedDeletionSnapshotId = snapshotId
+            pendingDeletionSnapshotId = null
+            pendingDeletionSnapshotGeneration = null
+            pendingDeletionSnapshotThrough = null
+            pendingDeletionSnapshotPages = 0
+            receivedDeletionSnapshotPages.clear()
+            send(Wire.deletionSnapshotAck(snapshotId, generation, through))
         }
     }
 

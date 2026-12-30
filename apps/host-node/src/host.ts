@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
@@ -335,7 +335,13 @@ export class HostService extends EventEmitter {
   private pairing: PairingSession | null = null;
   private socket: WebSocket | null = null;
   /** 多设备：每条连接一个通道（密钥按各自公钥推导）。 */
-  private connections = new Map<WebSocket, { peer: Peer; channel: SecureChannel; appVersion: string }>();
+  private connections = new Map<WebSocket, {
+    peer: Peer;
+    channel: SecureChannel;
+    appVersion: string;
+    deletionSyncRequired: boolean;
+    deletionSnapshotId: string | null;
+  }>();
   private channel: SecureChannel | null = null;
   private sessionSecret: Buffer | null = null;
   private maxSeq = 0;
@@ -1667,6 +1673,22 @@ export class HostService extends EventEmitter {
   }
 
   private async onFrame(socket: WebSocket, frame: WireFrame): Promise<void> {
+    const connection = this.connections.get(socket);
+    if (
+      connection?.deletionSyncRequired &&
+      frame.type !== "deletion.snapshot.ack" &&
+      frame.type !== "deletions.ack" &&
+      frame.type !== "ack" &&
+      frame.type !== "sync.req" &&
+      frame.type !== "ping"
+    ) {
+      this.sendToSocket(socket, {
+        type: "error",
+        code: "deletion_sync_required",
+        message: "请先完成删除记录同步，再发送消息或执行更改",
+      });
+      return;
+    }
     switch (frame.type) {
       case "hello":
         await this.onHello(socket, frame);
@@ -1687,6 +1709,29 @@ export class HostService extends EventEmitter {
       case "deletions.ack": {
         const deviceId = this.connections.get(socket)?.peer.deviceId;
         if (deviceId) this.store.acknowledgeDeletions(deviceId, frame.ids);
+        return;
+      }
+      case "deletion.snapshot.ack": {
+        const entry = this.connections.get(socket);
+        if (!entry || !this.supportsDeletionBarrier(entry.appVersion) ||
+            entry.deletionSnapshotId !== frame.snapshotId) return;
+        const accepted = this.store.acknowledgeDeletionCursor(
+          entry.peer.deviceId,
+          frame.generation,
+          frame.through,
+        );
+        if (!accepted) {
+          this.pushDeletionSnapshot(socket);
+          return;
+        }
+        entry.deletionSnapshotId = null;
+        const state = this.store.deletionLedgerState();
+        if (frame.generation === state.generation && frame.through >= state.currentSequence) {
+          entry.deletionSyncRequired = false;
+        } else {
+          entry.deletionSyncRequired = true;
+          this.pushDeletionSnapshot(socket);
+        }
         return;
       }
       case "typing":
@@ -1908,6 +1953,15 @@ export class HostService extends EventEmitter {
     }
   }
 
+  private rotateDeletionGenerationForRecovery(): void {
+    this.store.rotateDeletionGenerationForRestore();
+    for (const [socket, connection] of this.connections) {
+      if (!this.supportsDeletionBarrier(connection.appVersion)) continue;
+      connection.deletionSyncRequired = true;
+      this.pushDeletionSnapshot(socket);
+    }
+  }
+
   private async onHello(socket: WebSocket, hello: HelloFrame): Promise<void> {
     const known = this.store.findPeer(hello.deviceId) ?? (this.peer?.deviceId === hello.deviceId ? this.peer : null);
     if (!known) {
@@ -1925,20 +1979,90 @@ export class HostService extends EventEmitter {
       return;
     }
     const channel = check.channel;
+    const appVersion = hello.appVersion ?? "";
+    const usesDeletionBarrier = this.supportsDeletionBarrier(appVersion);
+    let ledger = this.store.deletionLedgerState();
+    let validation = usesDeletionBarrier
+      ? this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0)
+      : null;
+    const messageCursorAhead = Number.isSafeInteger(hello.since) && hello.since > this.maxSeq;
+    const forgedDeletionCursor =
+      validation?.reason === "ahead-of-ack" && hello.deletionGeneration === ledger.generation;
+    if (usesDeletionBarrier && (messageCursorAhead || forgedDeletionCursor)) {
+      // A host DB restored from an older backup, or a peer claiming a cursor the
+      // host never delivered, starts a new epoch. Preserve permanent deleted IDs
+      // and force every modern peer through a fresh full snapshot.
+      this.rotateDeletionGenerationForRecovery();
+      ledger = this.store.deletionLedgerState();
+      validation = this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0);
+    }
+    const fullSyncRequired = usesDeletionBarrier && (!validation?.valid || messageCursorAhead || forgedDeletionCursor);
+    const deletionSyncRequired = usesDeletionBarrier && (fullSyncRequired || (hello.deletionCursor ?? 0) < ledger.currentSequence);
+    if (usesDeletionBarrier && validation?.valid && hello.deletionGeneration) {
+      // A client may have committed the snapshot locally while its ACK was lost.
+      // Accept that cursor only when it does not exceed a snapshot actually sent by this host.
+      this.store.acknowledgeDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0);
+    }
     this.sessionSecret = check.secret;
     this.peer = known;
     this.refreshMediaTokens();
     this.channel = channel;
     this.phoneOnline = true;
-    this.connections.set(socket, { peer: known, channel, appVersion: hello.appVersion ?? "" });
+    this.connections.set(socket, {
+      peer: known,
+      channel,
+      appVersion,
+      deletionSyncRequired,
+      deletionSnapshotId: null,
+    });
     this.publish("status");
-    this.sendToSocket(socket, { type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions(socket);
+    this.sendToSocket(socket, {
+      type: "welcome",
+      serverName: this.deviceName,
+      cursor: this.maxSeq,
+      paired: true,
+      ...(usesDeletionBarrier ? {
+        deletionGeneration: ledger.generation,
+        deletionSequence: ledger.currentSequence,
+        deletionFence: ledger.compactedThrough,
+        deletionSyncRequired,
+        fullSyncRequired,
+      } : {}),
+    });
+    if (usesDeletionBarrier) {
+      if (deletionSyncRequired) this.pushDeletionSnapshot(socket);
+    } else {
+      this.pushDeletions(socket);
+    }
     this.pushConversations();
     this.pushDecoState();
   }
 
   /** 把删过的消息 id 告诉对端，别让它本地一直挂着已经删掉的副本。 */
+  /** Send a generation-bound, paged snapshot; no per-ID compaction is enabled. */
+  private pushDeletionSnapshot(socket: WebSocket): void {
+    const entry = this.connections.get(socket);
+    if (!entry || !this.supportsDeletionBarrier(entry.appVersion)) return;
+    const state = this.store.deletionLedgerState();
+    const ids = this.store.allDeletedMessageIds();
+    const pages = Math.max(1, Math.ceil(ids.length / 500));
+    const snapshotId = randomUUID();
+    if (!this.store.markDeletionEventsDelivered(entry.peer.deviceId, state.generation, state.currentSequence)) return;
+    entry.deletionSyncRequired = true;
+    entry.deletionSnapshotId = snapshotId;
+    for (let page = 0; page < pages; page += 1) {
+      this.sendToSocket(socket, {
+        type: "deletion.snapshot",
+        snapshotId,
+        generation: state.generation,
+        through: state.currentSequence,
+        page,
+        pages,
+        ids: ids.slice(page * 500, (page + 1) * 500),
+      });
+    }
+  }
+
   private pushDeletions(socket: WebSocket, includeHistory = false): void {
     const deviceId = this.connections.get(socket)?.peer.deviceId;
     if (!deviceId) return;
@@ -1970,7 +2094,15 @@ export class HostService extends EventEmitter {
     this.peer = nextPeer;
     this.sessionSecret = check.secret;
     this.channel = check.channel;
-    this.connections.set(socket, { peer: nextPeer, channel: this.channel, appVersion: request.appVersion ?? "" });
+    const appVersion = request.appVersion ?? "";
+    const usesDeletionBarrier = this.supportsDeletionBarrier(appVersion);
+    this.connections.set(socket, {
+      peer: nextPeer,
+      channel: this.channel,
+      appVersion,
+      deletionSyncRequired: usesDeletionBarrier,
+      deletionSnapshotId: null,
+    });
     this.pairing = null;
     this.phoneOnline = true;
     this.rawSend(socket, {
@@ -1978,8 +2110,22 @@ export class HostService extends EventEmitter {
       body: { deviceId: nextPeer.deviceId, serverPublicKey: this.publicKeyBase64, pairedAt: nextPeer.pairedAt },
     });
     this.publish("peer");
-    this.sendToSocket(socket, { type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions(socket, true);
+    const ledger = this.store.deletionLedgerState();
+    this.sendToSocket(socket, {
+      type: "welcome",
+      serverName: this.deviceName,
+      cursor: this.maxSeq,
+      paired: true,
+      ...(usesDeletionBarrier ? {
+        deletionGeneration: ledger.generation,
+        deletionSequence: ledger.currentSequence,
+        deletionFence: ledger.compactedThrough,
+        deletionSyncRequired: true,
+        fullSyncRequired: true,
+      } : {}),
+    });
+    if (usesDeletionBarrier) this.pushDeletionSnapshot(socket);
+    else this.pushDeletions(socket, true);
     this.pushConversations();
     this.pushDecoState();
     await this.addOutgoing({ type: "system", text: nextPeer.name + " 已和这台电脑配对", code: "paired" }, { chatId: "chat" });
@@ -2294,6 +2440,7 @@ export class HostService extends EventEmitter {
       if (denied) return { restored: 0, denied: true };
     }
     const restored: string[] = [];
+    const restoredMessages: WhaleMessage[] = [];
     for (const id of ids) {
       const entry = this.undoBuffer.get(id);
       if (!entry) continue;
@@ -2303,10 +2450,18 @@ export class HostService extends EventEmitter {
       // already passed the original sequence can receive it through incremental sync.
       const restoredMessage = { ...entry.message, seq: (this.maxSeq = this.store.nextSeq()) };
       this.store.restoreDeletedMessage(restoredMessage);
-      this.send({ type: "msg", message: restoredMessage });
+      restoredMessages.push(restoredMessage);
       restored.push(id);
     }
     if (restored.length > 0) {
+      // Require a fresh deletion snapshot first; it carries the restoration fence
+      // and prevents a peer with a stale checkpoint from sending through the gap.
+      for (const [socket, connection] of this.connections) {
+        if (!this.supportsDeletionBarrier(connection.appVersion)) continue;
+        connection.deletionSyncRequired = true;
+        this.pushDeletionSnapshot(socket);
+      }
+      for (const message of restoredMessages) this.send({ type: "msg", message });
       this.messages = this.store.recent(500);
       this.publish("messages-restored", { ids: restored });
       void this.pushConversations();
@@ -2325,11 +2480,23 @@ export class HostService extends EventEmitter {
     // 就算本机已经没有这条（比如手机上还留着上次的副本），也要把 delete 帧发过去，
     // 不然手机端会一直挂着一条主机早就删掉的消息。
     for (const [socket, entry] of this.connections) {
-      if (!this.supportsDeleteFrame(entry.appVersion)) continue;
-      this.sendToSocket(socket, { type: "delete", messageId: id, chatId: target?.chatId ?? "" });
+      if (this.supportsDeleteFrame(entry.appVersion)) {
+        this.sendToSocket(socket, { type: "delete", messageId: id, chatId: target?.chatId ?? "" });
+      }
+      if (this.supportsDeletionBarrier(entry.appVersion)) {
+        entry.deletionSyncRequired = true;
+        this.pushDeletionSnapshot(socket);
+      }
     }
     // 删完最后一条，会话列表里的预览也要跟着回退
     void this.pushConversations();
+  }
+
+  /** 0.4.0 起客户端支持 generation + sequence fence 的全量删除同步屏障。 */
+  private supportsDeletionBarrier(appVersion: string): boolean {
+    const parts = appVersion.trim().split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const [major = 0, minor = 0] = parts;
+    return major > 0 || minor >= 4;
   }
 
   /** 0.3.0 起的客户端才处理 delete 帧，老 Flutter 端发了会报协议错。 */

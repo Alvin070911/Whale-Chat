@@ -94,6 +94,33 @@ class TestClient {
     throw new Error("等不到帧: " + type + "，收到 " + this.received.map((f) => f.type).join(","));
   }
 
+  async waitForNext(type: string, afterIndex: number, timeoutMs = 4000): Promise<WireFrame> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = this.received.slice(afterIndex).find((frame) => frame.type === type);
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("等不到新帧: " + type + "，收到 " + this.received.map((f) => f.type).join(","));
+  }
+
+  async waitForSnapshotPages(): Promise<Array<Extract<WireFrame, { type: "deletion.snapshot" }>>> {
+    const first = await this.waitFor("deletion.snapshot");
+    if (first.type !== "deletion.snapshot") throw new Error("deletion snapshot frame missing");
+    const result = [first];
+    while (result.length < first.pages) {
+      const previous = result[result.length - 1]!;
+      const next = await this.waitForNext("deletion.snapshot", this.received.indexOf(previous) + 1);
+      if (next.type !== "deletion.snapshot") throw new Error("deletion snapshot page type mismatch");
+      if (next.snapshotId !== first.snapshotId || next.pages !== first.pages ||
+          next.generation !== first.generation || next.through !== first.through) {
+        throw new Error("deletion snapshot pages do not belong to one snapshot");
+      }
+      result.push(next);
+    }
+    return result;
+  }
+
   take(type: string): WireFrame[] {
     return this.received.filter((frame) => frame.type === type);
   }
@@ -620,6 +647,197 @@ describe("host-node 与手机端协议互通", () => {
     resumed.close();
   });
 
+  it("0.4 客户端必须提交完整的多页删除快照后才能发送普通消息", async () => {
+    // Force a two-page snapshot and ensure the ACK is only accepted after both pages.
+    for (let index = 0; index < 501; index += 1) host.store.recordDeletion("snapshot-page-" + index);
+    const client = await pairNew("删除同步屏障设备", "0.4.0");
+    try {
+      const snapshotPages = await client.waitForSnapshotPages();
+      expect(snapshotPages.length).toBeGreaterThan(1);
+      const firstPage = snapshotPages[0]!;
+      const snapshot = snapshotPages[snapshotPages.length - 1]!;
+      expect(firstPage.page).toBe(0);
+      expect(snapshot.page).toBe(snapshotPages.length - 1);
+      expect(snapshot.pages).toBe(snapshotPages.length);
+      expect(firstPage.generation).toBe(host.store.deletionLedgerState().generation);
+      expect(new Set(snapshotPages.flatMap((page) => page.ids)).size).toBeGreaterThanOrEqual(501);
+
+      const rejectedMessage: WhaleMessage = {
+        id: "p0-blocked-before-deletion-ack",
+        chatId: "chat",
+        sender: "mobile",
+        ts: Date.now(),
+        seq: 0,
+        status: "sending",
+        payload: { type: "text", text: "不能越过删除同步屏障" },
+      };
+      const rejectedStart = client.received.length;
+      client.send({ type: "msg", message: rejectedMessage });
+      const rejected = await client.waitForNext("error", rejectedStart);
+      expect(rejected.type === "error" && rejected.code).toBe("deletion_sync_required");
+      expect(host.store.messageById(rejectedMessage.id)).toBeNull();
+
+      client.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: snapshot.snapshotId,
+        generation: snapshot.generation,
+        through: snapshot.through,
+      });
+      const acceptedMessage = { ...rejectedMessage, id: "p0-accepted-after-deletion-ack" };
+      client.send({ type: "msg", message: acceptedMessage });
+      await waitForMessage(client, acceptedMessage.id);
+      expect(host.store.messageById(acceptedMessage.id)).not.toBeNull();
+      expect(host.store.validateDeletionCursor(
+        host.listDevices().find((device) => device.name === "删除同步屏障设备")!.deviceId,
+        snapshot.generation,
+        snapshot.through,
+      ).valid).toBe(true);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("超前伪造删除游标会轮换 generation 并触发完整历史重同步", async () => {
+    const original = await pairNew("游标校验设备", "0.4.0");
+    const initialPages = await original.waitForSnapshotPages();
+    const initialSnapshot = initialPages[initialPages.length - 1]!;
+    original.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: initialSnapshot.snapshotId,
+      generation: initialSnapshot.generation,
+      through: initialSnapshot.through,
+    });
+    const paired = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
+    if (!paired || paired.type !== "pair.ok") throw new Error("pair response missing device ID");
+    original.close();
+    await original.waitClosed();
+
+    const reconnect = await newClient();
+    reconnect.identity = original.identity;
+    reconnect.master = deriveSessionSecret(reconnect.identity, fromB64(host.publicKeyBase64));
+    reconnect.channel = SecureChannel.forClient(reconnect.master);
+    reconnect.sendPlain({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "游标校验设备",
+      platform: "android",
+      appVersion: "0.4.0",
+      since: 0,
+      deletionGeneration: initialSnapshot.generation,
+      deletionCursor: host.store.deletionLedgerState().currentSequence + 1000,
+    });
+    try {
+      const welcome = await reconnect.waitFor("welcome");
+      expect(welcome.type === "welcome" && welcome.fullSyncRequired).toBe(true);
+      expect(welcome.type === "welcome" && welcome.deletionGeneration).not.toBe(initialSnapshot.generation);
+      const recoveredPages = await reconnect.waitForSnapshotPages();
+      const snapshot = recoveredPages[recoveredPages.length - 1]!;
+      expect(snapshot.generation).toBe(host.store.deletionLedgerState().generation);
+      expect(snapshot.through).toBe(host.store.deletionLedgerState().currentSequence);
+      reconnect.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: snapshot.snapshotId,
+        generation: snapshot.generation,
+        through: snapshot.through,
+      });
+    } finally {
+      reconnect.close();
+    }
+  });
+
+  it("检测到主机数据库回滚时轮换 deletion generation 并要求客户端全量历史同步", async () => {
+    const original = await pairNew("备份恢复检测设备", "0.4.0");
+    const initialPages = await original.waitForSnapshotPages();
+    const initial = initialPages[initialPages.length - 1]!;
+    original.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: initial.snapshotId,
+      generation: initial.generation,
+      through: initial.through,
+    });
+    const paired = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
+    if (!paired || paired.type !== "pair.ok") throw new Error("pair response missing device ID");
+    original.close();
+    await original.waitClosed();
+
+    const reconnect = await newClient();
+    reconnect.identity = original.identity;
+    reconnect.master = deriveSessionSecret(reconnect.identity, fromB64(host.publicKeyBase64));
+    reconnect.channel = SecureChannel.forClient(reconnect.master);
+    reconnect.sendPlain({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "备份恢复检测设备",
+      platform: "android",
+      appVersion: "0.4.0",
+      since: host.store.maxSeq() + 1000,
+      deletionGeneration: initial.generation,
+      deletionCursor: initial.through,
+    });
+    try {
+      const welcome = await reconnect.waitFor("welcome");
+      expect(welcome.type === "welcome" && welcome.fullSyncRequired).toBe(true);
+      expect(welcome.type === "welcome" && welcome.deletionGeneration).not.toBe(initial.generation);
+      const pages = await reconnect.waitForSnapshotPages();
+      const latest = pages[pages.length - 1]!;
+      expect(latest.generation).toBe(host.store.deletionLedgerState().generation);
+      reconnect.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: latest.snapshotId,
+        generation: latest.generation,
+        through: latest.through,
+      });
+    } finally {
+      reconnect.close();
+    }
+  });
+
+  it("主机恢复到旧备份后，客户端消息游标超前会触发 generation 轮换和全量同步", async () => {
+    const original = await pairNew("数据库回滚恢复设备", "0.4.0");
+    const initialPages = await original.waitForSnapshotPages();
+    const initial = initialPages[initialPages.length - 1]!;
+    original.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: initial.snapshotId,
+      generation: initial.generation,
+      through: initial.through,
+    });
+    const paired = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
+    if (!paired || paired.type !== "pair.ok") throw new Error("pair response missing device ID");
+    original.close();
+    await original.waitClosed();
+
+    const reconnect = await newClient();
+    reconnect.identity = original.identity;
+    reconnect.master = deriveSessionSecret(reconnect.identity, fromB64(host.publicKeyBase64));
+    reconnect.channel = SecureChannel.forClient(reconnect.master);
+    reconnect.sendPlain({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "数据库回滚恢复设备",
+      platform: "android",
+      appVersion: "0.4.0",
+      since: host.store.maxSeq() + 1000,
+      deletionGeneration: initial.generation,
+      deletionCursor: initial.through,
+    });
+    try {
+      const welcome = await reconnect.waitFor("welcome");
+      expect(welcome.type === "welcome" && welcome.fullSyncRequired).toBe(true);
+      expect(welcome.type === "welcome" && welcome.deletionGeneration).not.toBe(initial.generation);
+      const pages = await reconnect.waitForSnapshotPages();
+      const last = pages[pages.length - 1]!;
+      reconnect.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: last.snapshotId,
+        generation: last.generation,
+        through: last.through,
+      });
+    } finally {
+      reconnect.close();
+    }
+  });
+
   it("撤销删除会分配新同步序号，离线设备可以按游标补回消息", async () => {
     const message = await host.sendText("撤销删除后的同步测试");
     host.deleteMessage(message.id);
@@ -994,6 +1212,82 @@ describe("host-node 与手机端协议互通", () => {
   });
 
 describe("HostService WebSocket lifecycle", () => {
+  it("长期离线设备撤销配对后旧身份失效，重新配对创建新 epoch 并重放全部历史删除", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-repair-epoch-"));
+    const host2 = new HostService(resolvePaths(dir));
+    let original: TestClient | null = null;
+    let renewed: TestClient | null = null;
+    let stale: TestClient | null = null;
+    try {
+      host2.init();
+      await host2.start();
+      const oldMessage = await host2.sendText("重配对后仍须保持删除");
+      host2.beginPairing();
+      original = await TestClient.connect(host2.wsPort);
+      await original.pair(host2.pairingCode!, "长期离线设备", "0.4.0");
+      const firstSnapshot = await original.waitFor("deletion.snapshot");
+      if (firstSnapshot.type !== "deletion.snapshot") throw new Error("initial snapshot missing");
+      original.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: firstSnapshot.snapshotId,
+        generation: firstSnapshot.generation,
+        through: firstSnapshot.through,
+      });
+      const oldPair = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
+      if (!oldPair || oldPair.type !== "pair.ok") throw new Error("initial pair identity missing");
+
+      original.close();
+      await original.waitClosed();
+      host2.deleteMessage(oldMessage.id);
+      expect(host2.store.hasDeletion(oldMessage.id)).toBe(true);
+      expect(host2.store.allDeletedMessageIds()).toContain(oldMessage.id);
+
+      await host2.unpair(oldPair.deviceId);
+      stale = await TestClient.connect(host2.wsPort);
+      stale.identity = original.identity;
+      stale.master = deriveSessionSecret(stale.identity, fromB64(host2.publicKeyBase64));
+      stale.channel = SecureChannel.forClient(stale.master);
+      stale.sendPlain({
+        type: "hello",
+        deviceId: oldPair.deviceId,
+        deviceName: "长期离线设备",
+        platform: "android",
+        appVersion: "0.4.0",
+        since: 0,
+        deletionGeneration: firstSnapshot.generation,
+        deletionCursor: firstSnapshot.through,
+      });
+      const rejected = await stale.waitFor("error");
+      expect(rejected.type === "error" && rejected.code).toBe("unpaired");
+
+      host2.beginPairing();
+      renewed = await TestClient.connect(host2.wsPort);
+      renewed.identity = original.identity;
+      await renewed.pair(host2.pairingCode!, "长期离线设备重新配对", "0.4.0");
+      const newPair = renewed.take("pair.ok").find((frame) => frame.type === "pair.ok");
+      expect(newPair?.type).toBe("pair.ok");
+      if (!newPair || newPair.type !== "pair.ok") throw new Error("new pair identity missing");
+      expect(newPair.deviceId).not.toBe(oldPair.deviceId);
+      const newSnapshot = await renewed.waitFor("deletion.snapshot");
+      expect(newSnapshot.type).toBe("deletion.snapshot");
+      if (newSnapshot.type !== "deletion.snapshot") throw new Error("re-pair snapshot missing");
+      expect(newSnapshot.ids).toContain(oldMessage.id);
+      renewed.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: newSnapshot.snapshotId,
+        generation: newSnapshot.generation,
+        through: newSnapshot.through,
+      });
+    } finally {
+      original?.close();
+      renewed?.close();
+      stale?.close();
+      await host2.stop();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
   it("全部解除配对时关闭每一台已配对设备的 WebSocket", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-unpair-"));
     const host2 = new HostService(resolvePaths(dir));

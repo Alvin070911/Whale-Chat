@@ -1,0 +1,133 @@
+package com.whalechat.whalechat.data
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.whalechat.whalechat.protocol.ChatMessage
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+@RunWith(AndroidJUnit4::class)
+class MessageStoreRecoveryInstrumentedTest {
+    private val context: Context
+        get() = ApplicationProvider.getApplicationContext()
+
+    private fun message(id: String, sequence: Long) = ChatMessage(
+        id = id,
+        chatId = "chat",
+        sender = "host",
+        ts = sequence * 1000L,
+        seq = sequence,
+        type = "text",
+        payload = buildJsonObject { put("text", JsonPrimitive("instrumented-$id")) },
+    )
+
+    @Test
+    fun walCommitSurvivesCloseAndReopenAtDeletionAckBoundary() {
+        context.deleteDatabase("whalechat.db")
+        val first = MessageStore(context)
+        assertTrue("SQLite WAL must be enabled for durable local sync", first.writableDatabase.isWriteAheadLoggingEnabled)
+        (1L..12L).forEach { first.upsert(message("device-row-$it", it)) }
+
+        // This transaction represents applying the last snapshot page. The next
+        // network operation would be the ACK; close here to model process death
+        // after commit and before that ACK can reach the host.
+        assertEquals(
+            4,
+            first.applyDeletionBatch(
+                listOf("device-row-2", "device-row-4", "device-row-6", "device-row-12"),
+                checkpointGeneration = "host-gen-emulator",
+                checkpointSequence = 41L,
+            ),
+        )
+        first.close()
+
+        val restored = MessageStore(context)
+        try {
+            assertEquals(41L, restored.deletionCheckpoint().sequence)
+            assertEquals("host-gen-emulator", restored.deletionCheckpoint().generation)
+            assertEquals(12L, restored.maxSeq())
+            assertEquals(8, restored.recent(30).size)
+            assertTrue(restored.recent(30).none { it.id in setOf("device-row-2", "device-row-4", "device-row-6", "device-row-12") })
+        } finally {
+            restored.close()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun serverCursorPersistsEvenWhenTheHighestMessageRowWasDeleted() {
+        context.deleteDatabase("whalechat.db")
+        val store = MessageStore(context)
+        try {
+            store.upsert(message("message-tail", 9L))
+            store.deleteMany(listOf("message-tail"))
+            store.advanceMessageCursor(77L)
+        } finally {
+            store.close()
+        }
+        val reopened = MessageStore(context)
+        try {
+            assertEquals(77L, reopened.maxSeq())
+            assertTrue(reopened.recent(10).isEmpty())
+        } finally {
+            reopened.close()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun concurrentSqliteUpsertsAndDeletionBatchesRemainConsistentOnDevice() {
+        context.deleteDatabase("whalechat.db")
+        val store = MessageStore(context)
+        val workers = 4
+        val perWorker = 24
+        val executor = Executors.newFixedThreadPool(workers)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(workers)
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        try {
+            repeat(workers) { worker ->
+                executor.execute {
+                    try {
+                        check(start.await(10, TimeUnit.SECONDS))
+                        (1..perWorker).forEach { offset ->
+                            val sequence = worker * perWorker + offset
+                            store.upsert(message("device-concurrent-$sequence", sequence.toLong()))
+                        }
+                        val first = worker * perWorker + 1
+                        val toDelete = (first until first + perWorker / 2)
+                            .map { "device-concurrent-$it" }
+                        assertEquals(perWorker / 2, store.deleteMany(toDelete))
+                    } catch (error: Throwable) {
+                        errors.add(error)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            start.countDown()
+            assertTrue("parallel Android SQLite operations timed out", done.await(30, TimeUnit.SECONDS))
+            errors.peek()?.let { throw AssertionError("parallel SQLite operation failed", it) }
+            val survivors = store.recent(200).map { it.id }.toSet()
+            val expected = (0 until workers).flatMap { worker ->
+                val firstKept = worker * perWorker + perWorker / 2 + 1
+                (firstKept..(worker + 1) * perWorker).map { "device-concurrent-$it" }
+            }.toSet()
+            assertEquals(expected, survivors)
+            assertEquals((workers * perWorker).toLong(), store.maxSeq())
+        } finally {
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            store.close()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+}

@@ -241,6 +241,84 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun deletionSnapshotCheckpointCommitsWithFinalPageAndSurvivesReopenBeforeAck() {
+        val first = MessageStore(context)
+        try {
+            first.upsert(message("snapshot-deleted-a", 1))
+            first.upsert(message("snapshot-deleted-b", 2))
+            first.upsert(message("snapshot-retained", 3))
+
+            // First page is durable but must not advance the ACK cursor.
+            assertEquals(1, first.applyDeletionBatch(listOf("snapshot-deleted-a")))
+            assertEquals(null, first.deletionCheckpoint().generation)
+            assertEquals(0L, first.deletionCheckpoint().sequence)
+
+            // Final page commits its deletion and generation/cursor atomically.
+            assertEquals(
+                1,
+                first.applyDeletionBatch(
+                    listOf("snapshot-deleted-b"),
+                    checkpointGeneration = "host-generation-1",
+                    checkpointSequence = 17L,
+                ),
+            )
+            assertEquals("host-generation-1", first.deletionCheckpoint().generation)
+            assertEquals(17L, first.deletionCheckpoint().sequence)
+        } finally {
+            // Simulate process termination after local commit but before the network ACK.
+            first.close()
+        }
+
+        val reopened = MessageStore(context)
+        try {
+            assertEquals("host-generation-1", reopened.deletionCheckpoint().generation)
+            assertEquals(17L, reopened.deletionCheckpoint().sequence)
+            assertEquals(setOf("snapshot-retained"), reopened.recent(20).map { it.id }.toSet())
+            assertEquals(3L, reopened.maxSeq())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun serverSyncCursorAdvancesPastDeletedTailAndPersistsAcrossRestart() {
+        val first = MessageStore(context)
+        first.upsert(message("tail-1", 1))
+        first.upsert(message("tail-2", 2))
+        first.deleteMany(listOf("tail-2"))
+        first.advanceMessageCursor(42L)
+        assertEquals(42L, first.maxSeq())
+        first.close()
+
+        val reopened = MessageStore(context)
+        try {
+            assertEquals(42L, reopened.maxSeq())
+            reopened.upsert(message("replayed-before-target", 41L))
+            assertEquals(42L, reopened.maxSeq())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun fullHistoryResetClearsRowsAndCursorBeforeAuthoritativeResync() {
+        val store = MessageStore(context)
+        try {
+            store.upsert(message("stale-local-row", 99))
+            store.applyDeletionBatch(emptyList(), "old-generation", 22L)
+            assertEquals(99L, store.maxSeq())
+            store.clearMessagesForFullSync()
+            assertTrue(store.recent(10).isEmpty())
+            assertEquals(0L, store.maxSeq())
+            // The deletion generation is separate from the message sequence reset.
+            assertEquals("old-generation", store.deletionCheckpoint().generation)
+            assertEquals(22L, store.deletionCheckpoint().sequence)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun emptyOrDuplicateDeletionIdsAreSafeAndIdempotent() {
         val store = MessageStore(context)
         try {
