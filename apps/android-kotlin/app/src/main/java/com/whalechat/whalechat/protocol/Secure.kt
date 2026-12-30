@@ -3,8 +3,8 @@ package com.whalechat.whalechat.protocol
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 class ProtocolException(message: String) : Exception(message)
 
@@ -25,6 +25,7 @@ class SecureChannel(masterKey: ByteArray, hostSide: Boolean) {
     }
 
     fun seal(clear: String): JsonObject {
+        if (txCounter == Long.MAX_VALUE) throw ProtocolException("加密帧计数器已耗尽，请重新建立安全连接")
         val counter = txCounter
         txCounter += 1
         val (body, tag) = Crypto.gcmEncrypt(txKey, Crypto.nonce(counter), clear.toByteArray(Charsets.UTF_8))
@@ -36,16 +37,16 @@ class SecureChannel(masterKey: ByteArray, hostSide: Boolean) {
     }
 
     fun open(envelope: JsonObject): String {
-        val counter = envelope["c"]?.jsonPrimitive?.int ?: throw ProtocolException("加密帧缺少计数器")
+        val counter = envelope["c"]?.jsonPrimitive?.long ?: throw ProtocolException("加密帧缺少计数器")
         val body = envelope["e"]?.jsonPrimitive?.content ?: throw ProtocolException("加密帧格式不对")
         val tag = envelope["m"]?.jsonPrimitive?.content ?: throw ProtocolException("加密帧格式不对")
-        if (counter <= rxCounter) throw ProtocolException("重放或乱序的帧（c=" + counter + "）")
+        if (counter < 0L || counter <= rxCounter) throw ProtocolException("重放或乱序的帧（c=" + counter + "）")
         val clear = try {
-            Crypto.gcmDecrypt(rxKey, Crypto.nonce(counter.toLong()), Base64.decode(body), Base64.decode(tag))
+            Crypto.gcmDecrypt(rxKey, Crypto.nonce(counter), Base64.decode(body), Base64.decode(tag))
         } catch (error: Exception) {
             throw ProtocolException("解密失败：密钥不匹配或数据被改")
         }
-        rxCounter = counter.toLong()
+        rxCounter = counter
         return String(clear, Charsets.UTF_8)
     }
 
