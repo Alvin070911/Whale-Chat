@@ -93,9 +93,16 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
             put("sender_id", message.senderId)
         }
         val db = writableDatabase
-        db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-        // Keep a high-water mark outside the message rows; deleting the newest row must not rewind sync.
-        db.execSQL("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'", arrayOf(message.seq))
+        db.beginTransaction()
+        try {
+            val rowId = db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            check(rowId != -1L) { "无法保存本地消息" }
+            // Keep a high-water mark outside the message rows; deleting the newest row must not rewind sync.
+            db.execSQL("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'", arrayOf(message.seq))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun updateStatus(id: String, status: String) {
@@ -104,7 +111,33 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
     }
 
     fun delete(id: String) {
-        writableDatabase.delete("messages", "id = ?", arrayOf(id))
+        deleteMany(listOf(id))
+    }
+
+    /**
+     * Apply a server deletion batch atomically. The sync high-water mark is deliberately
+     * retained so a restart cannot request history from before messages already observed.
+     */
+    fun deleteMany(ids: Collection<String>): Int {
+        val uniqueIds = ids.asSequence().filter { it.isNotBlank() }.distinct().toList()
+        if (uniqueIds.isEmpty()) return 0
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val statement = db.compileStatement("DELETE FROM messages WHERE id = ?")
+            val removed = try {
+                uniqueIds.sumOf { id ->
+                    statement.bindString(1, id)
+                    statement.executeUpdateDelete().also { statement.clearBindings() }
+                }
+            } finally {
+                statement.close()
+            }
+            db.setTransactionSuccessful()
+            return removed
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun recent(limit: Int = 500): List<ChatMessage> = query(
