@@ -1109,7 +1109,26 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   after(seq: number, limit = 200): WhaleMessage[] {
     const rows = this.db
       .prepare("SELECT * FROM messages WHERE seq > ? ORDER BY seq ASC LIMIT ?")
-      .all(seq, limit) as Row[];
+      .all(seq, safeQueryLimit(limit, 200)) as Row[];
+    return rows.map(rowToMessage);
+  }
+
+  /** Incremental API history must query the full database, not the host's 500-message UI cache. */
+  afterFiltered(seq: number, options: { from?: string | null; chatId?: string | null; limit?: number } = {}): WhaleMessage[] {
+    const clauses = ["seq > ?"];
+    const values: (string | number)[] = [seq];
+    if (options.from) {
+      clauses.push("sender = ?");
+      values.push(options.from);
+    }
+    if (options.chatId) {
+      clauses.push("chat_id = ?");
+      values.push(options.chatId);
+    }
+    values.push(safeQueryLimit(options.limit ?? 500, 500));
+    const rows = this.db
+      .prepare(`SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
+      .all(...values) as Row[];
     return rows.map(rowToMessage);
   }
 
@@ -1566,4 +1585,11 @@ function rowToTranslation(row: Row): TranslationRow {
 
 export function messageStatus(value: unknown): MessageStatus {
   return toMessageStatus(value);
+}
+
+
+/** Keep caller-controlled SQL limits finite and positive. */
+function safeQueryLimit(value: number, fallback: number): number {
+  if (!Number.isSafeInteger(value) || value <= 0) return fallback;
+  return Math.min(value, 2_000);
 }

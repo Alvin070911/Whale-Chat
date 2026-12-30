@@ -1508,10 +1508,9 @@ if (request.method === "GET" && route.startsWith("/media/")) {
   }
 
   private messagesAfter(after: number, from: string | null, chatId: string | null): WhaleMessage[] {
-    let found = this.host.messages.filter((m) => m.seq > after);
-    if (chatId) found = found.filter((m) => m.chatId === chatId);
-    if (from) found = found.filter((m) => m.sender === from);
-    return found;
+    // The in-memory host.messages list is intentionally capped for UI rendering.
+    // Incremental history must read SQLite so clients can catch up beyond that window.
+    return this.host.store.afterFiltered(after, { from, chatId, limit: 500 });
   }
 
   /** 日历接口错误 → JSON：业务校验 400 / 不存在 404、请求体坏了 400、其余 500。 */
