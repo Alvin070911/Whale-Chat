@@ -412,6 +412,42 @@ describe("host-node 与手机端协议互通", () => {
     }
   });
 
+  it("编辑后删除再撤销，恢复的是最新编辑版本且获得新序号", async () => {
+    const message = await host.sendText("原始版本");
+    const edited = host.editMessage(message.id, "最后编辑版本");
+    expect(edited).not.toBeNull();
+    host.deleteMessage(message.id);
+    expect(host.store.messageById(message.id)).toBeNull();
+
+    const restoredResult = host.undoDelete([message.id]);
+    expect(restoredResult.restored).toBe(1);
+    const restored = host.store.messageById(message.id);
+    expect(restored).not.toBeNull();
+    expect(restored!.seq).toBeGreaterThan(edited!.seq);
+    expect((restored!.payload as { text?: string }).text).toBe("最后编辑版本");
+
+    host.deleteMessage(message.id);
+    expect(host.store.messageById(message.id)).toBeNull();
+    expect(host.store.hasDeletion(message.id)).toBe(true);
+  });
+
+  it("同步响应之后发生的删除按 WebSocket 顺序应用，设备最终保持删除状态", async () => {
+    const client = await pairNew("同步删除竞态设备");
+    const message = await host.sendText("同步期间将被删除");
+    client.send({ type: "sync.req", after: message.seq - 1, limit: 100 });
+    const response = await client.waitFor("sync.res");
+    expect(response.type === "sync.res" && response.messages.some((item) => item.id === message.id)).toBe(true);
+
+    host.deleteMessage(message.id);
+    await client.waitFor("delete");
+    const syncIndex = client.received.findIndex((frame) => frame.type === "sync.res");
+    const deleteIndex = client.received.findIndex((frame) => frame.type === "delete" && frame.messageId === message.id);
+    expect(syncIndex).toBeGreaterThanOrEqual(0);
+    expect(deleteIndex).toBeGreaterThan(syncIndex);
+    expect(host.store.messageById(message.id)).toBeNull();
+    client.close();
+  });
+
   it("撤销删除会分配新同步序号，离线设备可以按游标补回消息", async () => {
     const message = await host.sendText("撤销删除后的同步测试");
     host.deleteMessage(message.id);
