@@ -111,9 +111,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/sticker" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const text = Buffer.concat(chunks).toString("utf8");
+      const body = await readBody(request, 128 * 1024);
+      const text = body.toString("utf8");
       const payload = (JSON.parse(text || "{}") ?? {}) as { mediaId?: string; name?: string };
       if (payload.mediaId) await this.options.sendSticker?.(payload.mediaId, payload.name ?? "");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -121,9 +120,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/sticker-add" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { mediaId?: string; name?: string };
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { mediaId?: string; name?: string };
       const made = this.options.addSticker?.(payload.name ?? "", payload.mediaId ?? "");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ ok: !!made }));
@@ -136,9 +134,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/deco-delete" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { id?: string };
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { id?: string };
       const ok = this.options.removeCustom?.(payload.id ?? "") ?? false;
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ ok }));
@@ -150,9 +147,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/persona" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { markdown?: string };
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { markdown?: string };
       this.options.setPersona?.(typeof payload.markdown === "string" ? payload.markdown : "");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       response.end('{"ok":true}');
@@ -164,10 +160,9 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/persona/quiz" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = await readBody(request, 128 * 1024);
       try {
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        const payload = JSON.parse(body.toString("utf8") || "{}");
         const result = generatePersonaFromQuiz(payload);
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
         response.end(JSON.stringify(result));
@@ -201,10 +196,9 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/translate/test" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = await readBody(request, 128 * 1024);
       try {
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        const payload = JSON.parse(body.toString("utf8") || "{}") as {
           apiKey?: unknown;
           baseUrl?: unknown;
           model?: unknown;
@@ -224,10 +218,9 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/translate" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = await readBody(request, 128 * 1024);
       try {
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { messageId?: unknown; force?: unknown };
+        const payload = JSON.parse(body.toString("utf8") || "{}") as { messageId?: unknown; force?: unknown };
         const result = this.options.translate?.(payload.messageId, { force: payload.force === true });
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
         response.end(JSON.stringify(result ?? { ok: false, error: "翻译服务未就绪" }));
