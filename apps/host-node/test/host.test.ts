@@ -288,6 +288,47 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("编辑消息会分配新同步序号，离线设备可以按游标拉取编辑后的正文", async () => {
+    const message = await host.sendText("编辑前的正文");
+    const updated = host.editMessage(message.id, "编辑后的正文");
+    expect(updated).not.toBeNull();
+    expect(updated!.seq).toBeGreaterThan(message.seq);
+    expect((updated!.payload as { text?: string }).text).toBe("编辑后的正文");
+    const synced = host.store.after(message.seq).find((item) => item.id === message.id);
+    expect(synced?.seq).toBe(updated!.seq);
+    expect((synced?.payload as { text?: string } | undefined)?.text).toBe("编辑后的正文");
+  });
+
+  it("消息删除发生在异步媒体增强期间时，不会被迟到的消息重新插入", async () => {
+    const service = host as unknown as {
+      onIncomingMessage: (message: WhaleMessage, deviceId?: string) => Promise<void>;
+      enrichPayloads: (payload: WhaleMessage["payload"]) => Promise<WhaleMessage["payload"][]>;
+    };
+    const original = service.enrichPayloads;
+    let release!: (payloads: WhaleMessage["payload"][]) => void;
+    service.enrichPayloads = () => new Promise((resolve) => { release = resolve; });
+    const message: WhaleMessage = {
+      id: "m_deleted_during_enrichment",
+      chatId: "chat",
+      sender: "mobile",
+      ts: Date.now(),
+      seq: 0,
+      status: "sending",
+      payload: { type: "text", text: "并发删除测试" },
+    };
+    try {
+      const pending = service.onIncomingMessage(message, "device-race");
+      await Promise.resolve();
+      host.deleteMessage(message.id);
+      release([message.payload]);
+      await pending;
+      expect(host.store.messageById(message.id)).toBeNull();
+      expect(host.store.hasDeletion(message.id)).toBe(true);
+    } finally {
+      service.enrichPayloads = original;
+    }
+  });
+
   it("撤销删除会分配新同步序号，离线设备可以按游标补回消息", async () => {
     const message = await host.sendText("撤销删除后的同步测试");
     host.deleteMessage(message.id);
