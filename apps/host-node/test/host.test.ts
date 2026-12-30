@@ -70,13 +70,14 @@ class TestClient {
     this.socket.send(JSON.stringify(this.channel.seal(frameToJson(frame))));
   }
 
-  async pair(code: string, name = "测试手机"): Promise<void> {
+  async pair(code: string, name = "测试手机", appVersion = "0.3.0"): Promise<void> {
     const payload = parsePairing(code);
     this.sendPlain({
       type: "pair.request",
       token: payload.token,
       deviceName: name,
       devicePublicKey: this.identity.publicKeyBase64,
+      appVersion,
     });
     await this.waitFor("welcome");
   }
@@ -216,10 +217,10 @@ describe("host-node 与手机端协议互通", () => {
 
   const newClient = (): Promise<TestClient> => TestClient.connect(host.wsPort);
 
-  const pairNew = async (name = "测试手机"): Promise<TestClient> => {
+  const pairNew = async (name = "测试手机", appVersion = "0.3.0"): Promise<TestClient> => {
     host.beginPairing();
     const client = await newClient();
-    await client.pair(host.pairingCode!, name);
+    await client.pair(host.pairingCode!, name, appVersion);
     return client;
   };
 
@@ -250,6 +251,20 @@ describe("host-node 与手机端协议互通", () => {
     const conversations = await client.waitFor("conversations");
     expect(conversations.type === "conversations" && conversations.conversations.length).toBeGreaterThanOrEqual(2);
     client.close();
+  });
+
+  it("按每台设备的 App 版本发送实时删除帧", async () => {
+    const modern = await pairNew("新版本手机", "0.3.0");
+    const legacy = await pairNew("旧版本手机", "0.2.0");
+    const message = await host.sendText("用于验证删除帧版本兼容");
+    host.deleteMessage(message.id);
+
+    const deletion = await modern.waitFor("delete");
+    expect(deletion.type === "delete" && deletion.messageId).toBe(message.id);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(legacy.take("delete")).toHaveLength(0);
+    modern.close();
+    legacy.close();
   });
 
   it("手机发消息：主机加密回显 + ack，并落库", async () => {
