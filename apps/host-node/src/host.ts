@@ -345,6 +345,7 @@ export class HostService extends EventEmitter {
     fullSyncRequired: boolean;
     historySyncStarted: boolean;
     historySyncReady: boolean;
+    historySyncCursor: number;
     historySyncTarget: number;
   }>();
   private channel: SecureChannel | null = null;
@@ -1750,7 +1751,9 @@ export class HostService extends EventEmitter {
             frame.generation !== this.store.deletionLedgerState().generation ||
             frame.cursor !== entry.historySyncTarget || frame.cursor > this.maxSeq) return;
         entry.fullSyncRequired = false;
+        entry.historySyncStarted = false;
         entry.historySyncReady = false;
+        entry.historySyncCursor = 0;
         if (entry.deletionSnapshotAcked && entry.deletionSnapshotId === null) {
           entry.deletionSyncRequired = false;
         }
@@ -1767,16 +1770,32 @@ export class HostService extends EventEmitter {
         return;
       case "sync.req": {
         const entry = this.connections.get(socket);
-        if (entry?.fullSyncRequired && frame.after === 0) entry.historySyncStarted = true;
+        if (entry?.fullSyncRequired && frame.after === 0) {
+          entry.historySyncStarted = true;
+          entry.historySyncReady = false;
+          entry.historySyncCursor = 0;
+        }
+        if (entry?.fullSyncRequired &&
+            (!entry.historySyncStarted || frame.after !== entry.historySyncCursor)) {
+          entry.historySyncReady = false;
+          this.sendToSocket(socket, {
+            type: "error",
+            code: "full_sync_cursor_invalid",
+            message: "全量历史同步分页游标不连续，请从头重新同步",
+          });
+          return;
+        }
         const found = this.store.after(frame.after, frame.limit);
+        const cursor = found.length ? found[found.length - 1]!.seq : frame.after;
         const hasMore = found.length >= frame.limit;
-        if (entry?.fullSyncRequired && entry.historySyncStarted && !hasMore) {
-          entry.historySyncReady = true;
+        if (entry?.fullSyncRequired) {
+          entry.historySyncCursor = cursor;
+          entry.historySyncReady = !hasMore;
         }
         this.sendToSocket(socket, {
           type: "sync.res",
           messages: found,
-          cursor: found.length ? found[found.length - 1]!.seq : frame.after,
+          cursor,
           hasMore,
         });
         return;
@@ -1995,6 +2014,7 @@ export class HostService extends EventEmitter {
       connection.fullSyncRequired = true;
       connection.historySyncStarted = false;
       connection.historySyncReady = false;
+      connection.historySyncCursor = 0;
       connection.historySyncTarget = this.maxSeq;
       this.sendToSocket(socket, {
         type: "welcome",
@@ -2069,6 +2089,7 @@ export class HostService extends EventEmitter {
       fullSyncRequired,
       historySyncStarted: false,
       historySyncReady: false,
+      historySyncCursor: 0,
       historySyncTarget: this.maxSeq,
     });
     this.publish("status");
@@ -2163,6 +2184,7 @@ export class HostService extends EventEmitter {
       fullSyncRequired: usesDeletionBarrier,
       historySyncStarted: false,
       historySyncReady: false,
+      historySyncCursor: 0,
       historySyncTarget: this.maxSeq,
     });
     this.pairing = null;

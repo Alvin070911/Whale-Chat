@@ -85,6 +85,12 @@ describe("控制帧", () => {
     expect(() => frameFromJson({ v: 1, type: "telepathy", body: {} })).toThrow();
   });
 
+  it("sync.req 拒绝负游标和超出上限的分页大小", () => {
+    expect(() => frameFromJson({ v: 1, type: "sync.req", body: { after: -1, limit: 200 } })).toThrow();
+    expect(() => frameFromJson({ v: 1, type: "sync.req", body: { after: 0, limit: 2_001 } })).toThrow();
+    expect(frameFromJson({ v: 1, type: "sync.req", body: { after: 0, limit: 2_000 } }).type).toBe("sync.req");
+  });
+
   it("ack 只接受 delivered/read", () => {
     expect(() => frameFromJson({ v: 1, type: "ack", body: { messageId: "m", status: "sent" } })).toThrow();
   });

@@ -404,12 +404,13 @@ export function frameFromJson(json: Json): WireFrame {
         chatId: reqNonEmptyString(body, "chatId"),
         typing: reqBool(body, "typing"),
       };
-    case "sync.req":
-      return {
-        ...base, type,
-        after: reqInt(body, "after"),
-        limit: optInt(body, "limit") ?? 200,
-      };
+    case "sync.req": {
+      const after = reqInt(body, "after");
+      const limit = optInt(body, "limit") ?? 200;
+      if (after < 0) throw new ProtocolError("sync cursor 不能为负数", "after");
+      if (limit < 1 || limit > 2_000) throw new ProtocolError("sync page limit 必须在 1 到 2000 之间", "limit");
+      return { ...base, type, after, limit };
+    }
     case "sync.complete":
     case "sync.complete.ack": {
       const cursor = reqInt(body, "cursor");
