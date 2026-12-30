@@ -39,7 +39,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     log(paths, "收到信号 " + signal + "，准备退出");
     await host.stop();
-    host.dispose();
+    await host.dispose();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown("SIGINT"));
