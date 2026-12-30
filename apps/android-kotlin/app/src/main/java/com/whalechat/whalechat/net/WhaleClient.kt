@@ -1209,7 +1209,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                     ?: emptyList()
                 if (ids.isNotEmpty()) {
-                    ids.forEach { store.delete(it) }
+                    store.deleteMany(ids)
                     val drop = ids.toSet()
                     _messages.value = _messages.value.filterNot { it.id in drop }
                     _translations.value = removeTranslations(_translations.value, drop)
@@ -1564,7 +1564,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         val drop = ids.toSet()
         val chatId = activeChatId
         if (connected) drop.forEach { send(Wire.delete(it, chatId)) }
-        drop.forEach { store.delete(it) }
+        store.deleteMany(drop)
         _messages.value = _messages.value.filterNot { it.id in drop }
         _translations.value = removeTranslations(_translations.value, drop)
     }
