@@ -692,6 +692,14 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return rows.map((row) => text(row, "id"));
   }
 
+  /** All historical deleted IDs, including tombstones already ACKed by every currently paired device. */
+  allDeletedMessageIds(): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM deleted_message_ids ORDER BY deleted_at DESC, rowid DESC")
+      .all() as Row[];
+    return rows.map((row) => text(row, "id"));
+  }
+
   /** ACKs are scoped to the authenticated socket's device; retain a tombstone until every paired device applies it. */
   acknowledgeDeletions(deviceId: string, ids: string[]): void {
     if (!deviceId || ids.length === 0) return;
