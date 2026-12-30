@@ -1352,8 +1352,9 @@ export class HostService extends EventEmitter {
   }
 
   private async startInternal(): Promise<void> {
-    if (this.disposed) throw new Error("HostService 已释放");
-    if (this.stopRequested) return;
+    // dispose() can win the microtask race after start() has queued this task.
+    // Treat that as a cancelled start so stop() can still release all resources.
+    if (this.disposed || this.stopRequested) return;
     if (this.state === "running") return;
     this.state = "starting";
     this.lastError = null;
