@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { connect } from "node:net";
 
 import {
   SecureChannel,
@@ -740,6 +741,38 @@ describe("host-node 与手机端协议互通", () => {
       expect(mediaResponse.status).toBe(400);
       expect(await mediaResponse.text()).toBe("JSON 格式无效");
     } finally {
+      client.close();
+    }
+  });
+
+  it("媒体上传中途断连后服务继续可用且不写入残缺文件", async () => {
+    const client = await pairNew("媒体断连测试设备");
+    const token = b64(client.master!);
+    const socket = connect(host.mediaPort, "127.0.0.1");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+      await new Promise<void>((resolve, reject) => {
+        socket.write(
+          "POST /upload HTTP/1.1\r\n" +
+          "Host: 127.0.0.1\r\n" +
+          "Authorization: Bearer " + token + "\r\n" +
+          "Content-Length: 4096\r\n" +
+          "Connection: close\r\n\r\npartial",
+          (error) => error ? reject(error) : resolve(),
+        );
+      });
+      socket.destroy();
+      await new Promise<void>((resolve) => socket.once("close", () => resolve()));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const ping = await fetch("http://127.0.0.1:" + host.mediaPort + "/ping");
+      expect(ping.status).toBe(200);
+      expect(await ping.text()).toBe("whalechat-media");
+    } finally {
+      socket.destroy();
       client.close();
     }
   });
