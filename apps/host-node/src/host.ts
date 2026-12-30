@@ -1817,7 +1817,6 @@ export class HostService extends EventEmitter {
     this.peer = known;
     this.refreshMediaTokens();
     this.channel = channel;
-    this.connections.set(socket, { peer: known, channel });
     this.phoneOnline = true;
     this.connections.set(socket, { peer: known, channel, appVersion: hello.appVersion ?? "" });
     this.publish("status");
