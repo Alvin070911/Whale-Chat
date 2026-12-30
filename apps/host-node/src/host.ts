@@ -1523,7 +1523,8 @@ export class HostService extends EventEmitter {
   private attach(socket: WebSocket): void {
     this.socket = socket;
     this.channel = null;
-    this.frameQueue = Promise.resolve();
+    // Keep the host-wide queue across socket attaches: resetting it here can let
+    // frames from an older connection continue concurrently with a new connection.
     socket.on("message", (data: Buffer) => {
       this.frameQueue = this.frameQueue
         .then(() => this.onSocketData(socket, data.toString()))
