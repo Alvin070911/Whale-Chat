@@ -743,22 +743,50 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return this.db.prepare("SELECT id, size FROM media").all() as { id: string; size: number }[];
   }
 
-  /** 仍被引用的媒体 id：消息、头像、自定义装饰。 */
+  /** 仍被引用的媒体 id：聊天消息、日记、空间相册、表情包、头像和自定义装饰。 */
   referencedMediaIds(): Set<string> {
     const ids = new Set<string>();
-    const messages = this.db.prepare("SELECT payload FROM messages").all() as { payload: string }[];
-    for (const row of messages) {
-      const payload = row.payload ?? "";
-      for (const key of ["mediaId", "thumbMediaId"]) {
-        const match = new RegExp('"' + key + '"\\s*:\\s*"([^"]+)"').exec(payload);
-        if (match) ids.add(match[1]);
+    const collectMessagePayload = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) collectMessagePayload(item);
+        return;
       }
+      if (!value || typeof value !== "object") return;
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        if ((key === "mediaId" || key === "thumbMediaId") && typeof item === "string" && item) {
+          ids.add(item);
+        } else {
+          collectMessagePayload(item);
+        }
+      }
+    };
+    const collectJson = (raw: string, visit: (value: unknown) => void): void => {
+      try {
+        visit(JSON.parse(raw));
+      } catch {
+        // Ignore malformed legacy JSON; it cannot safely identify a media reference.
+      }
+    };
+
+    const messages = this.db.prepare("SELECT payload FROM messages").all() as { payload: string }[];
+    for (const row of messages) collectJson(row.payload ?? "", collectMessagePayload);
+
+    const diaries = this.db.prepare("SELECT media FROM diaries").all() as { media: string }[];
+    for (const row of diaries) collectJson(row.media ?? "[]", collectMessagePayload);
+
+    // moments.images is a JSON array of media IDs rather than objects with mediaId keys.
+    const moments = this.db.prepare("SELECT images FROM moments").all() as { images: string }[];
+    for (const row of moments) {
+      collectJson(row.images ?? "[]", (value) => {
+        if (Array.isArray(value)) {
+          for (const id of value) if (typeof id === "string" && id) ids.add(id);
+        }
+      });
     }
-    for (const row of this.db.prepare("SELECT media_id FROM avatars").all() as { media_id: string }[]) {
-      ids.add(row.media_id);
-    }
-    for (const row of this.db.prepare("SELECT media_id FROM deco_custom").all() as { media_id: string }[]) {
-      ids.add(row.media_id);
+
+    for (const table of ["avatars", "deco_custom", "stickers", "photos"]) {
+      const rows = this.db.prepare("SELECT media_id FROM " + table).all() as { media_id: string }[];
+      for (const row of rows) if (row.media_id) ids.add(row.media_id);
     }
     return ids;
   }
