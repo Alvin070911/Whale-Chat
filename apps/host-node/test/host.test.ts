@@ -1012,7 +1012,6 @@ describe("HostService WebSocket lifecycle", () => {
   it("停止服务时关闭所有已配对设备连接，不因最后一条 socket 之外的连接而挂起", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stop-"));
     const host2 = new HostService(resolvePaths(dir));
-    let stopped = false;
     try {
       host2.init();
       await host2.start();
@@ -1027,7 +1026,6 @@ describe("HostService WebSocket lifecycle", () => {
       expect(host2.listDevices().filter((device) => device.online)).toHaveLength(2);
 
       await host2.stop();
-      stopped = true;
       expect(host2.phoneOnline).toBe(false);
       expect(host2.listDevices().every((device) => !device.online)).toBe(true);
       first.close();
