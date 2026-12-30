@@ -683,6 +683,17 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("媒体服务的 JSON 控制接口限制请求体大小并返回 413", async () => {
+    const client = await pairNew("请求体限制测试设备");
+    const response = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
+      method: "POST",
+      headers: { authorization: "Bearer " + b64(client.master!) },
+      body: "x".repeat(128 * 1024 + 1),
+    });
+    expect(response.status).toBe(413);
+    client.close();
+  });
+
   it("媒体下载：中文文件名不能让响应头崩掉", async () => {
     const client = await pairNew();
     const token = b64(client.master!);
