@@ -335,12 +335,10 @@ export class HostService extends EventEmitter {
   private pairing: PairingSession | null = null;
   private socket: WebSocket | null = null;
   /** 多设备：每条连接一个通道（密钥按各自公钥推导）。 */
-  private connections = new Map<WebSocket, { peer: Peer; channel: SecureChannel }>();
+  private connections = new Map<WebSocket, { peer: Peer; channel: SecureChannel; appVersion: string }>();
   private channel: SecureChannel | null = null;
   private sessionSecret: Buffer | null = null;
   private maxSeq = 0;
-  /** 对端 App 版本，决定能不能发新帧（老 Flutter 客户端不认识 delete）。 */
-  private peerAppVersion = "";
   private frameQueue: Promise<void> = Promise.resolve();
 
   private wsServer: Server | null = null;
@@ -1820,8 +1818,8 @@ export class HostService extends EventEmitter {
     this.refreshMediaTokens();
     this.channel = channel;
     this.connections.set(socket, { peer: known, channel });
-    this.peerAppVersion = hello.appVersion ?? "";
     this.phoneOnline = true;
+    this.connections.set(socket, { peer: known, channel, appVersion: hello.appVersion ?? "" });
     this.publish("status");
     this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
     this.pushDeletions(socket);
@@ -1859,7 +1857,7 @@ export class HostService extends EventEmitter {
     this.peer = nextPeer;
     this.sessionSecret = check.secret;
     this.channel = check.channel;
-    this.connections.set(socket, { peer: nextPeer, channel: this.channel });
+    this.connections.set(socket, { peer: nextPeer, channel: this.channel, appVersion: request.appVersion ?? "" });
     this.pairing = null;
     this.phoneOnline = true;
     this.rawSend(socket, {
@@ -2190,16 +2188,17 @@ export class HostService extends EventEmitter {
     this.publish("message-delete", { id });
     // 就算本机已经没有这条（比如手机上还留着上次的副本），也要把 delete 帧发过去，
     // 不然手机端会一直挂着一条主机早就删掉的消息。
-    if (this.supportsDeleteFrame()) {
-      this.send({ type: "delete", messageId: id, chatId: target?.chatId ?? "" });
+    for (const [socket, entry] of this.connections) {
+      if (!this.supportsDeleteFrame(entry.appVersion)) continue;
+      this.sendToSocket(socket, { type: "delete", messageId: id, chatId: target?.chatId ?? "" });
     }
     // 删完最后一条，会话列表里的预览也要跟着回退
     void this.pushConversations();
   }
 
   /** 0.3.0 起的客户端才处理 delete 帧，老 Flutter 端发了会报协议错。 */
-  private supportsDeleteFrame(): boolean {
-    const version = this.peerAppVersion.trim();
+  private supportsDeleteFrame(appVersion: string): boolean {
+    const version = appVersion.trim();
     if (!version) return false;
     const [major = 0, minor = 0] = version.split(".").map((part) => Number.parseInt(part, 10) || 0);
     return major > 0 || minor >= 3;
