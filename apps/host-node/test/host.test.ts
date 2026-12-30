@@ -1127,6 +1127,45 @@ describe("HostService WebSocket lifecycle", () => {
     }
   }, 10000);
 
+  it("停服时强制关闭未完成的本地 API 请求，避免导入或发送请求阻塞释放", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stalled-api-"));
+    const host2 = new HostService(resolvePaths(dir));
+    let socket: Socket | null = null;
+    try {
+      host2.wsPort = 0;
+      host2.mediaPort = 0;
+      host2.apiPort = 0;
+      host2.init();
+      await host2.start();
+      socket = connect({ port: host2.apiPort, host: "127.0.0.1" });
+      await new Promise<void>((resolve, reject) => {
+        socket!.once("connect", resolve);
+        socket!.once("error", reject);
+      });
+      socket.write(
+        "POST /send HTTP/1.1\\r\\n" +
+        "Host: 127.0.0.1\\r\\n" +
+        "Content-Type: application/json\\r\\n" +
+        "X-Whale-Token: " + host2.apiToken + "\\r\\n" +
+        "Content-Length: 1000000\\r\\n" +
+        "Connection: keep-alive\\r\\n\\r\\n{",
+      );
+      await Promise.race([
+        host2.stop(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("停服等待未完成 API 请求超时")), 1500)),
+      ]);
+      await new Promise<void>((resolve) => {
+        if (socket!.destroyed) return resolve();
+        socket!.once("close", () => resolve());
+      });
+      expect(host2.state).toBe("stopped");
+    } finally {
+      socket?.destroy();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it("API 端口绑定失败时回滚已经启动的 WebSocket 与媒体监听", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-partial-start-"));
     const occupied = createServer();
