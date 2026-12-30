@@ -1,0 +1,125 @@
+package com.whalechat.whalechat.net
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.whalechat.whalechat.data.AppPrefs
+import com.whalechat.whalechat.data.MessageStore
+import com.whalechat.whalechat.protocol.ChatMessage
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+@RunWith(AndroidJUnit4::class)
+class WhaleClientDeletionSyncInstrumentedTest {
+    private val context: Context
+        get() = ApplicationProvider.getApplicationContext()
+
+    private fun message(id: String, sequence: Long) = ChatMessage(
+        id = id,
+        chatId = "chat",
+        sender = "host",
+        ts = sequence * 1000L,
+        seq = sequence,
+        type = "text",
+        payload = buildJsonObject { put("text", JsonPrimitive("sync-$id")) },
+    )
+
+    private fun frame(type: String, body: String): String =
+        """{"v":1,"type":"$type","body":$body}"""
+
+    @Test
+    fun websocketSnapshotIsCommittedBeforeAckAndReconnectRefreshRequests() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val ack = CountDownLatch(1)
+        val services = CountDownLatch(1)
+        val types = CopyOnWriteArrayList<String>()
+        val earlyServiceRequest = AtomicBoolean(false)
+        val ackSeen = AtomicBoolean(false)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+
+        val store = MessageStore(context)
+        store.upsert(message("must-be-deleted", 1L))
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+                            webSocket.send(
+                                frame(
+                                    "welcome",
+                                    """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}""",
+                                ),
+                            )
+                            // Deliberately deliver pages out of order. The cursor may only
+                            // commit with the last missing page, immediately before ACK.
+                            webSocket.send(
+                                frame(
+                                    "deletion.snapshot",
+                                    """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":1,"pages":2,"ids":["other-deleted"]}""",
+                                ),
+                            )
+                            webSocket.send(
+                                frame(
+                                    "deletion.snapshot",
+                                    """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":0,"pages":2,"ids":["must-be-deleted"]}""",
+                                ),
+                            )
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            if (type.isBlank()) return
+                            types.add(type)
+                            if (type == "deletion.snapshot.ack") {
+                                ackSeen.set(true)
+                                ack.countDown()
+                            } else if (type in setOf("deco", "space", "calendar", "translation") && !ackSeen.get()) {
+                                earlyServiceRequest.set(true)
+                            }
+                            if (type == "calendar") services.countDown()
+                        }
+                    },
+                ),
+            )
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "instrumented-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            assertTrue("client must ACK only after applying all snapshot pages", ack.await(10, TimeUnit.SECONDS))
+            assertTrue("post-welcome service refresh should run after ACK", services.await(10, TimeUnit.SECONDS))
+            assertFalse("deletion cursor must be committed before ACK", earlyServiceRequest.get())
+            assertEquals("gen-live", store.deletionCheckpoint().generation)
+            assertEquals(7L, store.deletionCheckpoint().sequence)
+            assertFalse(store.recent(20).any { it.id == "must-be-deleted" })
+            assertTrue(types.indexOf("deletion.snapshot.ack") in 0 until types.indexOf("calendar"))
+        } finally {
+            client.dispose()
+            store.close()
+            server.shutdown()
+            context.deleteDatabase("whalechat.db")
+            prefs.clearPairing()
+        }
+    }
+}
