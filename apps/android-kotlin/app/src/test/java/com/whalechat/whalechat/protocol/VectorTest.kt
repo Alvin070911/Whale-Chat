@@ -65,6 +65,23 @@ class VectorTest {
     }
 
     @Test
+    fun largeFrameCountersAreReadAsLong() {
+        val master = bytes("/djwlBWHMcZBE59N+yq9aLCE5oOkpnggULNSQVmctU6hbCFy8MCJnxyJCrLHJuCjnfMvwkYPwT7Fv5fzx5p27A==")
+        val counter = 2_147_483_648L
+        val clear = "{\"v\":1,\"type\":\"ping\",\"body\":{}}"
+        val (body, tag) = Crypto.gcmEncrypt(
+            master.copyOfRange(0, 32),
+            Crypto.nonce(counter),
+            clear.toByteArray(Charsets.UTF_8),
+        )
+        val envelope = Wire.json.parseToJsonElement(
+            "{\"c\":\${counter},\"e\":\"\${Base64.encode(body)}\",\"m\":\"\${Base64.encode(tag)}\"}",
+        ) as kotlinx.serialization.json.JsonObject
+        val channel = SecureChannel(master, hostSide = false)
+        assertEquals(clear, channel.open(envelope))
+    }
+
+    @Test
     fun replayIsRejected() {
         val master = bytes("/djwlBWHMcZBE59N+yq9aLCE5oOkpnggULNSQVmctU6hbCFy8MCJnxyJCrLHJuCjnfMvwkYPwT7Fv5fzx5p27A==")
         val envelope = Wire.json.parseToJsonElement(
