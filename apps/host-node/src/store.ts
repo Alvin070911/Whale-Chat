@@ -462,6 +462,9 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     // Durable deletion tombstones must not be truncated: an offline peer may miss
     // more than 500 deletions before it reconnects.
     db.exec("CREATE TABLE IF NOT EXISTS deleted_messages (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)");
+    // Keep a compact permanent idempotency ledger after delivery ACKs are collected.
+    // This prevents a delayed retry from resurrecting a message whose delivery tombstone was ACKed.
+    db.exec("CREATE TABLE IF NOT EXISTS deleted_message_ids (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)");
     // Track deletion delivery per paired device: one phone must not ACK another phone's tombstones.
     db.exec("CREATE TABLE IF NOT EXISTS deletion_acks (message_id TEXT NOT NULL, device_id TEXT NOT NULL, PRIMARY KEY (message_id, device_id))");
     const legacyDeleted = db.prepare("SELECT value FROM meta WHERE key = 'deleted_ids'").get();
@@ -479,6 +482,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       }
       db.prepare("DELETE FROM meta WHERE key = 'deleted_ids'").run();
     }
+    db.exec("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) SELECT id, deleted_at FROM deleted_messages");
     db.exec(`
       CREATE TABLE IF NOT EXISTS stickers (
       id TEXT PRIMARY KEY,
@@ -655,18 +659,23 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   /** Durable deletion tombstone: peers may be offline across arbitrarily many deletions. */
   recordDeletion(id: string): void {
     if (!id) return;
-    this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, Date.now());
+    const deletedAt = Date.now();
+    this.transaction(() => {
+      this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+      this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+    });
   }
 
-  /** True while a deletion is pending peer acknowledgement. */
+  /** True for both pending tombstones and IDs whose delivery tombstone was already ACKed. */
   hasDeletion(id: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM deleted_messages WHERE id = ?").get(id);
+    return !!this.db.prepare("SELECT 1 FROM deleted_message_ids WHERE id = ?").get(id);
   }
 
   /** Undoing a deletion removes its tombstone before the next peer reconnects. */
   forgetDeletion(id: string): void {
     this.transaction(() => {
       this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM deleted_message_ids WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM deletion_acks WHERE message_id = ?").run(id);
     });
   }
