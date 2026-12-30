@@ -83,11 +83,13 @@ export class MediaHttpServer {
   }
 
   async stop(): Promise<void> {
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-    });
+    const server = this.server;
     this.server = null;
+    if (!server) return;
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // Abort slow uploads and abandoned keep-alive requests during shutdown.
+    server.closeAllConnections();
+    await closed;
   }
 
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
