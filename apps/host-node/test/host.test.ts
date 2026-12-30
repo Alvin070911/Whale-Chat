@@ -944,6 +944,40 @@ describe("HostService WebSocket lifecycle", () => {
     }
   }, 10000);
 
+  it("解除最近连接的设备后，剩余设备仍能收到输入状态通知", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-unpair-one-"));
+    const host2 = new HostService(resolvePaths(dir));
+    try {
+      host2.init();
+      await host2.start();
+      const pair = async (name: string): Promise<TestClient> => {
+        host2.beginPairing();
+        const client = await TestClient.connect(host2.wsPort);
+        await client.pair(host2.pairingCode!, name);
+        return client;
+      };
+      const first = await pair("保留设备");
+      const second = await pair("待解除设备");
+      const secondDevice = host2.listDevices().find((device) => device.name === "待解除设备");
+      expect(secondDevice).toBeTruthy();
+
+      await host2.unpair(secondDevice!.deviceId);
+      await second.waitClosed();
+      expect(host2.listDevices()).toEqual([
+        expect.objectContaining({ name: "保留设备", online: true }),
+      ]);
+
+      host2.sendTyping(true);
+      const typing = await first.waitFor("typing");
+      expect(typing.type === "typing" && typing.typing).toBe(true);
+      first.close();
+    } finally {
+      await host2.stop();
+      host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it("停止服务时关闭所有已配对设备连接，不因最后一条 socket 之外的连接而挂起", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stop-"));
     const host2 = new HostService(resolvePaths(dir));
