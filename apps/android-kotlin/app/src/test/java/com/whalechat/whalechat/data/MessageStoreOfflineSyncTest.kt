@@ -226,10 +226,13 @@ class MessageStoreOfflineSyncTest {
             failures.peek()?.let { throw AssertionError("concurrent delete failed", it) }
 
             val remaining = store.recent(totalRows + 1)
+            val expectedRemainingIds = (0 until workers).flatMap { worker ->
+                val firstKeptSeq = worker * rowsPerWorker + rowsPerWorker / 2 + 1
+                (firstKeptSeq..(worker + 1) * rowsPerWorker).map { "concurrent-$it" }
+            }.toSet()
             assertEquals(totalRows / 2, remaining.size)
+            assertEquals(expectedRemainingIds, remaining.map { it.id }.toSet())
             assertEquals(totalRows.toLong(), store.maxSeq())
-            assertTrue(remaining.all { it.id.endsWith("0") || it.id.endsWith("1") ||
-                it.id.endsWith("2") || it.id.endsWith("3") })
         } finally {
             executor.shutdownNow()
             assertTrue("SQLite workers did not terminate", executor.awaitTermination(5, TimeUnit.SECONDS))
