@@ -1555,16 +1555,25 @@ export class HostService extends EventEmitter {
     }
     try {
       if ("e" in json && "c" in json) {
-        const channel = this.connections.get(socket)?.channel ?? this.channel;
-        if (!channel) {
+        const entry = this.connections.get(socket);
+        if (!entry) {
           this.rawSend(socket, { v: 1, type: "error", body: { code: "unpaired", message: "设备未配对" } });
+          socket.close();
           return;
         }
-        const clear = channel.open(json);
+        const clear = entry.channel.open(json);
         await this.onFrame(socket, frameFromJson(clear));
         return;
       }
-      await this.onFrame(socket, frameFromJson(json));
+      const frame = frameFromJson(json);
+      // Only hello / pair.request are allowed in clear text. Every operational frame
+      // must be authenticated by this socket's own paired SecureChannel.
+      if (frame.type !== "hello" && frame.type !== "pair.request") {
+        this.rawSend(socket, { v: 1, type: "error", body: { code: "unauthorized", message: "操作帧必须使用已配对设备的加密通道" } });
+        socket.close();
+        return;
+      }
+      await this.onFrame(socket, frame);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log(this.paths, "协议错误: " + message);
@@ -1601,7 +1610,7 @@ export class HostService extends EventEmitter {
         return;
       case "sync.req": {
         const found = this.store.after(frame.after, frame.limit);
-        this.send({
+        this.sendToSocket(socket, {
           type: "sync.res",
           messages: found,
           cursor: found.length ? found[found.length - 1]!.seq : frame.after,
@@ -1610,7 +1619,7 @@ export class HostService extends EventEmitter {
         return;
       }
       case "space":
-        await this.onSpace(frame.op, frame.payload);
+        await this.onSpace(frame.op, frame.payload, socket);
         return;
       case "deco":
         await this.onDeco(frame.op, frame.payload, socket);
@@ -1640,12 +1649,13 @@ export class HostService extends EventEmitter {
   }
 
   /** 手机上的空间：一条 space 帧处理所有读写。 */
-  private async onSpace(op: string, payload: Record<string, unknown>): Promise<void> {
+  private async onSpace(op: string, payload: Record<string, unknown>, socket: WebSocket): Promise<void> {
     log(this.paths, "space op=" + op);
     if (op === "message.edit") {
       const id = typeof payload.id === "string" ? payload.id : "";
       const body = typeof payload.text === "string" ? payload.text : "";
-      if (id && body.trim()) this.editMessage(id, body);
+      const deviceId = this.connections.get(socket)?.peer.deviceId;
+      if (id && body.trim() && deviceId) this.editMessage(id, body, deviceId);
       return;
     }
     if (op === "message.undo") {
@@ -1820,7 +1830,7 @@ export class HostService extends EventEmitter {
     this.phoneOnline = true;
     this.connections.set(socket, { peer: known, channel, appVersion: hello.appVersion ?? "" });
     this.publish("status");
-    this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
+    this.sendToSocket(socket, { type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
     this.pushDeletions(socket);
     this.pushConversations();
     this.pushDecoState();
@@ -2144,10 +2154,13 @@ export class HostService extends EventEmitter {
   }
 
   /** 编辑自己发的文字消息：改库、改内存、推给对端。 */
-  editMessage(id: string, text: string): WhaleMessage | null {
+  editMessage(id: string, text: string, actorDeviceId?: string): WhaleMessage | null {
     const body = text.trim();
     if (!body) return null;
-    const target = this.messages.find((m) => m.id === id);
+    const target = this.findMessage(id);
+    // Desktop-local calls have no actorDeviceId. A paired phone may edit only
+    // messages authored by that exact authenticated device.
+    if (actorDeviceId !== undefined && (target?.sender !== "mobile" || target.senderId !== actorDeviceId)) return null;
     const payload = target?.payload;
     const kind = payload ? (payload as { type?: string }).type : undefined;
     if (payload && kind !== "text" && !(payload as { text?: string }).text) return null;
