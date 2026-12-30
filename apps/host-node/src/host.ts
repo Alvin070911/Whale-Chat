@@ -2009,6 +2009,16 @@ export class HostService extends EventEmitter {
 
   private async onIncomingMessage(incoming: WhaleMessage, deviceId?: string): Promise<void> {
     if (incoming.sender !== "mobile") return;
+
+    // A mobile client may retransmit when an ACK was lost. Treat message IDs as idempotency keys:
+    // replay the canonical stored message and ACK without allocating a new sequence or unread count.
+    const existing = this.store.messageById(incoming.id);
+    if (existing) {
+      this.send({ type: "msg", message: existing });
+      this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
+      return;
+    }
+
     const senderId = deviceId ?? incoming.senderId ?? "mobile";
     const chatId = incoming.chatId || "chat";
     const payloads = await this.enrichPayloads(incoming.payload);

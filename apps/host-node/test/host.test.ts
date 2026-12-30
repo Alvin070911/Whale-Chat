@@ -203,6 +203,35 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("手机重发相同消息 ID 时幂等处理，不重复落库或分配序号", async () => {
+    const client = await pairNew();
+    const message: WhaleMessage = {
+      id: "m_retry_idempotent",
+      chatId: "chat",
+      sender: "mobile",
+      ts: Date.now(),
+      seq: 0,
+      status: "sending",
+      payload: { type: "text", text: "重试消息" },
+    };
+
+    client.send({ type: "msg", message });
+    const first = await waitForMessage(client, message.id);
+    expect(first.type === "msg" && first.message.seq).toBeGreaterThan(0);
+
+    // Simulate a retransmission after the original ACK was lost.
+    client.send({ type: "msg", message });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const stored = host.messages.filter((item) => item.id === message.id);
+    const echoed = client.take("msg").filter((frame) => frame.type === "msg" && frame.message.id === message.id);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.seq).toBe(first.type === "msg" ? first.message.seq : -1);
+    expect(echoed.length).toBeGreaterThanOrEqual(2);
+    expect(echoed.every((frame) => frame.type === "msg" && frame.message.seq === stored[0]?.seq)).toBe(true);
+    client.close();
+  });
+
   it("主机发消息：手机收到加密帧", async () => {
     const client = await pairNew();
     const sent = await host.sendText("从电脑发的");
