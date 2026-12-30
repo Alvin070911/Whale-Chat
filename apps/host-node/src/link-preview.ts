@@ -199,8 +199,11 @@ async function fetchPinned(
     signal: init?.signal ?? originalRequest?.signal ?? undefined,
     agent: false as const,
     ...(isIP(hostname) ? {} : {
-      lookup: ((_name: string, _options: unknown, callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
-        callback(null, pinnedAddress!, pinnedFamily);
+      lookup: ((_name: string, options: { all?: boolean }, callback: (error: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void) => {
+        // Node may request all DNS results even though this lookup is pinned.
+        // Honor that callback shape while returning only the already-validated address.
+        if (options.all) callback(null, [{ address: pinnedAddress!, family: pinnedFamily }]);
+        else callback(null, pinnedAddress!, pinnedFamily);
       }) as never,
     }),
   };
