@@ -1009,6 +1009,60 @@ describe("HostService WebSocket lifecycle", () => {
     }
   }, 10000);
 
+  it("启动过程中立即 stop：等待监听绑定完成后再完整释放服务", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-start-stop-race-"));
+    const host2 = new HostService(resolvePaths(dir));
+    try {
+      host2.init();
+      const starting = host2.start();
+      // Let startInternal enter the first asynchronous listen operation.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const stopping = host2.stop();
+      await Promise.all([starting, stopping]);
+      expect(host2.state).toBe("stopped");
+      expect(host2.phoneOnline).toBe(false);
+      await expect(fetch("http://127.0.0.1:" + host2.apiPort + "/health", {
+        signal: AbortSignal.timeout(500),
+      })).rejects.toBeTruthy();
+      await expect(fetch("http://127.0.0.1:" + host2.mediaPort + "/ping", {
+        signal: AbortSignal.timeout(500),
+      })).rejects.toBeTruthy();
+    } finally {
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
+  it("多设备并发发送压力测试：每条消息恰好广播一次且所有连接保持在线", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-multi-device-load-"));
+    const host2 = new HostService(resolvePaths(dir));
+    const clients: TestClient[] = [];
+    try {
+      host2.init();
+      await host2.start();
+      for (let index = 0; index < 6; index += 1) {
+        host2.beginPairing();
+        const client = await TestClient.connect(host2.wsPort);
+        clients.push(client);
+        await client.pair(host2.pairingCode!, "压力设备 " + index);
+      }
+      const sent = await Promise.all(
+        Array.from({ length: 30 }, (_, index) => host2.sendText("多设备压力消息 " + index)),
+      );
+      for (const client of clients) {
+        const received = await Promise.all(sent.map((message) => waitForMessage(client, message.id)));
+        expect(received).toHaveLength(30);
+        expect(new Set(received.map((frame) => frame.type === "msg" ? frame.message.id : "")).size).toBe(30);
+      }
+      expect(host2.listDevices().filter((device) => device.online)).toHaveLength(6);
+    } finally {
+      for (const client of clients) client.close();
+      await host2.stop();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
   it("直接 dispose 时等待全部服务关闭，且并发 dispose 只执行一次", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-dispose-"));
     const host2 = new HostService(resolvePaths(dir));
