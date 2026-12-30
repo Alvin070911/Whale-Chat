@@ -133,6 +133,41 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun deletionBatchRollsBackEarlierRowsWhenOneDeleteFails() {
+        val store = MessageStore(context)
+        try {
+            store.upsert(message("rollback-first", 1))
+            store.upsert(message("rollback-second", 2))
+            store.writableDatabase.execSQL(
+                """
+                CREATE TRIGGER reject_second_message_delete
+                BEFORE DELETE ON messages
+                WHEN OLD.id = 'rollback-second'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced deletion failure');
+                END
+                """.trimIndent(),
+            )
+
+            var failed = false
+            try {
+                store.deleteMany(listOf("rollback-first", "rollback-second"))
+            } catch (_: android.database.sqlite.SQLiteException) {
+                failed = true
+            }
+
+            assertTrue("the injected SQL failure must escape deleteMany", failed)
+            assertEquals(
+                setOf("rollback-first", "rollback-second"),
+                store.recent(10).map { it.id }.toSet(),
+            )
+            assertEquals(2L, store.maxSeq())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun emptyOrDuplicateDeletionIdsAreSafeAndIdempotent() {
         val store = MessageStore(context)
         try {
