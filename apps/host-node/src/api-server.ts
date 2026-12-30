@@ -719,7 +719,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "access-control-allow-origin": "*",
         "cache-control": "public, max-age=31536000, immutable",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
     // ---- 装扮资源（给渲染进程直接用，和 47801 的 /deco 同一份文件） ----
@@ -741,7 +741,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "cache-control": "public, max-age=31536000, immutable",
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -956,7 +956,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "content-length": String(size),
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -1037,7 +1037,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "cache-control": "public, max-age=31536000, immutable",
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -1212,7 +1212,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "content-length": String(size),
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -1540,6 +1540,13 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       return;
     }
     this.json(response, 500, { error: message });
+  }
+
+  private pipeFile(file: string, response: ServerResponse): void {
+    const stream = createReadStream(file);
+    stream.on("error", () => response.destroy());
+    response.on("close", () => stream.destroy());
+    stream.pipe(response);
   }
 
   private async body(request: IncomingMessage): Promise<Record<string, unknown>> {
