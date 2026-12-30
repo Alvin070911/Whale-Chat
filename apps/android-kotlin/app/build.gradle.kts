@@ -51,6 +51,19 @@ android {
         compose = true
     }
 
+    // Robolectric resolves the matching android-all runtime when each sandbox starts.
+    // Use Google's Maven Central mirror to avoid intermittent Maven Central throttling
+    // breaking otherwise deterministic local SQLite tests.
+    testOptions {
+        unitTests.all {
+            it.systemProperty(
+                "robolectric.dependency.repo.url",
+                "https://maven-central.storage-download.googleapis.com/maven2",
+            )
+            it.systemProperty("robolectric.dependency.repo.id", "google-maven-central-mirror")
+        }
+    }
+
     lint {
         checkReleaseBuilds = false
         abortOnError = false
