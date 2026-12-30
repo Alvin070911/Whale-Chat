@@ -138,7 +138,7 @@ export class LocalApiServer {
   };
 
   private json(response: ServerResponse, status: number, body: unknown): void {
-    if (response.writableEnded) return;
+    if (response.destroyed || response.writableEnded) return;
     const text = JSON.stringify(body);
     response.writeHead(status, {
       "content-type": "application/json; charset=utf-8",
@@ -256,7 +256,7 @@ export class LocalApiServer {
       );
       this.pluginClients.add(response);
       this.host.attachPlugin("dsh-whale-chat");
-      request.on("close", () => {
+      response.on("close", () => {
         this.pluginClients.delete(response);
         this.host.detachPlugin();
       });
@@ -274,7 +274,7 @@ export class LocalApiServer {
       this.clients.add(response);
       // UI 上线：让 host 刷出离线期间攒下的 calendar-due 批次，并立刻跑一次到点检查
       this.host.setUiOnline(true);
-      request.on("close", () => {
+      response.on("close", () => {
         this.clients.delete(response);
         // 最后一个 UI 断开才算离线；插件 /plugin/events 不参与 uiOnline
         this.host.setUiOnline(this.clients.size > 0);
