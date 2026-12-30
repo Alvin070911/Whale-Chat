@@ -744,16 +744,26 @@ describe("host-node 与手机端协议互通", () => {
     }
   });
 
-  it("API SSE 客户端断连后从活动集合移除", async () => {
+  it("API 与插件 SSE 客户端断连后均从活动集合移除", async () => {
     const response = await fetch("http://127.0.0.1:" + host.apiPort + "/events?token=" + encodeURIComponent(host.apiToken), {
       headers: { accept: "text/event-stream" },
     });
     expect(response.status).toBe(200);
     expect(host.uiOnline).toBe(true);
     await response.body?.cancel();
-    const deadline = Date.now() + 1000;
-    while (host.uiOnline && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    const uiDeadline = Date.now() + 1000;
+    while (host.uiOnline && Date.now() < uiDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
     expect(host.uiOnline).toBe(false);
+
+    const pluginResponse = await fetch("http://127.0.0.1:" + host.apiPort + "/plugin/events?token=" + encodeURIComponent(host.apiToken), {
+      headers: { accept: "text/event-stream" },
+    });
+    expect(pluginResponse.status).toBe(200);
+    expect(host.pluginOnline).toBe(true);
+    await pluginResponse.body?.cancel();
+    const pluginDeadline = Date.now() + 1000;
+    while (host.pluginOnline && Date.now() < pluginDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(host.pluginOnline).toBe(false);
   });
 
   it("本地 API：状态、发消息、历史", async () => {
