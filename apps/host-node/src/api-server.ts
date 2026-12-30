@@ -140,8 +140,12 @@ export class LocalApiServer {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const route = url.pathname;
 
-    // 改状态的请求必须带令牌（GET 的图片/资源保持开放，<img> 带不了 header）
-    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS") {
+    // 本地 API 的所有数据接口都必须带令牌。只公开内容寻址的媒体文件和内置装扮静态资源，
+    // 因为它们会被 <img> 直接加载，无法附加自定义请求头。
+    const publicAsset =
+      (request.method === "GET" || request.method === "HEAD") &&
+      (route.startsWith("/media/") || route.startsWith("/deco/"));
+    if (request.method !== "OPTIONS" && !publicAsset) {
       if (!this.host.checkToken(request.headers as Record<string, string | string[] | undefined>)) {
         this.json(response, 401, { error: "缺少或错误的 x-whale-token" });
         return;
