@@ -1274,6 +1274,23 @@ describe("HostService WebSocket lifecycle", () => {
     }
   }, 10000);
 
+  it("start() 后立即 dispose：取消尚未进入执行队列的启动并完成数据库释放", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-immediate-dispose-"));
+    const host2 = new HostService(resolvePaths(dir));
+    try {
+      host2.init();
+      const starting = host2.start();
+      const disposing = host2.dispose();
+
+      await expect(Promise.all([starting, disposing])).resolves.toEqual([undefined, undefined]);
+      expect(host2.state).toBe("stopped");
+      await expect(host2.start()).rejects.toThrow("HostService 已释放");
+    } finally {
+      await host2.dispose().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it("停止服务时关闭所有已配对设备连接，不因最后一条 socket 之外的连接而挂起", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stop-"));
     const host2 = new HostService(resolvePaths(dir));
