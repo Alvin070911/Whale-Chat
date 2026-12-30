@@ -937,7 +937,6 @@ describe("HostService WebSocket lifecycle", () => {
       expect(host2.listDevices()).toHaveLength(0);
     } finally {
       await host2.stop();
-      stopped = true;
       host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
