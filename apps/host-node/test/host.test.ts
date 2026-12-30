@@ -1098,7 +1098,7 @@ describe("HostService WebSocket lifecycle", () => {
     try {
       host2.init();
       await host2.start();
-      socket = connect(host2.mediaPort, "127.0.0.1");
+      socket = connect({ port: host2.mediaPort, host: "127.0.0.1" });
       const uploadSocket = socket;
       await new Promise<void>((resolve, reject) => {
         socket.once("connect", resolve);
