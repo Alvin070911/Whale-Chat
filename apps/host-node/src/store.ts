@@ -462,6 +462,8 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     // Durable deletion tombstones must not be truncated: an offline peer may miss
     // more than 500 deletions before it reconnects.
     db.exec("CREATE TABLE IF NOT EXISTS deleted_messages (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)");
+    // Track deletion delivery per paired device: one phone must not ACK another phone's tombstones.
+    db.exec("CREATE TABLE IF NOT EXISTS deletion_acks (message_id TEXT NOT NULL, device_id TEXT NOT NULL, PRIMARY KEY (message_id, device_id))");
     const legacyDeleted = db.prepare("SELECT value FROM meta WHERE key = 'deleted_ids'").get();
     if (legacyDeleted) {
       try {
@@ -658,20 +660,42 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
   /** Undoing a deletion removes its tombstone before the next peer reconnects. */
   forgetDeletion(id: string): void {
-    this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(id);
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM deletion_acks WHERE message_id = ?").run(id);
+    });
   }
 
-  deletedMessageIds(): string[] {
-    const rows = this.db.prepare("SELECT id FROM deleted_messages ORDER BY deleted_at DESC, rowid DESC").all();
+  /** Return only tombstones that the specified paired device has not acknowledged yet. */
+  deletedMessageIds(deviceId?: string): string[] {
+    const rows = deviceId
+      ? this.db.prepare(
+          "SELECT d.id FROM deleted_messages d WHERE NOT EXISTS " +
+            "(SELECT 1 FROM deletion_acks a WHERE a.message_id = d.id AND a.device_id = ?) " +
+            "ORDER BY d.deleted_at DESC, d.rowid DESC",
+        ).all(deviceId)
+      : this.db.prepare("SELECT id FROM deleted_messages ORDER BY deleted_at DESC, rowid DESC").all();
     return rows.map((row) => text(row, "id"));
   }
 
-  /** Clear only tombstones the paired client confirms it has applied. */
-  acknowledgeDeletions(ids: string[]): void {
-    if (ids.length === 0) return;
-    const statement = this.db.prepare("DELETE FROM deleted_messages WHERE id = ?");
+  /** ACKs are scoped to the authenticated socket's device; retain a tombstone until every paired device applies it. */
+  acknowledgeDeletions(deviceId: string, ids: string[]): void {
+    if (!deviceId || ids.length === 0) return;
     this.transaction(() => {
-      for (const id of new Set(ids)) statement.run(id);
+      const insert = this.db.prepare(
+        "INSERT OR IGNORE INTO deletion_acks(message_id, device_id) " +
+          "SELECT id, ? FROM deleted_messages WHERE id = ?",
+      );
+      for (const id of new Set(ids)) insert.run(deviceId, id);
+      this.db.exec(
+        "DELETE FROM deleted_messages WHERE EXISTS (SELECT 1 FROM peers) AND NOT EXISTS (" +
+          "SELECT 1 FROM peers p WHERE NOT EXISTS (" +
+          "SELECT 1 FROM deletion_acks a WHERE a.message_id = deleted_messages.id AND a.device_id = p.device_id))",
+      );
+      this.db.exec(
+        "DELETE FROM deletion_acks WHERE NOT EXISTS (" +
+          "SELECT 1 FROM deleted_messages d WHERE d.id = deletion_acks.message_id)",
+      );
     });
   }
 
