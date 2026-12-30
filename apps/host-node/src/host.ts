@@ -2038,6 +2038,7 @@ export class HostService extends EventEmitter {
     }
 
     // Re-check after async enrichment: two concurrent retransmissions can both pass the first check.
+    const raced = this.store.messageById(incoming.id);
     if (raced) {
       this.send({ type: "msg", message: raced });
       this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
