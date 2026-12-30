@@ -2186,7 +2186,9 @@ export class HostService extends EventEmitter {
   }
 
   sendTyping(typing: boolean, chatId = this.activeChatId): void {
-    if (!this.socket) return;
+    // Multi-device sessions are tracked in connections; this.socket is only
+    // the most recently attached socket and may have been unpaired meanwhile.
+    if (this.connections.size === 0) return;
     this.send({ type: "typing", chatId, typing });
   }
 
