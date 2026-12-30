@@ -13,6 +13,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -163,6 +167,72 @@ class MessageStoreOfflineSyncTest {
             )
             assertEquals(2L, store.maxSeq())
         } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun concurrentUpsertsAndDeletionBatchesKeepRowsAndSyncCursorConsistent() {
+        val store = MessageStore(context)
+        val workers = 4
+        val rowsPerWorker = 40
+        val totalRows = workers * rowsPerWorker
+        val executor = Executors.newFixedThreadPool(workers)
+        val failures = ConcurrentLinkedQueue<Throwable>()
+
+        try {
+            val insertGate = CountDownLatch(1)
+            val insertsDone = CountDownLatch(workers)
+            repeat(workers) { worker ->
+                executor.execute {
+                    try {
+                        check(insertGate.await(5, TimeUnit.SECONDS)) { "insert gate timed out" }
+                        (1..rowsPerWorker).forEach { offset ->
+                            val seq = worker * rowsPerWorker + offset
+                            store.upsert(message("concurrent-$seq", seq.toLong()))
+                        }
+                    } catch (error: Throwable) {
+                        failures.add(error)
+                    } finally {
+                        insertsDone.countDown()
+                    }
+                }
+            }
+            insertGate.countDown()
+            assertTrue("concurrent inserts timed out", insertsDone.await(20, TimeUnit.SECONDS))
+            failures.peek()?.let { throw AssertionError("concurrent insert failed", it) }
+            assertEquals(totalRows, store.recent(totalRows + 1).size)
+            assertEquals(totalRows.toLong(), store.maxSeq())
+
+            val deleteGate = CountDownLatch(1)
+            val deletesDone = CountDownLatch(workers)
+            repeat(workers) { worker ->
+                executor.execute {
+                    try {
+                        check(deleteGate.await(5, TimeUnit.SECONDS)) { "delete gate timed out" }
+                        val firstSeq = worker * rowsPerWorker + 1
+                        val ids = (firstSeq until firstSeq + rowsPerWorker / 2)
+                            .map { "concurrent-$it" }
+                        assertEquals(rowsPerWorker / 2, store.deleteMany(ids))
+                    } catch (error: Throwable) {
+                        failures.add(error)
+                    } finally {
+                        deletesDone.countDown()
+                    }
+                }
+            }
+            deleteGate.countDown()
+            assertTrue("concurrent deletion batches timed out", deletesDone.await(20, TimeUnit.SECONDS))
+            failures.peek()?.let { throw AssertionError("concurrent delete failed", it) }
+
+            val remaining = store.recent(totalRows + 1)
+            assertEquals(totalRows / 2, remaining.size)
+            assertEquals(totalRows.toLong(), store.maxSeq())
+            assertTrue(remaining.all { it.id.endsWith("0") || it.id.endsWith("1") ||
+                it.id.endsWith("2") || it.id.endsWith("3") })
+        } finally {
+            executor.shutdownNow()
+            assertTrue("SQLite workers did not terminate", executor.awaitTermination(5, TimeUnit.SECONDS))
             store.close()
         }
     }
