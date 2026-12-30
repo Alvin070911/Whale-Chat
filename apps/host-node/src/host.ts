@@ -1393,6 +1393,9 @@ export class HostService extends EventEmitter {
     // Closing only this.socket (the most recently attached socket) can leave
     // other clients alive and make WebSocketServer.close() wait forever.
     this.closeWebSocketClients();
+    // Finish already-accepted frames before callers dispose the SQLite store.
+    // The queue catches individual failures, so awaiting it is safe during shutdown.
+    await this.frameQueue;
     await new Promise<void>((resolve) => {
       if (!this.wss) return resolve();
       this.wss.close(() => resolve());
