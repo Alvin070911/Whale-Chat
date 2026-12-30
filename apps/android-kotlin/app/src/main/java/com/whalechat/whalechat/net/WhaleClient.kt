@@ -101,6 +101,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private val receivedDeletionSnapshotPages = mutableSetOf<Int>()
     private var lastAppliedDeletionSnapshotId: String? = null
     private var pendingFullSyncReset = false
+    private var pendingWelcomeServices = false
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages
@@ -1114,18 +1115,15 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 val cursor = frame.long("cursor") ?: 0L
                 syncTargetCursor = cursor
                 pendingFullSyncReset = frame.bool("fullSyncRequired") == true
+                pendingWelcomeServices = frame.bool("deletionSyncRequired") == true
                 if (pendingFullSyncReset) {
                     send(Wire.syncRequest(0L))
                 } else if (cursor > maxSeq) {
                     send(Wire.syncRequest(maxSeq))
                 }
-                requestDeco()
-                // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
-                sendSpace("list")
-                // 日历：按当前范围（或默认范围）补拉一次
-                onCalendarConnected()
-                // 翻译：重连后重新拉一次当前有效的译文
-                refreshTranslations(null)
+                // A 0.4 host gates ordinary requests until the complete deletion
+                // snapshot is committed and ACKed; defer reconnect refreshes until then.
+                if (!pendingWelcomeServices) requestWelcomeServices()
             }
 
             "deco" -> {
@@ -1269,6 +1267,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     /** Apply a complete paged deletion snapshot and ACK only after the final SQLite commit. */
     private fun handleDeletionSnapshot(frame: Frame) {
+        pendingWelcomeServices = true
         val snapshotId = frame.str("snapshotId") ?: return
         val generation = frame.str("generation") ?: return
         val through = frame.long("through") ?: return
@@ -1278,6 +1277,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
         if (snapshotId == lastAppliedDeletionSnapshotId) {
             send(Wire.deletionSnapshotAck(snapshotId, generation, through))
+            flushPendingWelcomeServices()
             return
         }
         if (pendingDeletionSnapshotId != snapshotId) {
@@ -1318,7 +1318,25 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             pendingDeletionSnapshotPages = 0
             receivedDeletionSnapshotPages.clear()
             send(Wire.deletionSnapshotAck(snapshotId, generation, through))
+            flushPendingWelcomeServices()
         }
+    }
+
+    /** Refresh reconnect-only data after the host has accepted the deletion barrier ACK. */
+    private fun flushPendingWelcomeServices() {
+        if (!pendingWelcomeServices) return
+        pendingWelcomeServices = false
+        requestWelcomeServices()
+    }
+
+    private fun requestWelcomeServices() {
+        requestDeco()
+        // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
+        sendSpace("list")
+        // 日历：按当前范围（或默认范围）补拉一次
+        onCalendarConnected()
+        // 翻译：重连后重新拉一次当前有效的译文
+        refreshTranslations(null)
     }
 
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
