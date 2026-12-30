@@ -459,6 +459,24 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       );
     `);
     db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+    // Durable deletion tombstones must not be truncated: an offline peer may miss
+    // more than 500 deletions before it reconnects.
+    db.exec("CREATE TABLE IF NOT EXISTS deleted_messages (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)");
+    const legacyDeleted = db.prepare("SELECT value FROM meta WHERE key = 'deleted_ids'").get();
+    if (legacyDeleted) {
+      try {
+        const ids = JSON.parse(text(legacyDeleted, "value"));
+        if (Array.isArray(ids)) {
+          const insertDeleted = db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)");
+          ids.forEach((id, index) => {
+            if (typeof id === "string" && id.length > 0) insertDeleted.run(id, Date.now() + index);
+          });
+        }
+      } catch {
+        // Ignore malformed legacy metadata; new tombstones use the dedicated table.
+      }
+      db.prepare("DELETE FROM meta WHERE key = 'deleted_ids'").run();
+    }
     db.exec(`
       CREATE TABLE IF NOT EXISTS stickers (
       id TEXT PRIMARY KEY,
@@ -632,31 +650,20 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       .prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(key, value);
   }
-  /** 删除过的消息 id（墓碑）：手机端重连后按这个把本地残留清掉。 */
+  /** Durable deletion tombstone: peers may be offline across arbitrarily many deletions. */
   recordDeletion(id: string): void {
-    const current = this.deletedMessageIds();
-    if (current.includes(id)) return;
-    // 只留最近 500 条，够覆盖对端离线期间删掉的东西
-    const next = [id, ...current].slice(0, 500);
-    this.setMeta("deleted_ids", JSON.stringify(next));
+    if (!id) return;
+    this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, Date.now());
   }
 
-  /** 撤销删除时要把墓碑也撤掉，不然对端重连还会被删一次。 */
+  /** Undoing a deletion removes its tombstone before the next peer reconnects. */
   forgetDeletion(id: string): void {
-    const current = this.deletedMessageIds();
-    if (!current.includes(id)) return;
-    this.setMeta("deleted_ids", JSON.stringify(current.filter((item) => item !== id)));
+    this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(id);
   }
 
   deletedMessageIds(): string[] {
-    const raw = this.getMeta("deleted_ids");
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-    } catch {
-      return [];
-    }
+    const rows = this.db.prepare("SELECT id FROM deleted_messages ORDER BY deleted_at DESC, rowid DESC").all();
+    return rows.map((row) => text(row, "id"));
   }
 
   /** 装扮选择（每个 owner 一行：pc 是本机，其余是设备 id）。 */
