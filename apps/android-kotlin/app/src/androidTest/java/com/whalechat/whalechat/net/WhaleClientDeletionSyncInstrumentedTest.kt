@@ -22,6 +22,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
 class WhaleClientDeletionSyncInstrumentedTest {
@@ -49,6 +50,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val services = CountDownLatch(1)
         val types = CopyOnWriteArrayList<String>()
         val earlyServiceRequest = AtomicBoolean(false)
+        val serverSocket = AtomicReference<WebSocket?>(null)
         val ackSeen = AtomicBoolean(false)
         val prefs = AppPrefs(context)
         prefs.clearPairing()
@@ -62,6 +64,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 MockResponse().withWebSocketUpgrade(
                     object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+                            serverSocket.set(webSocket)
                             webSocket.send(
                                 frame(
                                     "welcome",
@@ -116,8 +119,9 @@ class WhaleClientDeletionSyncInstrumentedTest {
             assertTrue(types.indexOf("deletion.snapshot.ack") in 0 until types.indexOf("calendar"))
         } finally {
             client.dispose()
+            serverSocket.get()?.close(1000, "test-complete")
             store.close()
-            server.shutdown()
+            runCatching { server.shutdown() }
             context.deleteDatabase("whalechat.db")
             prefs.clearPairing()
         }

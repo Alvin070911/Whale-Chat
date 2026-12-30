@@ -50,8 +50,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -97,7 +95,6 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private var deletionSnapshotAckSent = true
     private var fullHistoryPagesComplete = false
     private var fullSyncCompletionSent = false
-    private val frameLock = Mutex()
     private val deletionSnapshotAccumulator = DeletionSnapshotAccumulator()
     private var pendingFullSyncReset = false
     private var fullSyncInProgress = false
@@ -996,17 +993,15 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (socket !== webSocket || closing) return
-                scope.launch {
-                    frameLock.withLock {
-                        // A callback may already be queued when reconnect replaces the socket.
-                        // Re-check inside the serialized critical section before it can mutate SQLite.
-                        if (socket !== webSocket || closing) return@withLock
-                        try {
-                            handleRaw(text)
-                        } catch (error: Exception) {
-                            _error.value = error.message
-                        }
-                    }
+                // OkHttp invokes WebSocket message callbacks in wire order. Process each
+                // frame in this callback instead of launching independent coroutines:
+                // coroutine scheduling can reorder welcome/snapshot pages and break the
+                // protocol's ordered state transitions and SQLite checkpoint barriers.
+                if (socket !== webSocket || closing) return
+                try {
+                    handleRaw(text)
+                } catch (error: Exception) {
+                    _error.value = error.message
                 }
             }
 
