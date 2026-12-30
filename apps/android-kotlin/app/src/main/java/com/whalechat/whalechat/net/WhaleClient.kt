@@ -94,12 +94,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private var maxSeq = store.maxSeq()
     private var syncTargetCursor = 0L
     private val frameLock = Mutex()
-    private var pendingDeletionSnapshotId: String? = null
-    private var pendingDeletionSnapshotGeneration: String? = null
-    private var pendingDeletionSnapshotThrough: Long? = null
-    private var pendingDeletionSnapshotPages = 0
-    private val receivedDeletionSnapshotPages = mutableSetOf<Int>()
-    private var lastAppliedDeletionSnapshotId: String? = null
+    private val deletionSnapshotAccumulator = DeletionSnapshotAccumulator()
     private var pendingFullSyncReset = false
     private var pendingWelcomeServices = false
 
@@ -1273,70 +1268,45 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         val through = frame.long("through") ?: return
         val page = frame.int("page") ?: return
         val pages = frame.int("pages") ?: return
-        if (through < 0L || pages <= 0 || page !in 0 until pages) return
-
-        if (snapshotId == lastAppliedDeletionSnapshotId) {
-            send(Wire.deletionSnapshotAck(snapshotId, generation, through))
-            flushPendingWelcomeServices()
-            return
-        }
-        if (pendingDeletionSnapshotId != snapshotId) {
-            pendingDeletionSnapshotId = snapshotId
-            pendingDeletionSnapshotGeneration = generation
-            pendingDeletionSnapshotThrough = through
-            pendingDeletionSnapshotPages = pages
-            receivedDeletionSnapshotPages.clear()
-        }
-        if (
-            pendingDeletionSnapshotGeneration != generation ||
-            pendingDeletionSnapshotThrough != through ||
-            pendingDeletionSnapshotPages != pages ||
-            page in receivedDeletionSnapshotPages
-        ) return
-
         val ids = (frame.body["ids"] as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
             ?: emptyList()
-        val complete = receivedDeletionSnapshotPages.size + 1 == pages
-        // The final page's deletions and the new host cursor commit atomically.
-        store.applyDeletionBatch(
-            ids,
-            checkpointGeneration = if (complete) generation else null,
-            checkpointSequence = if (complete) through else null,
-        )
-        receivedDeletionSnapshotPages.add(page)
-        val drop = ids.toSet()
-        if (drop.isNotEmpty()) {
-            _messages.value = _messages.value.filterNot { it.id in drop }
-            _translations.value = removeTranslations(_translations.value, drop)
+        val result = deletionSnapshotAccumulator.apply(
+            DeletionSnapshotPage(
+                snapshotId = snapshotId,
+                generation = generation,
+                through = through,
+                page = page,
+                pages = pages,
+                ids = ids,
+            ),
+        ) { batch ->
+            // The final page's deletions and the new host cursor commit atomically.
+            // The accumulator only marks a page received after this transaction succeeds.
+            store.applyDeletionBatch(
+                batch.ids,
+                checkpointGeneration = batch.checkpointGeneration,
+                checkpointSequence = batch.checkpointSequence,
+            )
         }
-        if (receivedDeletionSnapshotPages.size == pages) {
-            lastAppliedDeletionSnapshotId = snapshotId
-            pendingDeletionSnapshotId = null
-            pendingDeletionSnapshotGeneration = null
-            pendingDeletionSnapshotThrough = null
-            pendingDeletionSnapshotPages = 0
-            receivedDeletionSnapshotPages.clear()
-            send(Wire.deletionSnapshotAck(snapshotId, generation, through))
-            flushPendingWelcomeServices()
+        when (result) {
+            DeletionSnapshotResult.Ignored -> return
+            is DeletionSnapshotResult.Duplicate -> {
+                send(Wire.deletionSnapshotAck(result.snapshotId, result.generation, result.through))
+                flushPendingWelcomeServices()
+            }
+            is DeletionSnapshotResult.Applied -> {
+                val drop = result.batch.ids.toSet()
+                if (drop.isNotEmpty()) {
+                    _messages.value = _messages.value.filterNot { it.id in drop }
+                    _translations.value = removeTranslations(_translations.value, drop)
+                }
+                if (result.completed) {
+                    send(Wire.deletionSnapshotAck(snapshotId, generation, through))
+                    flushPendingWelcomeServices()
+                }
+            }
         }
-    }
-
-    /** Refresh reconnect-only data after the host has accepted the deletion barrier ACK. */
-    private fun flushPendingWelcomeServices() {
-        if (!pendingWelcomeServices) return
-        pendingWelcomeServices = false
-        requestWelcomeServices()
-    }
-
-    private fun requestWelcomeServices() {
-        requestDeco()
-        // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
-        sendSpace("list")
-        // 日历：按当前范围（或默认范围）补拉一次
-        onCalendarConnected()
-        // 翻译：重连后重新拉一次当前有效的译文
-        refreshTranslations(null)
     }
 
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
