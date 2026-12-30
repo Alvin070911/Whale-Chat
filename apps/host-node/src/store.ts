@@ -658,6 +658,11 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, Date.now());
   }
 
+  /** True while a deletion is pending peer acknowledgement. */
+  hasDeletion(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM deleted_messages WHERE id = ?").get(id);
+  }
+
   /** Undoing a deletion removes its tombstone before the next peer reconnects. */
   forgetDeletion(id: string): void {
     this.transaction(() => {
@@ -1130,8 +1135,8 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'").run(message.seq);
   }
 
-  /** 编辑一条消息的正文：只改文本，时间戳和顺序都不动。 */
-  updateText(id: string, body: string): WhaleMessage | null {
+  /** 编辑一条消息的正文，并推进全局同步序号，让离线设备也能拉到新版本。 */
+  updateText(id: string, body: string, seq: number): WhaleMessage | null {
     const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
     if (!row) return null;
     const payload = JSON.parse(text(row, "payload")) as Record<string, unknown>;
@@ -1142,13 +1147,14 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(id);
     const editedAt = Date.now();
     this.db
-      .prepare("UPDATE messages SET payload = ?, edited_at = ? WHERE id = ?")
-      .run(JSON.stringify(payload), editedAt, id);
+      .prepare("UPDATE messages SET payload = ?, edited_at = ?, seq = ? WHERE id = ?")
+      .run(JSON.stringify(payload), editedAt, seq, id);
+    this.db.prepare("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'").run(seq);
     const current = rowToMessage(row);
     const nextPayload = { ...(current.payload as unknown as Record<string, unknown>) };
     nextPayload.text = body;
     delete nextPayload.segments;
-    return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt };
+    return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt, seq };
   }
 
   recent(limit = 200): WhaleMessage[] {
