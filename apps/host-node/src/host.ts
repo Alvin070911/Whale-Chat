@@ -1597,8 +1597,8 @@ export class HostService extends EventEmitter {
         this.onAck(frame, socket);
         return;
       case "delete":
-        // 手机删掉一条：主机也跟着删，并广播给其它端
-        this.deleteMessage(frame.messageId);
+        // 手机删掉一条：记录执行删除的配对设备，撤销只能由该设备发起。
+        this.deleteMessage(frame.messageId, this.connections.get(socket)?.peer.deviceId);
         return;
       case "deletions.ack": {
         const deviceId = this.connections.get(socket)?.peer.deviceId;
@@ -1669,7 +1669,17 @@ export class HostService extends EventEmitter {
     if (op === "message.undo") {
       const raw = payload.ids;
       const ids = Array.isArray(raw) ? raw.filter((id): id is string => typeof id === "string") : [];
-      this.undoDelete(ids);
+      const deviceId = this.connections.get(socket)?.peer.deviceId;
+      if (!deviceId) {
+        this.sendToSocket(socket, { type: "error", code: "message_undo_invalid", message: "无法识别当前设备" });
+        return;
+      }
+      const result = this.undoDelete(ids, deviceId);
+      if (result.denied) {
+        this.sendToSocket(socket, { type: "error", code: "message_undo_denied", message: "只能撤销当前设备执行的删除" });
+        return;
+      }
+      this.sendToSocket(socket, { type: "space", op: "message.undo", payload: { restored: result.restored } });
       return;
     }
     if (op === "conversation.create") {
@@ -2153,14 +2163,14 @@ export class HostService extends EventEmitter {
   }
 
   /** 刚删掉的消息留 10 秒，够点一次「撤销」 */
-  private undoBuffer = new Map<string, { message: WhaleMessage; timer: ReturnType<typeof setTimeout> }>();
+  private undoBuffer = new Map<string, { message: WhaleMessage; timer: ReturnType<typeof setTimeout>; deletedByDeviceId?: string }>();
 
-  private rememberForUndo(message: WhaleMessage): void {
+  private rememberForUndo(message: WhaleMessage, deletedByDeviceId?: string): void {
     const existing = this.undoBuffer.get(message.id);
     if (existing) clearTimeout(existing.timer);
     const timer = setTimeout(() => this.undoBuffer.delete(message.id), 10_000);
     timer.unref?.();
-    this.undoBuffer.set(message.id, { message, timer });
+    this.undoBuffer.set(message.id, { message, timer, deletedByDeviceId });
   }
 
   /** 编辑自己发的文字消息：改库、改内存、推给对端。 */
@@ -2187,7 +2197,16 @@ export class HostService extends EventEmitter {
   }
 
   /** 撤销删除：把消息写回库里，并让它重新出现在对端的消息流里。 */
-  undoDelete(ids: string[]): { restored: number } {
+  undoDelete(ids: string[], actorDeviceId?: string): { restored: number; denied?: boolean } {
+    // A paired phone may undo only deletions initiated by that same authenticated device.
+    // Desktop-local callers omit actorDeviceId and retain the existing local undo behavior.
+    if (actorDeviceId !== undefined) {
+      const denied = ids.some((id) => {
+        const entry = this.undoBuffer.get(id);
+        return entry !== undefined && entry.deletedByDeviceId !== actorDeviceId;
+      });
+      if (denied) return { restored: 0, denied: true };
+    }
     const restored: string[] = [];
     for (const id of ids) {
       const entry = this.undoBuffer.get(id);
@@ -2209,12 +2228,12 @@ export class HostService extends EventEmitter {
     return { restored: restored.length };
   }
 
-  deleteMessage(id: string): void {
+  deleteMessage(id: string, actorDeviceId?: string): void {
     const target = this.messages.find((m) => m.id === id);
     this.store.deleteAndRecordDeletion(id);
     this.cancelTranslationJobsForMessage(id);
     this.emitTranslation({ chatId: target?.chatId ?? "", messageId: id, status: "removed" });
-    if (target) this.rememberForUndo(target);
+    if (target) this.rememberForUndo(target, actorDeviceId);
     this.messages = this.messages.filter((m) => m.id !== id);
     this.publish("message-delete", { id });
     // 就算本机已经没有这条（比如手机上还留着上次的副本），也要把 delete 帧发过去，
