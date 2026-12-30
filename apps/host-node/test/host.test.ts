@@ -110,6 +110,32 @@ async function waitForMessage(client: TestClient, id: string): Promise<WireFrame
   throw new Error("等不到消息回显: " + id);
 }
 
+describe("MessageStore 删除墓碑", () => {
+  it("保留超过 500 条离线删除记录，并支持撤销", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-deletions-"));
+    const dbPath = path.join(dir, "messages.sqlite");
+    try {
+      const store = MessageStore.open(dbPath);
+      for (let index = 0; index < 650; index += 1) {
+        store.recordDeletion("deleted-" + index);
+      }
+      const ids = store.deletedMessageIds();
+      expect(ids).toHaveLength(650);
+      expect(ids).toContain("deleted-0");
+      expect(ids).toContain("deleted-649");
+      store.forgetDeletion("deleted-649");
+      expect(store.deletedMessageIds()).toHaveLength(649);
+      expect(store.deletedMessageIds()).not.toContain("deleted-649");
+      store.close();
+      const reopened = MessageStore.open(dbPath);
+      expect(reopened.deletedMessageIds()).toHaveLength(649);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("MessageStore 持久化同步游标", () => {
   it("删除最高序号消息并重启后，下一条消息仍使用更大的序号", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-sequence-"));
