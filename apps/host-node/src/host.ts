@@ -1389,14 +1389,10 @@ export class HostService extends EventEmitter {
     this.holiday.close();
     this.uiOnline = false;
     this.calendar.shutdown();
-    try {
-      this.socket?.close();
-    } catch {
-      // 已断开
-    }
-    this.socket = null;
-    this.channel = null;
-    this.phoneOnline = false;
+    // A host may have several paired phones plus unauthenticated handshakes.
+    // Closing only this.socket (the most recently attached socket) can leave
+    // other clients alive and make WebSocketServer.close() wait forever.
+    this.closeWebSocketClients();
     await new Promise<void>((resolve) => {
       if (!this.wss) return resolve();
       this.wss.close(() => resolve());
@@ -1421,11 +1417,30 @@ export class HostService extends EventEmitter {
     this.calendar.shutdown();
     this.holiday.close();
     this.uiOnline = false;
+    this.closeWebSocketClients();
     this.apiServer?.stop();
     this.mediaServer?.stop();
     this.wss?.close();
     this.wsServer?.close();
     this.store.close();
+  }
+
+  /** Immediately release every tracked and not-yet-authenticated WebSocket client. */
+  private closeWebSocketClients(): void {
+    for (const client of this.wss?.clients ?? []) {
+      try {
+        client.close(1001, "host-shutdown");
+        client.terminate();
+      } catch {
+        // The peer may already be gone.
+      }
+    }
+    this.connections.clear();
+    this.socket = null;
+    this.channel = null;
+    this.sessionSecret = null;
+    this.phoneOnline = false;
+    this.peerTyping = false;
   }
 
   private async startWs(): Promise<void> {
