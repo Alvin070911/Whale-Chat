@@ -908,11 +908,15 @@ export class HostService extends EventEmitter {
     } catch {
       dirBytes = mediaBytes;
     }
+    // SQLite WAL mode keeps recent writes in sidecar files until checkpoint.
+    // Count the full on-disk database footprint instead of only the main .db file.
     let dbBytes = 0;
-    try {
-      dbBytes = statSync(this.paths.dbPath).size;
-    } catch {
-      dbBytes = 0;
+    for (const file of [this.paths.dbPath, this.paths.dbPath + "-wal", this.paths.dbPath + "-shm"]) {
+      try {
+        dbBytes += statSync(file).size;
+      } catch {
+        // A sidecar may not exist when SQLite has checkpointed or closed it.
+      }
     }
     return { mediaCount: rows.length, mediaBytes, dirBytes, dbBytes, orphanCount, orphanBytes };
   }
