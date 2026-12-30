@@ -225,10 +225,16 @@ describe("host-node 与手机端协议互通", () => {
 
   it("本地 API：状态、发消息、历史", async () => {
     const base = "http://127.0.0.1:" + host.apiPort;
-    const health = (await (await fetch(base + "/health")).json()) as { protocol: number };
+    const token = { "x-whale-token": host.apiToken };
+    const unauthorizedState = await fetch(base + "/state");
+    expect(unauthorizedState.status).toBe(401);
+    const unauthorizedHistory = await fetch(base + "/history?chatId=chat");
+    expect(unauthorizedHistory.status).toBe(401);
+
+    const health = (await (await fetch(base + "/health", { headers: token })).json()) as { protocol: number };
     expect(health.protocol).toBe(1);
 
-    const state = (await (await fetch(base + "/state")).json()) as { conversations: unknown[] };
+    const state = (await (await fetch(base + "/state", { headers: token })).json()) as { conversations: unknown[] };
     expect(state.conversations.length).toBeGreaterThan(0);
 
     const reply = await fetch(base + "/send", {
@@ -240,7 +246,7 @@ describe("host-node 与手机端协议互通", () => {
     const sent = (await reply.json()) as { message: WhaleMessage };
     expect(sent.message.payload.type).toBe("text");
 
-    const history = (await (await fetch(base + "/history?chatId=chat")).json()) as {
+    const history = (await (await fetch(base + "/history?chatId=chat", { headers: token })).json()) as {
       messages: WhaleMessage[];
     };
     expect(history.messages.some((m) => m.id === sent.message.id)).toBe(true);
