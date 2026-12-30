@@ -137,6 +137,30 @@ describe("MessageStore 删除墓碑", () => {
   });
 });
 
+  it("删除 ACK 清理传输墓碑后仍保留永久 ID 墓碑，阻止迟到重发复活", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-deletion-ledger-"));
+    const dbPath = path.join(dir, "messages.sqlite");
+    const peer = { deviceId: "device-a", name: "设备 A", publicKeyBase64: "test-key", pairedAt: Date.now() };
+    try {
+      const store = MessageStore.open(dbPath);
+      store.savePeer(peer);
+      store.recordDeletion("stale-message-id");
+      expect(store.deletedMessageIds("device-a")).toEqual(["stale-message-id"]);
+      store.acknowledgeDeletions("device-a", ["stale-message-id"]);
+      expect(store.deletedMessageIds("device-a")).toEqual([]);
+      expect(store.hasDeletion("stale-message-id")).toBe(true);
+      store.close();
+
+      const reopened = MessageStore.open(dbPath);
+      expect(reopened.hasDeletion("stale-message-id")).toBe(true);
+      reopened.forgetDeletion("stale-message-id");
+      expect(reopened.hasDeletion("stale-message-id")).toBe(false);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 describe("MessageStore 持久化同步游标", () => {
   it("删除墓碑按配对设备分别确认，离线设备不会漏收删除记录", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-deletions-"));
@@ -285,6 +309,65 @@ describe("host-node 与手机端协议互通", () => {
     const ack = await client.waitFor("ack");
     expect(ack.type === "ack" && ack.messageId).toBe("m_test_1");
     expect(host.messages.some((m) => m.id === "m_test_1")).toBe(true);
+    client.close();
+  });
+
+  it("手机只能编辑自己发送的消息，不能修改另一台设备或电脑的消息", async () => {
+    const sender = await pairNew("消息发送设备");
+    const other = await pairNew("另一台设备");
+    const message: WhaleMessage = {
+      id: "m_edit_owner_guard",
+      chatId: "chat",
+      sender: "mobile",
+      ts: Date.now(),
+      seq: 0,
+      status: "sending",
+      payload: { type: "text", text: "原始正文" },
+    };
+    sender.send({ type: "msg", message });
+    await waitForMessage(sender, message.id);
+    expect(host.store.messageById(message.id)?.senderId).toBeTruthy();
+
+    other.send({ type: "space", op: "message.edit", payload: { id: message.id, text: "越权修改" } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((host.store.messageById(message.id)?.payload as { text?: string } | undefined)?.text).toBe("原始正文");
+
+    sender.send({ type: "space", op: "message.edit", payload: { id: message.id, text: "本人修改" } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((host.store.messageById(message.id)?.payload as { text?: string } | undefined)?.text).toBe("本人修改");
+
+    const pcMessage = await host.sendText("电脑发送的消息");
+    sender.send({ type: "space", op: "message.edit", payload: { id: pcMessage.id, text: "冒充电脑修改" } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((host.store.messageById(pcMessage.id)?.payload as { text?: string } | undefined)?.text).toBe("电脑发送的消息");
+
+    sender.close();
+    other.close();
+  });
+
+  it("sync.res 只返回给发起同步请求的设备，welcome 也不串发给已连接设备", async () => {
+    const first = await pairNew("设备一");
+    const firstWelcomeCount = first.take("welcome").length;
+    const second = await pairNew("设备二");
+    expect(first.take("welcome")).toHaveLength(firstWelcomeCount);
+
+    const message = await host.sendText("仅用于同步响应隔离");
+    second.send({ type: "sync.req", after: message.seq - 1, limit: 100 });
+    const response = await second.waitFor("sync.res");
+    expect(response.type === "sync.res" && response.messages.some((item) => item.id === message.id)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(first.take("sync.res")).toHaveLength(0);
+
+    first.close();
+    second.close();
+  });
+
+  it("配对设备不能通过明文操作帧绕过加密通道", async () => {
+    const client = await pairNew("加密通道测试设备");
+    const message = await host.sendText("不可被明文修改");
+    client.sendPlain({ type: "space", op: "message.edit", payload: { id: message.id, text: "明文越权" } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((host.store.messageById(message.id)?.payload as { text?: string } | undefined)?.text).toBe("不可被明文修改");
     client.close();
   });
 
