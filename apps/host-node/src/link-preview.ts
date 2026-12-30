@@ -166,11 +166,12 @@ export function isPrivateIp(address: string): boolean {
  * 每次请求使用独立连接；重定向仍由 open() 逐跳重新验证。
  */
 async function fetchPinned(
-  input: string | URL,
+  input: string | URL | Request,
   init: RequestInit | undefined,
   allowPrivate: boolean,
 ): Promise<Response> {
-  const target = new URL(input);
+  const originalRequest = input instanceof Request ? input : undefined;
+  const target = new URL(originalRequest?.url ?? input.toString());
   const hostname = target.hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
   let pinnedAddress: string | undefined;
   let pinnedFamily = 0;
@@ -189,13 +190,13 @@ async function fetchPinned(
     pinnedFamily = records[0]!.family;
   }
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(init?.headers ?? originalRequest?.headers);
   const requestHeaders: Record<string, string> = {};
   headers.forEach((value, key) => { requestHeaders[key] = value; });
   const requestOptions = {
-    method: init?.method ?? "GET",
+    method: init?.method ?? originalRequest?.method ?? "GET",
     headers: requestHeaders,
-    signal: init?.signal ?? undefined,
+    signal: init?.signal ?? originalRequest?.signal ?? undefined,
     agent: false as const,
     ...(isIP(hostname) ? {} : {
       lookup: ((_name: string, _options: unknown, callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
