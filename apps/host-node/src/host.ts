@@ -1495,16 +1495,22 @@ export class HostService extends EventEmitter {
     if (!deviceId) {
       this.store.clearPeer();
       this.refreshMediaTokens();
+      // Unpairing every device must close every paired socket, not only the
+      // most recently attached connection stored in this.socket.
+      const sockets = new Set(this.connections.keys());
+      if (this.socket) sockets.add(this.socket);
+      for (const socket of sockets) {
+        try {
+          socket.close(1008, "unpaired");
+        } catch {
+          // 已断开
+        }
+      }
       this.connections.clear();
       this.peer = null;
       this.channel = null;
       this.sessionSecret = null;
       this.phoneOnline = false;
-      try {
-        this.socket?.close();
-      } catch {
-        // 已断开
-      }
       this.socket = null;
       this.publish("peer");
       return;
