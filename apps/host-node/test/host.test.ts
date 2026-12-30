@@ -1088,6 +1088,44 @@ describe("HostService WebSocket lifecycle", () => {
     }
   }, 10000);
 
+  it("停服时强制关闭未完成的媒体上传请求，避免资源释放卡住", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stalled-upload-"));
+    const host2 = new HostService(resolvePaths(dir));
+    host2.wsPort = 0;
+    host2.mediaPort = 0;
+    host2.apiPort = 0;
+    const socket = connect("127.0.0.1", 0);
+    try {
+      host2.init();
+      await host2.start();
+      socket.connect(host2.mediaPort, "127.0.0.1");
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+      socket.write(
+        "POST /upload HTTP/1.1\r\n" +
+        "Host: 127.0.0.1\r\n" +
+        "Content-Length: 1000000\r\n" +
+        "Connection: keep-alive\r\n\r\npartial",
+      );
+      const stopped = host2.stop();
+      await Promise.race([
+        stopped,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("停服等待未完成上传超时")), 1500)),
+      ]);
+      await new Promise<void>((resolve) => {
+        if (socket.destroyed) return resolve();
+        socket.once("close", () => resolve());
+      });
+      expect(host2.state).toBe("stopped");
+    } finally {
+      socket.destroy();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it("API 端口绑定失败时回滚已经启动的 WebSocket 与媒体监听", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-partial-start-"));
     const occupied = createServer();
