@@ -918,7 +918,6 @@ describe("HostService WebSocket lifecycle", () => {
   it("全部解除配对时关闭每一台已配对设备的 WebSocket", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-unpair-"));
     const host2 = new HostService(resolvePaths(dir));
-    let stopped = false;
     try {
       host2.init();
       await host2.start();
@@ -943,6 +942,39 @@ describe("HostService WebSocket lifecycle", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 10000);
+
+  it("反复配对并断开连接后不残留在线设备", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-reconnect-churn-"));
+    const host2 = new HostService(resolvePaths(dir));
+    const clients: TestClient[] = [];
+    try {
+      host2.init();
+      await host2.start();
+
+      for (let index = 0; index < 10; index += 1) {
+        host2.beginPairing();
+        const client = await TestClient.connect(host2.wsPort);
+        clients.push(client);
+        await client.pair(host2.pairingCode!, "重连测试设备 " + index);
+        client.close();
+        await client.waitClosed();
+      }
+
+      const deadline = Date.now() + 2000;
+      while (host2.phoneOnline && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(host2.phoneOnline).toBe(false);
+      expect(host2.listDevices()).toHaveLength(10);
+      expect(host2.listDevices().every((device) => !device.online)).toBe(true);
+    } finally {
+      for (const client of clients) client.close();
+      await host2.unpair();
+      await host2.stop();
+      host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
 
   it("解除最近连接的设备后，剩余设备仍能收到输入状态通知", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-unpair-one-"));
