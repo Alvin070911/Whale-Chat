@@ -363,8 +363,11 @@ describe("host-node 与手机端协议互通", () => {
     expect(host.store.messageById(message.id)?.senderId).toBeTruthy();
 
     other.send({ type: "space", op: "message.edit", payload: { id: message.id, text: "越权修改" } });
+    const denied = await other.waitFor("error");
+    expect(denied.type === "error" && denied.code).toBe("message_edit_denied");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect((host.store.messageById(message.id)?.payload as { text?: string } | undefined)?.text).toBe("原始正文");
+    expect(sender.take("error")).toHaveLength(0);
 
     sender.send({ type: "space", op: "message.edit", payload: { id: message.id, text: "本人修改" } });
     await new Promise((resolve) => setTimeout(resolve, 100));
