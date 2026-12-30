@@ -1361,6 +1361,7 @@ export class HostService extends EventEmitter {
     try {
       this.lanIp = lanAddress();
       await this.startWs();
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.mediaServer = new MediaHttpServer({
         store: this.store,
         mediaDir: this.paths.mediaDir,
@@ -1384,9 +1385,11 @@ export class HostService extends EventEmitter {
         decoDir: this.decoDir,
       });
       await this.mediaServer.start(this.mediaPort);
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.mediaPort = this.mediaServer.port;
       this.apiServer = new LocalApiServer(this);
       await this.apiServer.start(this.apiPort);
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.apiPort = this.apiServer.port;
       this.state = "running";
       log(this.paths, "服务已启动 ws=" + this.wsPort + " media=" + this.mediaPort + " api=" + this.apiPort + " lan=" + this.lanIp);
@@ -1395,8 +1398,10 @@ export class HostService extends EventEmitter {
         this.ensureCalendarHorizon();
         await this.calendarTick();
       } catch (error) {
+        if (this.stopRequested || this.disposed) throw error;
         log(this.paths, "日历启动初始化失败: " + String(error));
       }
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.startCalendarScheduler();
       // 节假日/节气数据：先同步载入内置+缓存，后台检查更新（不阻塞启动；vitest 环境默认不联网）
       void this.holiday.load().catch((error) => log(this.paths, "日历节日数据加载失败：" + String(error)));
