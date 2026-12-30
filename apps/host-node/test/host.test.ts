@@ -1143,12 +1143,12 @@ describe("HostService WebSocket lifecycle", () => {
         socket!.once("error", reject);
       });
       socket.write(
-        "POST /send HTTP/1.1\\r\\n" +
-        "Host: 127.0.0.1\\r\\n" +
-        "Content-Type: application/json\\r\\n" +
-        "X-Whale-Token: " + host2.apiToken + "\\r\\n" +
-        "Content-Length: 1000000\\r\\n" +
-        "Connection: keep-alive\\r\\n\\r\\n{",
+        "POST /send HTTP/1.1\r\n" +
+        "Host: 127.0.0.1\r\n" +
+        "Content-Type: application/json\r\n" +
+        "X-Whale-Token: " + host2.apiToken + "\r\n" +
+        "Content-Length: 1000000\r\n" +
+        "Connection: keep-alive\r\n\r\n{",
       );
       await Promise.race([
         host2.stop(),
