@@ -100,11 +100,13 @@ export class LocalApiServer {
       }
     }
     this.pluginClients.clear();
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-    });
+    const server = this.server;
     this.server = null;
+    if (!server) return;
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // A slow or abandoned request body must not hold HostService disposal forever.
+    server.closeAllConnections();
+    await closed;
   }
 
   private onHostEvent = (event: { type: string; data?: unknown }): void => {
