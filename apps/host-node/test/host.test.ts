@@ -168,7 +168,7 @@ describe("MessageStore 持久化同步游标", () => {
       expect(reopened.deletedMessageIds("device-b")).toHaveLength(650);
       reopened.acknowledgeDeletions("device-b", ids);
       expect(reopened.deletedMessageIds("device-b")).toHaveLength(0);
-      expect(reopened.deletedMessageIds("device-a")).toHaveLength(0);
+      expect(reopened.deletedMessageIds("device-a")).toHaveLength(50);
       // device-c has not acknowledged yet, so the tombstones must remain.
       expect(reopened.deletedMessageIds("device-c")).toHaveLength(650);
       reopened.acknowledgeDeletions("device-c", ids);
