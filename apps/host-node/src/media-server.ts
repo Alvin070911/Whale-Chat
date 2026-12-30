@@ -265,7 +265,10 @@ export class MediaHttpServer {
       "cache-control": "public, max-age=31536000, immutable",
       "access-control-allow-origin": "*",
     });
-    createReadStream(file).pipe(response);
+    const stream = createReadStream(file);
+    stream.on("error", () => response.destroy());
+    response.on("close", () => stream.destroy());
+    stream.pipe(response);
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -337,7 +340,10 @@ export class MediaHttpServer {
         // HTTP 头只能是 ASCII，中文名走 RFC 5987 的 filename*
         "content-disposition": contentDisposition(record.name),
       });
-      createReadStream(file).pipe(response);
+      const stream = createReadStream(file);
+      stream.on("error", () => response.destroy());
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
       return;
     }
     response.writeHead(404);
