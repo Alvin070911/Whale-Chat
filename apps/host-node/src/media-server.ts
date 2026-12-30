@@ -33,6 +33,11 @@ export interface MediaOptions {
   testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
 }
 
+/** Media IDs are the lowercase SHA-256 digest of uploaded bytes. */
+export function isValidMediaId(id: string): boolean {
+  return /^[a-f0-9]{64}$/.test(id);
+}
+
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
   private server: Server | null = null;
@@ -85,9 +90,8 @@ export class MediaHttpServer {
 
   /** 某个媒体 id 是否已经存过（校验用户上传的装饰）。 */
   has(id: string): boolean {
-    const safe = id.replace(/[^A-Za-z0-9_.-]/g, "");
-    if (!safe || safe !== id) return false;
-    return existsSync(path.join(this.options.mediaDir, safe));
+    if (!isValidMediaId(id)) return false;
+    return existsSync(path.join(this.options.mediaDir, id));
   }
 
   /** 手机侧的两个表情包接口：都走同一套 Bearer 鉴权。 */
@@ -312,6 +316,12 @@ export class MediaHttpServer {
     }
     if (request.method === "GET" && url.pathname.startsWith("/media/")) {
       const id = url.pathname.slice("/media/".length);
+      // Media IDs are content hashes, never arbitrary filesystem path segments.
+      if (!isValidMediaId(id)) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
       const record = this.options.store.getMedia(id);
       const file = path.join(this.options.mediaDir, id);
       if (!record || !existsSync(file)) {
