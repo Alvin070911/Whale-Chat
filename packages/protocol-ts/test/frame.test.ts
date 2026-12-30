@@ -5,7 +5,7 @@ import {
 } from "../src/index.js";
 
 const samples: WireFrame[] = [
-  { type: "hello", deviceId: "dev-1", deviceName: "手机", platform: "android", appVersion: "0.1.0", since: 42 },
+  { type: "hello", deviceId: "dev-1", deviceName: "手机", platform: "android", appVersion: "0.4.0", since: 42, fullSyncPending: true },
   { type: "welcome", serverName: "ALVIN-PC", cursor: 128, paired: true },
   { type: "pair.request", token: "t1", deviceName: "手机", devicePublicKey: "abc" },
   { type: "pair.ok", deviceId: "dev-1", serverPublicKey: "srv", pairedAt: 1763000000000 },
@@ -22,6 +22,8 @@ const samples: WireFrame[] = [
   { type: "typing", chatId: "chat", typing: true },
   { type: "sync.req", after: 10, limit: 200 },
   { type: "sync.res", messages: [], cursor: 10, hasMore: false },
+  { type: "sync.complete", generation: "host-generation", cursor: 128 },
+  { type: "sync.complete.ack", generation: "host-generation", cursor: 128 },
   {
     type: "conversations",
     conversations: [
