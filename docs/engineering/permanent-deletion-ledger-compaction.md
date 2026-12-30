@@ -33,6 +33,7 @@ Introduce a protocol/storage migration before enabling compaction:
 
 - The host must reject ordinary message frames until both barriers complete: the deletion snapshot ACK and a separate full-history completion ACK.
 - The client persists a full-sync-pending marker before rebuilding history and clears it only after the host confirms the final history page. If the process dies after the deletion snapshot ACK but before the history ACK, reconnect must repeat the full history reset.
+- Full-history pagination must follow each server response cursor contiguously; the host rejects skipped, negative, or invalid page cursors and does not accept a completion ACK until the final page was served.
 - A stale device must not be allowed to claim a newer cursor.
 - Snapshot creation and fence advancement must be atomic from the host's perspective.
 - Device identity reuse must not inherit the previous device's cursor unless the pairing flow proves continuity.
@@ -46,6 +47,7 @@ Introduce a protocol/storage migration before enabling compaction:
 - [x] Final Android snapshot page and local deletion mutations are committed atomically before ACK.
 - [x] Host gates new message/edit/delete operations until both deletion-snapshot and full-history ACKs complete.
 - [x] Android persists full-sync-pending across process/database reopen and repeats full history after an interrupted completion handshake.
+- [x] Host validates contiguous history-page cursors and rejects a completion ACK after a skipped page.
 - [x] New device epochs start at cursor zero; unpair removes the old epoch and its cursor.
 - [x] Host regression tests cover offline reconnect, re-pair, stale generation, cursor forgery, concurrent delete/ACK/undo, and backup restore.
 - [x] Android Robolectric and emulator instrumentation tests cover WAL reopen and close/reopen simulation of the commit-before-ACK crash boundary.
