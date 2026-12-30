@@ -716,6 +716,9 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("删除快照已确认但全量历史未确认时断线，重连仍必须从头同步", async () => {
+    await host.addOutgoing({ type: "text", text: "full-sync-page-a" }, { chatId: "chat" });
+    await host.addOutgoing({ type: "text", text: "full-sync-page-b" }, { chatId: "chat" });
+    await host.addOutgoing({ type: "text", text: "full-sync-page-c" }, { chatId: "chat" });
     const first = await pairNew("全量同步中断恢复设备", "0.4.0");
     const firstPages = await first.waitForSnapshotPages();
     const firstSnapshot = firstPages[firstPages.length - 1]!;
@@ -732,10 +735,20 @@ describe("host-node 与手机端协议互通", () => {
 
     // Simulate process death after the deletion checkpoint was committed and ACKed,
     // but before the host receives the separate full-history completion ACK.
-    let after = 0;
+    const firstPageStart = first.received.length;
+    first.send({ type: "sync.req", after: 0, limit: 1 });
+    const firstPage = await first.waitForNext("sync.res", firstPageStart);
+    if (firstPage.type !== "sync.res") throw new Error("initial history page missing");
+    expect(firstPage.hasMore).toBe(true);
+    const gapStart = first.received.length;
+    first.send({ type: "sync.req", after: firstWelcome.cursor, limit: 1 });
+    const gap = await first.waitForNext("error", gapStart);
+    expect(gap.type === "error" && gap.code).toBe("full_sync_cursor_invalid");
+
+    let after = firstPage.cursor;
     while (true) {
       const start = first.received.length;
-      first.send({ type: "sync.req", after, limit: 200 });
+      first.send({ type: "sync.req", after, limit: 1 });
       const response = await first.waitForNext("sync.res", start);
       if (response.type !== "sync.res") throw new Error("initial history page missing");
       after = response.cursor;
@@ -788,7 +801,7 @@ describe("host-node 与手机端协议互通", () => {
       let cursor = 0;
       while (true) {
         const start = reconnect.received.length;
-        reconnect.send({ type: "sync.req", after: cursor, limit: 200 });
+        reconnect.send({ type: "sync.req", after: cursor, limit: 1 });
         const response = await reconnect.waitForNext("sync.res", start);
         if (response.type !== "sync.res") throw new Error("reconnect history page missing");
         cursor = response.cursor;
