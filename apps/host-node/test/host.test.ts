@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { connect, type Socket } from "node:net";
 import { createServer } from "node:http";
@@ -1250,6 +1250,39 @@ describe("HostService WebSocket lifecycle", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20000);
+
+  it("dispose 等待正在执行的日历循环结束后再关闭 SQLite", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-calendar-shutdown-"));
+    const host2 = new HostService(resolvePaths(dir));
+    host2.wsPort = 0;
+    host2.mediaPort = 0;
+    host2.apiPort = 0;
+    let releaseTick!: () => void;
+    const tickGate = new Promise<void>((resolve) => { releaseTick = resolve; });
+
+    try {
+      host2.init();
+      await host2.start();
+      const tick = vi.spyOn(host2, "calendarTick").mockImplementation(() => tickGate);
+      const runLoop = (host2 as unknown as { runCalendarLoop(): Promise<void> }).runCalendarLoop();
+      const disposing = host2.dispose();
+      let disposed = false;
+      void disposing.then(() => { disposed = true; });
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      expect(disposed).toBe(false);
+
+      releaseTick();
+      await Promise.all([runLoop, disposing]);
+      expect(host2.state).toBe("stopped");
+      expect(tick).toHaveBeenCalledTimes(1);
+      await expect(host2.start()).rejects.toThrow("HostService 已释放");
+    } finally {
+      releaseTick();
+      await host2.dispose().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
 
   it("stop 后可在同一 HostService 实例上重新启动全部监听", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-restart-"));
