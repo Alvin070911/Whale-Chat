@@ -1031,7 +1031,7 @@ describe("HostService WebSocket lifecycle", () => {
       first.close();
       second.close();
     } finally {
-      if (!stopped) await host2.stop();
+      await host2.stop();
       host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
