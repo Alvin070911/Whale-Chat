@@ -55,7 +55,10 @@ export class LocalApiServer {
       });
     });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
       server.listen(port, "127.0.0.1", () => resolve());
     });
     // SSE 是长连接：不让 Node 默认的 5 分钟请求超时把它掐掉（DSH 插件那条流以前每 5 分钟断一次）
