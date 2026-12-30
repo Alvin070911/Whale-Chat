@@ -1263,8 +1263,9 @@ describe("HostService WebSocket lifecycle", () => {
       expect(ws.status).toBe(200);
       expect(await ws.text()).toBe("whalechat-ws");
 
-      const media = await fetch("http://127.0.0.1:" + host2.mediaPort + "/restart-probe");
-      expect(media.status).toBe(404);
+      const media = await fetch("http://127.0.0.1:" + host2.mediaPort + "/ping");
+      expect(media.status).toBe(200);
+      expect(await media.text()).toBe("whalechat-media");
 
       const api = await fetch("http://127.0.0.1:" + host2.apiPort + "/state", {
         headers: { "x-whale-token": host2.apiToken },
