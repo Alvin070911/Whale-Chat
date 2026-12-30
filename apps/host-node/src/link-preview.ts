@@ -170,10 +170,17 @@ export function pinnedLookupResult(address: string, family: number, all: boolean
  * 本次验证通过的地址，避免 assertSafeUrl 与 fetch 之间的 DNS rebinding。
  * 每次请求使用独立连接；重定向仍由 open() 逐跳重新验证。
  */
-async function fetchPinned(
+type ResolveAllAddresses = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+async function resolveAllAddresses(hostname: string): Promise<Array<{ address: string; family: number }>> {
+  return await lookup(hostname, { all: true, verbatim: true });
+}
+
+export async function fetchPinned(
   input: string | URL | Request,
   init: RequestInit | undefined,
   allowPrivate: boolean,
+  resolveHost: ResolveAllAddresses = resolveAllAddresses,
 ): Promise<Response> {
   const originalRequest = input instanceof Request ? input : undefined;
   const target = new URL(originalRequest?.url ?? input.toString());
@@ -186,7 +193,7 @@ async function fetchPinned(
     pinnedAddress = hostname;
     pinnedFamily = isIP(hostname);
   } else {
-    const records = await lookup(hostname, { all: true, verbatim: true });
+    const records = await resolveHost(hostname);
     if (!records.length) throw new Error("域名解析失败");
     if (!allowPrivate && records.some((record) => isPrivateIp(record.address))) {
       throw new Error("内网/本机地址不抓取");
