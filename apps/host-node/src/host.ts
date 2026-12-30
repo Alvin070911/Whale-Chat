@@ -1874,7 +1874,7 @@ export class HostService extends EventEmitter {
       body: { deviceId: nextPeer.deviceId, serverPublicKey: this.publicKeyBase64, pairedAt: nextPeer.pairedAt },
     });
     this.publish("peer");
-    this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
+    this.sendToSocket(socket, { type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
     this.pushDeletions(socket);
     this.pushConversations();
     this.pushDecoState();
