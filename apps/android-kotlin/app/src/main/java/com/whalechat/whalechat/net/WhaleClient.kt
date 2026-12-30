@@ -1203,6 +1203,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     // Clear once, then rebuild from the authoritative sequence-ordered snapshot.
                     store.clearMessagesForFullSync()
                     _messages.value = emptyList()
+                    _translations.value = emptyMap()
                     maxSeq = 0L
                     pendingFullSyncReset = false
                 }
