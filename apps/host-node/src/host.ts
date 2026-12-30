@@ -1592,9 +1592,11 @@ export class HostService extends EventEmitter {
         // 手机删掉一条：主机也跟着删，并广播给其它端
         this.deleteMessage(frame.messageId);
         return;
-      case "deletions.ack":
-        this.store.acknowledgeDeletions(frame.ids);
+      case "deletions.ack": {
+        const deviceId = this.connections.get(socket)?.peer.deviceId;
+        if (deviceId) this.store.acknowledgeDeletions(deviceId, frame.ids);
         return;
+      }
       case "typing":
         this.peerTyping = frame.typing;
         this.publish("typing");
@@ -1822,17 +1824,19 @@ export class HostService extends EventEmitter {
     this.phoneOnline = true;
     this.publish("status");
     this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions();
+    this.pushDeletions(socket);
     this.pushConversations();
     this.pushDecoState();
   }
 
   /** 把删过的消息 id 告诉对端，别让它本地一直挂着已经删掉的副本。 */
-  private pushDeletions(): void {
-    const ids = this.store.deletedMessageIds();
-    // Bound frame size; each batch remains durable until the phone acknowledges it.
+  private pushDeletions(socket: WebSocket): void {
+    const deviceId = this.connections.get(socket)?.peer.deviceId;
+    if (!deviceId) return;
+    const ids = this.store.deletedMessageIds(deviceId);
+    // Bound frame size; each batch remains pending for this device until its own ACK arrives.
     for (let offset = 0; offset < ids.length; offset += 500) {
-      this.send({ type: "deletions", ids: ids.slice(offset, offset + 500) });
+      this.sendToSocket(socket, { type: "deletions", ids: ids.slice(offset, offset + 500) });
     }
   }
 
@@ -1864,7 +1868,7 @@ export class HostService extends EventEmitter {
     });
     this.publish("peer");
     this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions();
+    this.pushDeletions(socket);
     this.pushConversations();
     this.pushDecoState();
     await this.addOutgoing({ type: "system", text: nextPeer.name + " 已和这台电脑配对", code: "paired" }, { chatId: "chat" });
