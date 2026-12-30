@@ -721,6 +721,41 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("API 与媒体服务对格式错误的 JSON 返回 400，且不泄漏异常堆栈", async () => {
+    const client = await pairNew("异常请求测试设备");
+    try {
+      const apiResponse = await fetch("http://127.0.0.1:" + host.apiPort + "/send", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-whale-token": host.apiToken },
+        body: "{invalid",
+      });
+      expect(apiResponse.status).toBe(400);
+      expect(await apiResponse.text()).toContain("JSON 格式无效");
+
+      const mediaResponse = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
+        method: "POST",
+        headers: { authorization: "Bearer " + b64(client.master!) },
+        body: "{invalid",
+      });
+      expect(mediaResponse.status).toBe(400);
+      expect(await mediaResponse.text()).toBe("JSON 格式无效");
+    } finally {
+      client.close();
+    }
+  });
+
+  it("API SSE 客户端断连后从活动集合移除", async () => {
+    const response = await fetch("http://127.0.0.1:" + host.apiPort + "/events?token=" + encodeURIComponent(host.apiToken), {
+      headers: { accept: "text/event-stream" },
+    });
+    expect(response.status).toBe(200);
+    expect(host.uiOnline).toBe(true);
+    await response.body?.cancel();
+    const deadline = Date.now() + 1000;
+    while (host.uiOnline && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(host.uiOnline).toBe(false);
+  });
+
   it("本地 API：状态、发消息、历史", async () => {
     const base = "http://127.0.0.1:" + host.apiPort;
     const token = { "x-whale-token": host.apiToken };
