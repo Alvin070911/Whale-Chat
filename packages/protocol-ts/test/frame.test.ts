@@ -17,6 +17,8 @@ const samples: WireFrame[] = [
     },
   },
   { type: "ack", messageId: "m1", status: "read" },
+  { type: "deletions", ids: ["m1", "m2"] },
+  { type: "deletions.ack", ids: ["m1", "m2"] },
   { type: "typing", chatId: "chat", typing: true },
   { type: "sync.req", after: 10, limit: 200 },
   { type: "sync.res", messages: [], cursor: 10, hasMore: false },

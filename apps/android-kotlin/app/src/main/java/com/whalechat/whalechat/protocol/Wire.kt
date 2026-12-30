@@ -126,6 +126,14 @@ object Wire {
             },
         ).toString()
 
+    fun deletionsAck(ids: List<String>): String =
+        frame(
+            "deletions.ack",
+            buildJsonObject {
+                put("ids", kotlinx.serialization.json.JsonArray(ids.map { JsonPrimitive(it) }))
+            },
+        ).toString()
+
     fun typing(chatId: String, typing: Boolean): String =
         frame(
             "typing",

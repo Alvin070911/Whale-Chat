@@ -1592,6 +1592,9 @@ export class HostService extends EventEmitter {
         // 手机删掉一条：主机也跟着删，并广播给其它端
         this.deleteMessage(frame.messageId);
         return;
+      case "deletions.ack":
+        this.store.acknowledgeDeletions(frame.ids);
+        return;
       case "typing":
         this.peerTyping = frame.typing;
         this.publish("typing");
@@ -1827,8 +1830,10 @@ export class HostService extends EventEmitter {
   /** 把删过的消息 id 告诉对端，别让它本地一直挂着已经删掉的副本。 */
   private pushDeletions(): void {
     const ids = this.store.deletedMessageIds();
-    if (ids.length === 0) return;
-    this.send({ type: "deletions", ids });
+    // Bound frame size; each batch remains durable until the phone acknowledges it.
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      this.send({ type: "deletions", ids: ids.slice(offset, offset + 500) });
+    }
   }
 
   private async onPairRequest(socket: WebSocket, request: PairRequestFrame): Promise<void> {

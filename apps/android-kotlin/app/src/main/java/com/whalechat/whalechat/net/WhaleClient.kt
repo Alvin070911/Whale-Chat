@@ -1199,6 +1199,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 store.delete(id)
                 _messages.value = _messages.value.filterNot { it.id == id }
                 _translations.value = removeTranslations(_translations.value, listOf(id))
+                send(Wire.deletionsAck(listOf(id)))
             }
 
             "deletions" -> {
@@ -1212,6 +1213,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     val drop = ids.toSet()
                     _messages.value = _messages.value.filterNot { it.id in drop }
                     _translations.value = removeTranslations(_translations.value, drop)
+                    // Ack only after the local database and UI have applied these deletions.
+                    send(Wire.deletionsAck(ids))
                 }
             }
 

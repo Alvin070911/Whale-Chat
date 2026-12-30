@@ -166,6 +166,7 @@ export interface ConversationsFrame extends FrameBase {
 export interface DeleteFrame extends FrameBase { type: "delete"; messageId: string; chatId: string }
 /** 删除墓碑：手机重连时拿这份列表清掉本地残留（主机已经删掉的消息）。 */
 export interface DeletionsFrame extends FrameBase { type: "deletions"; ids: string[] }
+export interface DeletionsAckFrame extends FrameBase { type: "deletions.ack"; ids: string[] }
 export interface CallFrame extends FrameBase {
   type: "call"; callId: string; signal: CallSignal; media: string;
   sdp?: string; candidate?: string;
@@ -212,7 +213,7 @@ export interface ErrorFrame extends FrameBase { type: "error"; code: string; mes
 export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
   | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | ConversationsFrame
-  | DeleteFrame | DeletionsFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
+  | DeleteFrame | DeletionsFrame | DeletionsAckFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
   | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame;
 
 export function frameToJson(frame: WireFrame): Json {
@@ -276,6 +277,7 @@ function bodyToJson(frame: WireFrame): Json {
     case "delete":
       return { messageId: frame.messageId, chatId: frame.chatId };
     case "deletions":
+    case "deletions.ack":
       return { ids: frame.ids };
     case "space":
     case "deco":
@@ -412,7 +414,8 @@ export function frameFromJson(json: Json): WireFrame {
         messageId: reqNonEmptyString(body, "messageId"),
         chatId: reqString(body, "chatId"),
       };
-    case "deletions": {
+    case "deletions":
+    case "deletions.ack": {
       const raw = body["ids"];
       const list = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
       return { ...base, type, ids: list };

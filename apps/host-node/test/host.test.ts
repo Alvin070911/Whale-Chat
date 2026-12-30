@@ -137,6 +137,22 @@ describe("MessageStore 删除墓碑", () => {
 });
 
 describe("MessageStore 持久化同步游标", () => {
+  it("删除墓碑可跨离线累积，并在客户端确认后清除", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-deletions-"));
+    try {
+      const store = MessageStore.open(path.join(dir, "messages.sqlite"));
+      const ids = Array.from({ length: 650 }, (_, index) => "deleted-" + index);
+      ids.forEach((id) => store.recordDeletion(id));
+      expect(store.deletedMessageIds()).toHaveLength(650);
+      store.acknowledgeDeletions(ids.slice(0, 600));
+      expect(store.deletedMessageIds()).toHaveLength(50);
+      expect(store.deletedMessageIds()).toEqual(ids.slice(600).reverse());
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("删除最高序号消息并重启后，下一条消息仍使用更大的序号", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-sequence-"));
     const dbPath = path.join(dir, "messages.sqlite");

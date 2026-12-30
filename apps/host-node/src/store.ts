@@ -666,6 +666,15 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return rows.map((row) => text(row, "id"));
   }
 
+  /** Clear only tombstones the paired client confirms it has applied. */
+  acknowledgeDeletions(ids: string[]): void {
+    if (ids.length === 0) return;
+    const statement = this.db.prepare("DELETE FROM deleted_messages WHERE id = ?");
+    this.transaction(() => {
+      for (const id of new Set(ids)) statement.run(id);
+    });
+  }
+
   /** 装扮选择（每个 owner 一行：pc 是本机，其余是设备 id）。 */
   getDecoration(ownerId: string): string | null {
     const row = this.db.prepare("SELECT selection FROM decorations WHERE owner_id = ?").get(ownerId) as
