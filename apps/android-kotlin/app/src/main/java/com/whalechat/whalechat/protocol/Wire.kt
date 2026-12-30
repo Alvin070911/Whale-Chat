@@ -65,13 +65,19 @@ object Wire {
             },
         ).toString()
 
-    fun pairRequest(token: String, deviceName: String, publicKeyBase64: String): String =
+    fun pairRequest(
+        token: String,
+        deviceName: String,
+        publicKeyBase64: String,
+        appVersion: String = "0.3.0",
+    ): String =
         frame(
             "pair.request",
             buildJsonObject {
                 put("token", JsonPrimitive(token))
                 put("deviceName", JsonPrimitive(deviceName))
                 put("devicePublicKey", JsonPrimitive(publicKeyBase64))
+                put("appVersion", JsonPrimitive(appVersion))
             },
         ).toString()
 
