@@ -752,8 +752,8 @@ describe("host-node 与手机端协议互通", () => {
     const socket = connect(host.mediaPort, "127.0.0.1");
     try {
       await new Promise<void>((resolve, reject) => {
-        socket.once("connect", resolve);
-        socket.once("error", reject);
+        uploadSocket.once("connect", resolve);
+        uploadSocket.once("error", reject);
       });
       await new Promise<void>((resolve, reject) => {
         socket.write(
