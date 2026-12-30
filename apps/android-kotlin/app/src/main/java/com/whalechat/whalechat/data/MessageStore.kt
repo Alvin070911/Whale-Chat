@@ -11,7 +11,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 /** 手机本地 SQLite：聊过的消息和会话列表，断网也能看。 */
-class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db", null, 3) {
+class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db", null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -33,6 +33,10 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         )
         runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN sender_id TEXT") }
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+        db.execSQL(
+            "INSERT OR IGNORE INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0))",
+        )
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS conversations (
@@ -66,6 +70,12 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
                 "ALTER TABLE conversations ADD COLUMN auto_translate INTEGER NOT NULL DEFAULT 1",
             ).forEach { sql -> runCatching { db.execSQL(sql) } }
         }
+        if (oldVersion < 4) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+            db.execSQL(
+                "INSERT OR IGNORE INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0))",
+            )
+        }
     }
 
     fun upsert(message: ChatMessage) {
@@ -82,7 +92,10 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
             put("reply_to", message.replyTo)
             put("sender_id", message.senderId)
         }
-        writableDatabase.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        val db = writableDatabase
+        db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        // Keep a high-water mark outside the message rows; deleting the newest row must not rewind sync.
+        db.execSQL("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'", arrayOf(message.seq))
     }
 
     fun updateStatus(id: String, status: String) {
@@ -113,7 +126,10 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         if (limit <= 0) default else limit.coerceAtMost(2_000)
 
     fun maxSeq(): Long {
-        readableDatabase.rawQuery("SELECT MAX(seq) AS m FROM messages", null).use { cursor ->
+        readableDatabase.rawQuery(
+            "SELECT MAX((SELECT value FROM app_meta WHERE key = 'message_seq'), COALESCE((SELECT MAX(seq) FROM messages), 0))",
+            null,
+        ).use { cursor ->
             if (cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getLong(0)
         }
         return 0L
