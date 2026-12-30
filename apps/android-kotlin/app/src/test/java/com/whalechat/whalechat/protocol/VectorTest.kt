@@ -75,7 +75,7 @@ class VectorTest {
             clear.toByteArray(Charsets.UTF_8),
         )
         val envelope = Wire.json.parseToJsonElement(
-            "{\"c\":\${counter},\"e\":\"\${Base64.encode(body)}\",\"m\":\"\${Base64.encode(tag)}\"}",
+            "{\"c\":${counter},\"e\":\"${Base64.encode(body)}\",\"m\":\"${Base64.encode(tag)}\"}",
         ) as kotlinx.serialization.json.JsonObject
         val channel = SecureChannel(master, hostSide = false)
         assertEquals(clear, channel.open(envelope))
