@@ -1838,10 +1838,12 @@ export class HostService extends EventEmitter {
   }
 
   /** 把删过的消息 id 告诉对端，别让它本地一直挂着已经删掉的副本。 */
-  private pushDeletions(socket: WebSocket): void {
+  private pushDeletions(socket: WebSocket, includeHistory = false): void {
     const deviceId = this.connections.get(socket)?.peer.deviceId;
     if (!deviceId) return;
-    const ids = this.store.deletedMessageIds(deviceId);
+    // A fresh pairing gets the full deletion ledger because its new device ID has
+    // no ACK history, while previously paired devices only need pending tombstones.
+    const ids = includeHistory ? this.store.allDeletedMessageIds() : this.store.deletedMessageIds(deviceId);
     // Bound frame size; each batch remains pending for this device until its own ACK arrives.
     for (let offset = 0; offset < ids.length; offset += 500) {
       this.sendToSocket(socket, { type: "deletions", ids: ids.slice(offset, offset + 500) });
@@ -1876,7 +1878,7 @@ export class HostService extends EventEmitter {
     });
     this.publish("peer");
     this.sendToSocket(socket, { type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions(socket);
+    this.pushDeletions(socket, true);
     this.pushConversations();
     this.pushDecoState();
     await this.addOutgoing({ type: "system", text: nextPeer.name + " 已和这台电脑配对", code: "paired" }, { chatId: "chat" });
