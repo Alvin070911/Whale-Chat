@@ -340,6 +340,9 @@ export class HostService extends EventEmitter {
   private sessionSecret: Buffer | null = null;
   private maxSeq = 0;
   private frameQueue: Promise<void> = Promise.resolve();
+  private stopPromise: Promise<void> | null = null;
+  private disposePromise: Promise<void> | null = null;
+  private disposed = false;
 
   private wsServer: Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -1332,6 +1335,8 @@ export class HostService extends EventEmitter {
   // ---------------- 生命周期 ----------------
 
   async start(): Promise<void> {
+    if (this.disposed) throw new Error("HostService 已释放");
+    if (this.stopPromise) await this.stopPromise;
     if (this.state === "running" || this.state === "starting") return;
     this.state = "starting";
     this.lastError = null;
@@ -1387,7 +1392,19 @@ export class HostService extends EventEmitter {
     this.publish("status");
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.disposed && this.disposePromise) return this.disposePromise;
+    if (this.stopPromise) return this.stopPromise;
+    const pending = Promise.resolve().then(() => this.stopInternal());
+    this.stopPromise = pending;
+    void pending.then(
+      () => { if (this.stopPromise === pending) this.stopPromise = null; },
+      () => { if (this.stopPromise === pending) this.stopPromise = null; },
+    );
+    return pending;
+  }
+
+  private async stopInternal(): Promise<void> {
     this.stopCalendarScheduler();
     this.shutdownTranslations();
     this.holiday.close();
@@ -1418,18 +1435,14 @@ export class HostService extends EventEmitter {
     this.publish("status");
   }
 
-  dispose(): void {
-    this.stopCalendarScheduler();
-    this.shutdownTranslations();
-    this.calendar.shutdown();
-    this.holiday.close();
-    this.uiOnline = false;
-    this.closeWebSocketClients();
-    this.apiServer?.stop();
-    this.mediaServer?.stop();
-    this.wss?.close();
-    this.wsServer?.close();
-    this.store.close();
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    this.disposed = true;
+    const pending = this.stop().then(() => {
+      this.store.close();
+    });
+    this.disposePromise = pending;
+    return pending;
   }
 
   /** Immediately release every tracked and not-yet-authenticated WebSocket client. */
