@@ -2029,8 +2029,15 @@ export class HostService extends EventEmitter {
     const chatId = incoming.chatId || "chat";
     const payloads = await this.enrichPayloads(incoming.payload);
 
+    // A delete may arrive while link-preview enrichment is awaiting network I/O.
+    // Never let that stale in-flight message recreate a row behind its tombstone.
+    if (this.store.hasDeletion(incoming.id)) {
+      this.deleteMessage(incoming.id);
+      this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
+      return;
+    }
+
     // Re-check after async enrichment: two concurrent retransmissions can both pass the first check.
-    const raced = this.store.messageById(incoming.id);
     if (raced) {
       this.send({ type: "msg", message: raced });
       this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
@@ -2143,7 +2150,7 @@ export class HostService extends EventEmitter {
     const payload = target?.payload;
     const kind = payload ? (payload as { type?: string }).type : undefined;
     if (payload && kind !== "text" && !(payload as { text?: string }).text) return null;
-    const updated = this.store.updateText(id, body);
+    const updated = this.store.updateText(id, body, (this.maxSeq = this.store.nextSeq()));
     if (!updated) return null;
     this.messages = this.messages.map((m) => (m.id === id ? updated : m));
     this.publish("message-edit", updated);
