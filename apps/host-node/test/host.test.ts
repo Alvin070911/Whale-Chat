@@ -358,6 +358,11 @@ describe("host-node 与手机端协议互通", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(first.take("sync.res")).toHaveLength(0);
 
+    second.send({ type: "ping" });
+    await second.waitFor("pong");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(first.take("pong")).toHaveLength(0);
+
     first.close();
     second.close();
   });
