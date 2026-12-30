@@ -20,6 +20,9 @@ import type {
 } from "@whale/protocol";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
 import {
   cleanCardUrl,
   cleanText,
@@ -155,6 +158,69 @@ export function isPrivateIp(address: string): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * 默认网络传输层：先解析并验证全部 DNS 答案，再将 TCP lookup 固定到
+ * 本次验证通过的地址，避免 assertSafeUrl 与 fetch 之间的 DNS rebinding。
+ * 每次请求使用独立连接；重定向仍由 open() 逐跳重新验证。
+ */
+async function fetchPinned(
+  input: string | URL,
+  init: RequestInit | undefined,
+  allowPrivate: boolean,
+): Promise<Response> {
+  const target = new URL(input);
+  const hostname = target.hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+  let pinnedAddress: string | undefined;
+  let pinnedFamily = 0;
+
+  if (isIP(hostname)) {
+    if (!allowPrivate && isPrivateIp(hostname)) throw new Error("内网/本机地址不抓取");
+    pinnedAddress = hostname;
+    pinnedFamily = isIP(hostname);
+  } else {
+    const records = await lookup(hostname, { all: true, verbatim: true });
+    if (!records.length) throw new Error("域名解析失败");
+    if (!allowPrivate && records.some((record) => isPrivateIp(record.address))) {
+      throw new Error("内网/本机地址不抓取");
+    }
+    pinnedAddress = records[0]!.address;
+    pinnedFamily = records[0]!.family;
+  }
+
+  const headers = new Headers(init?.headers);
+  const requestHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => { requestHeaders[key] = value; });
+  const requestOptions = {
+    method: init?.method ?? "GET",
+    headers: requestHeaders,
+    signal: init?.signal ?? undefined,
+    agent: false as const,
+    ...(isIP(hostname) ? {} : {
+      lookup: ((_name: string, _options: unknown, callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
+        callback(null, pinnedAddress!, pinnedFamily);
+      }) as never,
+    }),
+  };
+
+  return await new Promise<Response>((resolve, reject) => {
+    const transport = target.protocol === "https:" ? httpsRequest : httpRequest;
+    const request = transport(target, requestOptions, (incoming) => {
+      const responseHeaders = new Headers();
+      for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
+        responseHeaders.append(incoming.rawHeaders[index]!, incoming.rawHeaders[index + 1]!);
+      }
+      const body = Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+      resolve(new Response(body, {
+        status: incoming.statusCode ?? 502,
+        statusText: incoming.statusMessage,
+        headers: responseHeaders,
+      }));
+    });
+    request.once("error", reject);
+    request.end();
+  });
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -322,7 +388,7 @@ export class LinkPreviewer {
 
   constructor(options: LinkPreviewOptions) {
     this.saveMedia = options.saveMedia;
-    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetchPinned(input, init, this.allowPrivate));
     this.allowPrivate = Boolean(options.allowPrivate);
     this.cardDeadlineMs = Math.max(500, options.cardDeadlineMs ?? 4000);
     this.resourceTimeoutMs = Math.max(1000, options.resourceTimeoutMs ?? 25000);
