@@ -1048,7 +1048,10 @@ describe("HostService WebSocket lifecycle", () => {
       const second = await pair("并发连接设备二");
       expect(host2.listDevices().filter((device) => device.online)).toHaveLength(2);
 
-      await host2.stop();
+      const firstStop = host2.stop();
+      const secondStop = host2.stop();
+      expect(secondStop).toBe(firstStop);
+      await Promise.all([firstStop, secondStop]);
       expect(host2.phoneOnline).toBe(false);
       expect(host2.listDevices().every((device) => !device.online)).toBe(true);
       first.close();
