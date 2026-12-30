@@ -383,6 +383,33 @@ describe("固定 DNS HTTP 传输集成", () => {
     )).rejects.toThrow("内网/本机地址不抓取");
     expect(resolveCalls).toBe(1);
   });
+
+  it("调用方取消请求时会中止底层 HTTP socket", async () => {
+    const server = createServer((_request, response) => {
+      const timer = setTimeout(() => response.end("too late"), 1000);
+      timer.unref();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("本地测试服务器未绑定端口");
+    const controller = new AbortController();
+    try {
+      const pending = fetchPinned(
+        `http://example.test:${address.port}/slow`,
+        { signal: controller.signal },
+        true,
+        async () => [{ address: "127.0.0.1", family: 4 }],
+      );
+      setTimeout(() => controller.abort(), 30);
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe("固定 DNS lookup 回调", () => {
