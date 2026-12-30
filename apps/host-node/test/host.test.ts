@@ -848,4 +848,37 @@ describe("host-node 与手机端协议互通", () => {
       rmSync(dir2, { recursive: true, force: true });
     }
   });
+
+describe("HostService WebSocket lifecycle", () => {
+  it("停止服务时关闭所有已配对设备连接，不因最后一条 socket 之外的连接而挂起", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stop-"));
+    const host2 = new HostService(resolvePaths(dir));
+    let stopped = false;
+    try {
+      host2.init();
+      await host2.start();
+      const pair = async (name: string): Promise<TestClient> => {
+        host2.beginPairing();
+        const client = await TestClient.connect(host2.wsPort);
+        await client.pair(host2.pairingCode!, name);
+        return client;
+      };
+      const first = await pair("并发连接设备一");
+      const second = await pair("并发连接设备二");
+      expect(host2.listDevices().filter((device) => device.online)).toHaveLength(2);
+
+      await host2.stop();
+      stopped = true;
+      expect(host2.phoneOnline).toBe(false);
+      expect(host2.listDevices().every((device) => !device.online)).toBe(true);
+      first.close();
+      second.close();
+    } finally {
+      if (!stopped) await host2.stop();
+      host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+});
+
 });
