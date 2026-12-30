@@ -382,6 +382,29 @@ describe("host-node 与手机端协议互通", () => {
     other.close();
   });
 
+  it("手机只能撤销自己发起的删除，拒绝其他设备的撤销请求", async () => {
+    const owner = await pairNew("删除发起设备");
+    const other = await pairNew("其他配对设备");
+    const message = await host.sendText("撤销权限隔离测试");
+
+    owner.send({ type: "delete", messageId: message.id, chatId: message.chatId });
+    await other.waitFor("delete");
+    expect(host.store.messageById(message.id)).toBeNull();
+
+    other.send({ type: "space", op: "message.undo", payload: { ids: [message.id] } });
+    const denied = await other.waitFor("error");
+    expect(denied.type === "error" && denied.code).toBe("message_undo_denied");
+    expect(host.store.messageById(message.id)).toBeNull();
+
+    owner.send({ type: "space", op: "message.undo", payload: { ids: [message.id] } });
+    const restored = await owner.waitFor("space");
+    expect(restored.type === "space" && restored.op === "message.undo").toBe(true);
+    expect(host.store.messageById(message.id)).not.toBeNull();
+
+    owner.close();
+    other.close();
+  });
+
   it("sync.res 只返回给发起同步请求的设备，welcome 也不串发给已连接设备", async () => {
     const first = await pairNew("设备一");
     const firstWelcomeCount = first.take("welcome").length;
