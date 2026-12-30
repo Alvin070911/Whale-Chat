@@ -1310,6 +1310,23 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         }
     }
 
+    /** Refresh reconnect-only data after the host has accepted the deletion barrier ACK. */
+    private fun flushPendingWelcomeServices() {
+        if (!pendingWelcomeServices) return
+        pendingWelcomeServices = false
+        requestWelcomeServices()
+    }
+
+    private fun requestWelcomeServices() {
+        requestDeco()
+        // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
+        sendSpace("list")
+        // 日历：按当前范围（或默认范围）补拉一次
+        onCalendarConnected()
+        // 翻译：重连后重新拉一次当前有效的译文
+        refreshTranslations(null)
+    }
+
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
     private fun handleCalendarFrame(frame: Frame) {
         val payload = frame.body["payload"] as? JsonObject ?: frame.body
