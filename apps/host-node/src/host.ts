@@ -325,7 +325,7 @@ export class HostService extends EventEmitter {
   /** 节假日/节气数据：内置 + 自动更新（holiday-cn）；供日历展示与早报祝福。 */
   readonly holiday: HolidayCalendar;
   private calendarTimer: NodeJS.Timeout | null = null;
-  private calendarLoopBusy = false;
+  private calendarLoopPromise: Promise<void> | null = null;
 
   /** 装扮目录（随安装包发布的静态资源清单）。 */
   catalog: DecoCatalog;
@@ -654,24 +654,32 @@ export class HostService extends EventEmitter {
     this.calendarTimer.unref?.();
   }
 
-  private stopCalendarScheduler(): void {
+  private async stopCalendarScheduler(): Promise<void> {
     if (this.calendarTimer) clearInterval(this.calendarTimer);
     this.calendarTimer = null;
-    this.calendarLoopBusy = false;
+    // Do not let an already-running tick outlive stop()/dispose() and access
+    // the SQLite store after it has been closed.
+    const running = this.calendarLoopPromise;
+    if (running) await running;
   }
 
-  /** 每个 tick 跑：到点/错过 → 早报检查（串行，避免上一轮还没跑完又进来）。 */
-  private async runCalendarLoop(): Promise<void> {
-    if (this.calendarLoopBusy) return;
-    this.calendarLoopBusy = true;
-    try {
-      await this.calendarTick();
-      await this.calendarMorningCheck();
-    } catch (error) {
-      log(this.paths, "日历调度异常: " + String(error));
-    } finally {
-      this.calendarLoopBusy = false;
-    }
+  /** 每个 tick 跑：到点/错过 → 早报检查；同一时间只允许一个循环。 */
+  private runCalendarLoop(): Promise<void> {
+    if (this.calendarLoopPromise) return this.calendarLoopPromise;
+    const pending = (async () => {
+      try {
+        await this.calendarTick();
+        await this.calendarMorningCheck();
+      } catch (error) {
+        log(this.paths, "日历调度异常: " + String(error));
+      }
+    })();
+    this.calendarLoopPromise = pending;
+    void pending.then(
+      () => { if (this.calendarLoopPromise === pending) this.calendarLoopPromise = null; },
+      () => { if (this.calendarLoopPromise === pending) this.calendarLoopPromise = null; },
+    );
+    return pending;
   }
 
   // ---------------- 声音插件的音色列表 ----------------
@@ -1437,7 +1445,7 @@ export class HostService extends EventEmitter {
   }
 
   private async stopInternal(): Promise<void> {
-    this.stopCalendarScheduler();
+    await this.stopCalendarScheduler();
     this.shutdownTranslations();
     this.holiday.close();
     this.uiOnline = false;
