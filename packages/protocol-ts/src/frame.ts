@@ -146,7 +146,7 @@ export interface WelcomeFrame extends FrameBase {
   type: "welcome"; serverName: string; cursor: number; paired: boolean;
 }
 export interface PairRequestFrame extends FrameBase {
-  type: "pair.request"; token: string; deviceName: string; devicePublicKey: string;
+  type: "pair.request"; token: string; deviceName: string; devicePublicKey: string; appVersion?: string;
 }
 export interface PairOkFrame extends FrameBase {
   type: "pair.ok"; deviceId: string; serverPublicKey: string; pairedAt: number;
@@ -239,7 +239,10 @@ function bodyToJson(frame: WireFrame): Json {
     case "welcome":
       return { serverName: frame.serverName, cursor: frame.cursor, paired: frame.paired };
     case "pair.request":
-      return { token: frame.token, deviceName: frame.deviceName, devicePublicKey: frame.devicePublicKey };
+      return {
+        token: frame.token, deviceName: frame.deviceName, devicePublicKey: frame.devicePublicKey,
+        ...(frame.appVersion ? { appVersion: frame.appVersion } : {}),
+      };
     case "pair.ok":
       return { deviceId: frame.deviceId, serverPublicKey: frame.serverPublicKey, pairedAt: frame.pairedAt };
     case "msg":
@@ -330,6 +333,7 @@ export function frameFromJson(json: Json): WireFrame {
         token: reqNonEmptyString(body, "token"),
         deviceName: reqString(body, "deviceName"),
         devicePublicKey: reqNonEmptyString(body, "devicePublicKey"),
+        appVersion: optString(body, "appVersion") ?? "",
       };
     case "pair.ok":
       return {
