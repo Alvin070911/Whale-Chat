@@ -1337,6 +1337,7 @@ export class HostService extends EventEmitter {
   async start(): Promise<void> {
     if (this.disposed) throw new Error("HostService 已释放");
     if (this.stopPromise) await this.stopPromise;
+    if (this.disposed) throw new Error("HostService 已释放");
     if (this.state === "running" || this.state === "starting") return;
     this.state = "starting";
     this.lastError = null;
