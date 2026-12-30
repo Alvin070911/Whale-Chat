@@ -288,6 +288,20 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("撤销删除会分配新同步序号，离线设备可以按游标补回消息", async () => {
+    const message = await host.sendText("撤销删除后的同步测试");
+    host.deleteMessage(message.id);
+    expect(host.store.deletedMessageIds()).toContain(message.id);
+
+    const result = host.undoDelete([message.id]);
+    expect(result.restored).toBe(1);
+    const restored = host.store.messageById(message.id);
+    expect(restored).not.toBeNull();
+    expect(restored!.seq).toBeGreaterThan(message.seq);
+    expect(host.store.deletedMessageIds()).not.toContain(message.id);
+    expect(host.store.after(message.seq).some((item) => item.id === message.id)).toBe(true);
+  });
+
   it("手机重发相同消息 ID 时幂等处理，不重复落库或分配序号", async () => {
     const client = await pairNew();
     const message: WhaleMessage = {
