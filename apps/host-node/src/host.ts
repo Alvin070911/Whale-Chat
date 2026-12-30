@@ -1504,7 +1504,10 @@ export class HostService extends EventEmitter {
       wss.handleUpgrade(request, socket, head, (ws) => this.attach(ws));
     });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
       server.listen(this.wsPort, "0.0.0.0", () => {
         const address = server.address();
         if (address && typeof address === "object") this.wsPort = address.port;
