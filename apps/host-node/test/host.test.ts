@@ -749,11 +749,11 @@ describe("host-node 与手机端协议互通", () => {
   it("媒体上传中途断连后服务继续可用且不写入残缺文件", async () => {
     const client = await pairNew("媒体断连测试设备");
     const token = b64(client.master!);
-    const socket = connect(host.mediaPort, "127.0.0.1");
+    const socket = connect({ port: host.mediaPort, host: "127.0.0.1" });
     try {
       await new Promise<void>((resolve, reject) => {
-        uploadSocket.once("connect", resolve);
-        uploadSocket.once("error", reject);
+        socket.once("connect", resolve);
+        socket.once("error", reject);
       });
       await new Promise<void>((resolve, reject) => {
         socket.write(
