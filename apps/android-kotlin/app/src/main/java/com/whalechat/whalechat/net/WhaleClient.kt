@@ -1057,6 +1057,19 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             "pair.ok" -> {
                 val serverKey = frame.str("serverPublicKey") ?: return
                 val deviceId = frame.str("deviceId") ?: return
+                // The QR code pins the host identity. Never replace that key with
+                // an unauthenticated key supplied by the WebSocket response.
+                if (!Crypto.publicKeysMatch(prefs.hostPublicKey, serverKey)) {
+                    _error.value = "电脑身份验证失败：返回的公钥与配对二维码不一致，请重新扫码"
+                    pendingPairToken = null
+                    closing = true
+                    prefs.clearPairing()
+                    master = null
+                    channel = null
+                    _status.value = ClientStatus.Error
+                    socket?.close(1008, "host-key-mismatch")
+                    return
+                }
                 val derived = Crypto.deriveSessionSecret(
                     prefs.privateKey(),
                     Base64.decode(serverKey),

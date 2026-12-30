@@ -16,6 +16,16 @@ class VectorTest {
     }
 
     @Test
+    fun pairingHostKeyMustMatchQrPinnedKey() {
+        val pinned = "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw="
+        assertTrue(Crypto.publicKeysMatch(pinned, pinned))
+        assertTrue(!Crypto.publicKeysMatch(pinned, "Pry2khSTRNxU5YFgz5C+2e6h3RToHI6R3lV699ev2RU="))
+        assertTrue(!Crypto.publicKeysMatch(pinned, "not-base64"))
+        assertTrue(!Crypto.publicKeysMatch(pinned, Base64.encode(ByteArray(31))))
+        assertTrue(!Crypto.publicKeysMatch(null, pinned))
+    }
+
+    @Test
     fun sessionSecretMatchesDart() {
         val hostPrivate = bytes("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=")
         val phonePublic = bytes("Pry2khSTRNxU5YFgz5C+2e6h3RToHI6R3lV699ev2RU=")

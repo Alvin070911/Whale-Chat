@@ -1,6 +1,7 @@
 package com.whalechat.whalechat.protocol
 
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -26,6 +27,18 @@ object Crypto {
     // ---------------- X25519 ----------------
 
     fun generatePrivateKey(): ByteArray = randomBytes(32)
+
+    /**
+     * Compare the host public key embedded in the pairing QR code with the key
+     * returned by pair.ok. Decode and compare fixed-size key bytes in constant time.
+     */
+    fun publicKeysMatch(expectedBase64: String?, actualBase64: String): Boolean {
+        if (expectedBase64.isNullOrBlank() || actualBase64.isBlank()) return false
+        val expected = runCatching { Base64.decode(expectedBase64) }.getOrNull() ?: return false
+        val actual = runCatching { Base64.decode(actualBase64) }.getOrNull() ?: return false
+        if (expected.size != 32 || actual.size != 32) return false
+        return MessageDigest.isEqual(expected, actual)
+    }
 
     fun publicKey(privateKey: ByteArray): ByteArray {
         require(privateKey.size == 32) { "X25519 私钥应为 32 字节" }
