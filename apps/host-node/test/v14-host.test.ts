@@ -31,10 +31,10 @@ function makeHost(options: { translationTimeoutMs?: number } = {}) {
 }
 
 const cleanup: Array<{ host: HostService; dir: string }> = [];
-afterEach(() => {
+afterEach(async () => {
   while (cleanup.length) {
     const item = cleanup.pop()!;
-    try { item.host.dispose(); } catch { /* ignore */ }
+    try { await item.host.dispose(); } catch { /* ignore */ }
     try { rmSync(item.dir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 });
