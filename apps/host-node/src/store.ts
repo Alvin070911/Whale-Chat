@@ -1146,8 +1146,9 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
   /** 编辑一条消息的正文，并推进全局同步序号，让离线设备也能拉到新版本。 */
   updateText(id: string, body: string, seq: number): WhaleMessage | null {
-    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
-    if (!row) return null;
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
+      if (!row) return null;
     const payload = JSON.parse(text(row, "payload")) as Record<string, unknown>;
     payload.text = body;
     // 改了文字后原来的链接卡片分段就过期了：退回纯文本（编辑不重新抓取），避免显示旧卡片
@@ -1163,7 +1164,8 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     const nextPayload = { ...(current.payload as unknown as Record<string, unknown>) };
     nextPayload.text = body;
     delete nextPayload.segments;
-    return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt, seq };
+      return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt, seq };
+    });
   }
 
   recent(limit = 200): WhaleMessage[] {
@@ -1242,6 +1244,27 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   delete(id: string): void {
     this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(id);
     this.db.prepare("DELETE FROM messages WHERE id = ?").run(id);
+  }
+
+  /** Atomically remove a message and persist both its pending delivery tombstone and permanent ID guard. */
+  deleteAndRecordDeletion(id: string): void {
+    if (!id) return;
+    const deletedAt = Date.now();
+    this.transaction(() => {
+      this.delete(id);
+      this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+      this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+    });
+  }
+
+  /** Atomically restore an undone deletion and release its ID from both tombstone ledgers. */
+  restoreDeletedMessage(message: WhaleMessage): void {
+    this.transaction(() => {
+      this.insert(message);
+      this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(message.id);
+      this.db.prepare("DELETE FROM deleted_message_ids WHERE id = ?").run(message.id);
+      this.db.prepare("DELETE FROM deletion_acks WHERE message_id = ?").run(message.id);
+    });
   }
 
   messagesOf(chatId: string, limit = 300): WhaleMessage[] {
