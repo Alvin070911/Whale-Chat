@@ -95,18 +95,22 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
     }
 
     fun recent(limit: Int = 500): List<ChatMessage> = query(
-        "SELECT * FROM messages ORDER BY seq DESC LIMIT $limit",
+        "SELECT * FROM messages ORDER BY seq DESC LIMIT ${safeLimit(limit)}",
     ).reversed()
 
     fun messagesOf(chatId: String, limit: Int = 500): List<ChatMessage> = query(
-        "SELECT * FROM messages WHERE chat_id = ? ORDER BY seq ASC LIMIT $limit",
+        "SELECT * FROM messages WHERE chat_id = ? ORDER BY seq ASC LIMIT ${safeLimit(limit)}",
         arrayOf(chatId),
     )
 
     fun search(query: String, limit: Int = 100): List<ChatMessage> {
         val like = "%" + query.replace("%", "\\%").replace("_", "\\_") + "%"
-        return query("SELECT * FROM messages WHERE payload LIKE ? ORDER BY seq DESC LIMIT $limit", arrayOf(like))
+        return query("SELECT * FROM messages WHERE payload LIKE ? ESCAPE '\\' ORDER BY seq DESC LIMIT ${safeLimit(limit, 100)}", arrayOf(like))
     }
+
+    /** Bound caller-controlled limits so negative values cannot disable SQLite's LIMIT. */
+    private fun safeLimit(limit: Int, default: Int = 500): Int =
+        if (limit <= 0) default else limit.coerceAtMost(2_000)
 
     fun maxSeq(): Long {
         readableDatabase.rawQuery("SELECT MAX(seq) AS m FROM messages", null).use { cursor ->
