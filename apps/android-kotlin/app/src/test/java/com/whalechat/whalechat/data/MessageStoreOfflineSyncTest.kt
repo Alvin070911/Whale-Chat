@@ -73,6 +73,66 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun deletedNewestRowsDoNotRewindCursorAcrossProcessRestartAndLargeBatch() {
+        val first = MessageStore(context)
+        (1L..320L).forEach { seq -> first.upsert(message("load-$seq", seq)) }
+        assertEquals(320L, first.maxSeq())
+        val deletedIds = (201L..320L).map { "load-$it" }
+        assertEquals(120, first.deleteMany(deletedIds))
+        assertEquals(320L, first.maxSeq())
+        first.close()
+
+        val reopened = MessageStore(context)
+        try {
+            assertEquals(200, reopened.recent(500).size)
+            assertEquals(320L, reopened.maxSeq())
+            reopened.upsert(message("late-old-frame", 199))
+            assertEquals(320L, reopened.maxSeq())
+            assertTrue(reopened.recent(500).none { it.id in deletedIds })
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun conversationSettingsAndMessagePayloadSurviveDatabaseReopen() {
+        val first = MessageStore(context)
+        first.upsert(
+            ChatMessage(
+                id = "roundtrip",
+                chatId = "ai:test",
+                sender = "mobile",
+                ts = 123456L,
+                seq = 77L,
+                type = "text",
+                payload = buildJsonObject {
+                    put("text", JsonPrimitive("SQLite round trip"))
+                    put("marker", JsonPrimitive("日本語"))
+                },
+                status = "delivered",
+                reasoning = "reasoning",
+                replyTo = "parent",
+                senderId = "device-a",
+            ),
+        )
+        first.close()
+
+        val reopened = MessageStore(context)
+        try {
+            val restored = reopened.recent(10).single()
+            assertEquals("roundtrip", restored.id)
+            assertEquals(77L, restored.seq)
+            assertEquals("SQLite round trip", restored.payload["text"].toString().trim('"'))
+            assertEquals("\"日本語\"", restored.payload["marker"].toString())
+            assertEquals("device-a", restored.senderId)
+            assertEquals("delivered", restored.status)
+            assertEquals(77L, reopened.maxSeq())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
     fun emptyOrDuplicateDeletionIdsAreSafeAndIdempotent() {
         val store = MessageStore(context)
         try {
