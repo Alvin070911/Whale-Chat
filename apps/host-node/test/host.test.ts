@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import { createServer } from "node:http";
 
 import {
@@ -1094,16 +1094,17 @@ describe("HostService WebSocket lifecycle", () => {
     host2.wsPort = 0;
     host2.mediaPort = 0;
     host2.apiPort = 0;
-    const socket = connect("127.0.0.1", 0);
+    let socket: Socket | null = null;
     try {
       host2.init();
       await host2.start();
-      socket.connect(host2.mediaPort, "127.0.0.1");
+      socket = connect(host2.mediaPort, "127.0.0.1");
+      const uploadSocket = socket;
       await new Promise<void>((resolve, reject) => {
         socket.once("connect", resolve);
         socket.once("error", reject);
       });
-      socket.write(
+      uploadSocket.write(
         "POST /upload HTTP/1.1\r\n" +
         "Host: 127.0.0.1\r\n" +
         "Content-Length: 1000000\r\n" +
@@ -1115,12 +1116,12 @@ describe("HostService WebSocket lifecycle", () => {
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error("停服等待未完成上传超时")), 1500)),
       ]);
       await new Promise<void>((resolve) => {
-        if (socket.destroyed) return resolve();
-        socket.once("close", () => resolve());
+        if (uploadSocket.destroyed) return resolve();
+        uploadSocket.once("close", () => resolve());
       });
       expect(host2.state).toBe("stopped");
     } finally {
-      socket.destroy();
+      socket?.destroy();
       await host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
