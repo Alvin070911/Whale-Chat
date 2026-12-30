@@ -93,6 +93,10 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private var closing = false
     private var maxSeq = store.maxSeq()
     private var syncTargetCursor = 0L
+    private var syncPageCursor = 0L
+    private var deletionSnapshotAckSent = true
+    private var fullHistoryPagesComplete = false
+    private var fullSyncCompletionSent = false
     private val frameLock = Mutex()
     private val deletionSnapshotAccumulator = DeletionSnapshotAccumulator()
     private var pendingFullSyncReset = false
@@ -1117,6 +1121,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 fullSyncInProgress = pendingFullSyncReset
                 if (fullSyncInProgress) store.setFullSyncPending(true)
                 pendingWelcomeServices = frame.bool("deletionSyncRequired") == true
+                deletionSnapshotAckSent = !pendingWelcomeServices
+                fullHistoryPagesComplete = false
+                fullSyncCompletionSent = false
                 if (pendingFullSyncReset) {
                     syncPageCursor = 0L
                     send(Wire.syncRequest(syncPageCursor))
@@ -1231,8 +1238,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     // Keep the durable pending marker until the host confirms this
                     // final page. If the process dies before the ACK, reconnect repeats full sync.
                     if (fullSyncInProgress) {
-                        val generation = syncTargetGeneration
-                        if (generation != null) send(Wire.syncComplete(generation, syncTargetCursor))
+                        fullHistoryPagesComplete = true
+                        sendFullSyncCompleteIfReady()
                     } else {
                         // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
                         refreshTranslations(null)
@@ -1294,6 +1301,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     /** Apply a complete paged deletion snapshot and ACK only after the final SQLite commit. */
     private fun handleDeletionSnapshot(frame: Frame) {
         pendingWelcomeServices = true
+        deletionSnapshotAckSent = false
+        fullSyncCompletionSent = false
         val snapshotId = frame.str("snapshotId") ?: return
         val generation = frame.str("generation") ?: return
         val through = frame.long("through") ?: return
@@ -1324,6 +1333,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             DeletionSnapshotResult.Ignored -> return
             is DeletionSnapshotResult.Duplicate -> {
                 send(Wire.deletionSnapshotAck(result.snapshotId, result.generation, result.through))
+                deletionSnapshotAckSent = true
+                sendFullSyncCompleteIfReady()
                 flushPendingWelcomeServices()
             }
             is DeletionSnapshotResult.Applied -> {
@@ -1334,10 +1345,36 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 }
                 if (result.completed) {
                     send(Wire.deletionSnapshotAck(snapshotId, generation, through))
+                    deletionSnapshotAckSent = true
+                    sendFullSyncCompleteIfReady()
                     flushPendingWelcomeServices()
                 }
             }
         }
+    }
+
+    private fun sendFullSyncCompleteIfReady() {
+        if (!fullSyncInProgress || !fullHistoryPagesComplete || !deletionSnapshotAckSent || fullSyncCompletionSent) return
+        val generation = syncTargetGeneration ?: return
+        if (sendOrFalse(Wire.syncComplete(generation, syncTargetCursor))) {
+            fullSyncCompletionSent = true
+        }
+    }
+
+    private fun flushPendingWelcomeServices() {
+        if (!pendingWelcomeServices || fullSyncInProgress || !deletionSnapshotAckSent) return
+        pendingWelcomeServices = false
+        requestWelcomeServices()
+    }
+
+    private fun requestWelcomeServices() {
+        requestDeco()
+        // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
+        sendSpace("list")
+        // 日历：按当前范围（或默认范围）补拉一次
+        onCalendarConnected()
+        // 翻译：重连后重新拉一次当前有效的译文
+        refreshTranslations(null)
     }
 
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
