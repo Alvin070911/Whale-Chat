@@ -513,7 +513,13 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     if (!eventSchemaRow) {
       // Backfill the currently active legacy IDs exactly once. Historical IDs remain
       // protected by deleted_message_ids; no TTL or automatic compaction is enabled.
-      let sequence = Number(db.prepare("SELECT value FROM meta WHERE key = 'deletion_sequence'").get() as { value: string } | undefined)?.value ?? 0;
+      const existingSequenceRow = db.prepare(
+        "SELECT value FROM meta WHERE key = 'deletion_sequence'",
+      ).get() as { value: string } | undefined;
+      let sequence = existingSequenceRow ? Number(existingSequenceRow.value) : 0;
+      if (!Number.isSafeInteger(sequence) || sequence < 0) {
+        throw new Error("invalid persisted deletion sequence");
+      }
       const insertEvent = db.prepare(
         "INSERT OR IGNORE INTO deletion_events(seq, message_id, action, created_at) VALUES(?, ?, 'deleted', ?)",
       );
