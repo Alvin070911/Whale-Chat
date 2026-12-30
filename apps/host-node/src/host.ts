@@ -2022,6 +2022,15 @@ export class HostService extends EventEmitter {
     const senderId = deviceId ?? incoming.senderId ?? "mobile";
     const chatId = incoming.chatId || "chat";
     const payloads = await this.enrichPayloads(incoming.payload);
+
+    // Re-check after async enrichment: two concurrent retransmissions can both pass the first check.
+    const raced = this.store.messageById(incoming.id);
+    if (raced) {
+      this.send({ type: "msg", message: raced });
+      this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
+      return;
+    }
+
     this.unread += 1;
     this.unreadByChat[chatId] = (this.unreadByChat[chatId] ?? 0) + 1;
     const inserted: WhaleMessage[] = [];

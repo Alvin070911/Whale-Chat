@@ -215,12 +215,11 @@ describe("host-node 与手机端协议互通", () => {
       payload: { type: "text", text: "重试消息" },
     };
 
+    // Send both copies immediately to simulate a retry racing the first async handler.
+    client.send({ type: "msg", message });
     client.send({ type: "msg", message });
     const first = await waitForMessage(client, message.id);
     expect(first.type === "msg" && first.message.seq).toBeGreaterThan(0);
-
-    // Simulate a retransmission after the original ACK was lost.
-    client.send({ type: "msg", message });
     await new Promise((resolve) => setTimeout(resolve, 150));
 
     const stored = host.messages.filter((item) => item.id === message.id);
