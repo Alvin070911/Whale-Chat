@@ -1,6 +1,7 @@
+import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 
-import { LinkPreviewer, isPrivateIp, pinnedLookupResult, type LinkResolution } from "../src/link-preview.js";
+import { LinkPreviewer, fetchPinned, isPrivateIp, pinnedLookupResult, type LinkResolution } from "../src/link-preview.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
 const PDF = Buffer.from("%PDF-1.4\nhello pdf\n");
@@ -327,6 +328,60 @@ describe("直链资源 → 原生消息", () => {
     ]);
     const outputs = await previewer.enrich("https://example.com/big.png");
     expect(outputs).toEqual([{ type: "text", text: "https://example.com/big.png" }]);
+  });
+});
+
+describe("固定 DNS HTTP 传输集成", () => {
+  it("只解析一次并连接到固定 IP，同时保留原始 Host", async () => {
+    let receivedHost = "";
+    const server = createServer((request, response) => {
+      receivedHost = request.headers.host ?? "";
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end("pinned transport");
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("本地测试服务器未绑定端口");
+    let resolveCalls = 0;
+    try {
+      const response = await fetchPinned(
+        `http://example.test:${address.port}/pinned`,
+        undefined,
+        true,
+        async (hostname) => {
+          expect(hostname).toBe("example.test");
+          resolveCalls += 1;
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("pinned transport");
+      expect(resolveCalls).toBe(1);
+      expect(receivedHost).toBe(`example.test:${address.port}`);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("DNS 返回列表中混入私网地址时，在建立连接前整体拒绝", async () => {
+    let resolveCalls = 0;
+    await expect(fetchPinned(
+      "http://example.test/",
+      undefined,
+      false,
+      async () => {
+        resolveCalls += 1;
+        return [
+          { address: "8.8.8.8", family: 4 },
+          { address: "127.0.0.1", family: 4 },
+        ];
+      },
+    )).rejects.toThrow("内网/本机地址不抓取");
+    expect(resolveCalls).toBe(1);
   });
 });
 
