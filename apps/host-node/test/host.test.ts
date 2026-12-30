@@ -110,6 +110,36 @@ async function waitForMessage(client: TestClient, id: string): Promise<WireFrame
   throw new Error("等不到消息回显: " + id);
 }
 
+describe("MessageStore 持久化同步游标", () => {
+  it("删除最高序号消息并重启后，下一条消息仍使用更大的序号", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-sequence-"));
+    const dbPath = path.join(dir, "messages.sqlite");
+    const makeMessage = (id: string, seq: number): WhaleMessage => ({
+      id, chatId: "chat", sender: "pc", ts: Date.now(), seq, status: "sent",
+      payload: { type: "text", text: id },
+    });
+    try {
+      const first = MessageStore.open(dbPath);
+      first.insert(makeMessage("seq-1", first.nextSeq()));
+      first.insert(makeMessage("seq-2", first.nextSeq()));
+      expect(first.maxSeq()).toBe(2);
+      first.delete("seq-2");
+      expect(first.maxSeq()).toBe(2);
+      first.close();
+
+      const restarted = MessageStore.open(dbPath);
+      expect(restarted.maxSeq()).toBe(2);
+      const nextSeq = restarted.nextSeq();
+      expect(nextSeq).toBe(3);
+      restarted.insert(makeMessage("seq-3", nextSeq));
+      expect(restarted.after(2).map((message) => message.id)).toEqual(["seq-3"]);
+      restarted.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("host-node 与手机端协议互通", () => {
   let host: HostService;
   let dir: string;

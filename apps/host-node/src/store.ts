@@ -305,6 +305,12 @@ export class MessageStore {
       );
     `);
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);");
+    // Keep the sync cursor independent from message rows so deleting the newest message cannot rewind it.
+    db.exec("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);");
+    db.exec(
+      "INSERT INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0)) " +
+        "ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+    );
     try {
       db.exec("UPDATE messages SET chat_id = 'chat' WHERE chat_id = 'main'");
     } catch {
@@ -1050,10 +1056,15 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
 
   maxSeq(): number {
-    const row = this.db.prepare("SELECT MAX(seq) AS m FROM messages").get() as Row | undefined;
-    if (!row) return 0;
-    const value = row["m"];
+    const row = this.db.prepare("SELECT value FROM app_meta WHERE key = 'message_seq'").get() as Row | undefined;
+    const value = row?.["value"];
     return typeof value === "number" ? value : 0;
+  }
+
+  /** Allocate and persist a global message sequence number. */
+  nextSeq(): number {
+    this.db.prepare("UPDATE app_meta SET value = value + 1 WHERE key = 'message_seq'").run();
+    return this.maxSeq();
   }
 
   insert(message: WhaleMessage): void {
@@ -1076,6 +1087,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         message.senderId ?? null,
         message.editedAt ?? null,
       );
+    this.db.prepare("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'").run(message.seq);
   }
 
   /** 编辑一条消息的正文：只改文本，时间戳和顺序都不动。 */
