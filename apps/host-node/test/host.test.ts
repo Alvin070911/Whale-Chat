@@ -513,6 +513,102 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("并发编辑、删除、撤销压力测试：多条消息反复变更后状态与序号保持一致", async () => {
+    const messages = await Promise.all(
+      Array.from({ length: 32 }, (_, index) => host.sendText("并发压力消息 " + index)),
+    );
+
+    // Run each database mutation phase concurrently across all messages. This
+    // exercises overlapping SQLite transactions without relying on timing luck.
+    const edited = await Promise.all(messages.map((message, index) =>
+      Promise.resolve().then(() => host.editMessage(message.id, "编辑版本一-" + index)),
+    ));
+    expect(edited.every(Boolean)).toBe(true);
+
+    await Promise.all(messages.map((message) =>
+      Promise.resolve().then(() => host.deleteMessage(message.id)),
+    ));
+    expect(messages.every((message) => host.store.messageById(message.id) === null)).toBe(true);
+
+    const firstUndo = await Promise.all(messages.map((message) =>
+      Promise.resolve().then(() => host.undoDelete([message.id])),
+    ));
+    expect(firstUndo.every((result) => result.restored === 1 && !result.denied)).toBe(true);
+
+    await Promise.all(messages.map((message, index) =>
+      Promise.resolve().then(() => host.editMessage(message.id, "最终版本-" + index)),
+    ));
+    await Promise.all(messages.map((message) =>
+      Promise.resolve().then(() => host.deleteMessage(message.id)),
+    ));
+    const secondUndo = await Promise.all(messages.map((message) =>
+      Promise.resolve().then(() => host.undoDelete([message.id])),
+    ));
+    expect(secondUndo.every((result) => result.restored === 1 && !result.denied)).toBe(true);
+
+    const restored = messages.map((message, index) => host.store.messageById(message.id));
+    expect(restored.every((message, index) =>
+      message !== null &&
+      message.seq > messages[index]!.seq &&
+      (message.payload as { text?: string }).text === "最终版本-" + index &&
+      !host.store.hasDeletion(message.id),
+    )).toBe(true);
+
+    const seqs = restored.map((message) => message!.seq);
+    expect(new Set(seqs).size).toBe(messages.length);
+    expect(seqs.every((seq) => seq > 0 && seq <= host.cursor)).toBe(true);
+  });
+
+  it("Android 协议客户端离线期间发生删除，使用原身份重连后收到历史删除并可 ACK", async () => {
+    const original = await pairNew("离线重连测试手机");
+    const paired = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
+    expect(paired?.type).toBe("pair.ok");
+    if (!paired || paired.type !== "pair.ok") throw new Error("配对响应缺少设备身份");
+
+    const message = await host.sendText("手机离线期间将被删除");
+    const previousCursor = message.seq - 1;
+    original.close();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    host.deleteMessage(message.id);
+    expect(host.store.messageById(message.id)).toBeNull();
+    expect(host.store.hasDeletion(message.id)).toBe(true);
+
+    const resumed = await newClient();
+    resumed.identity = original.identity;
+    resumed.master = deriveSessionSecret(resumed.identity, fromB64(host.publicKeyBase64));
+    resumed.channel = SecureChannel.forClient(resumed.master);
+    resumed.sendPlain({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "离线重连测试手机",
+      platform: "android",
+      appVersion: "0.3.0",
+      since: previousCursor,
+    });
+    await resumed.waitFor("welcome");
+
+    const deadline = Date.now() + 4000;
+    let deletionReceived = false;
+    while (Date.now() < deadline && !deletionReceived) {
+      deletionReceived = resumed.take("deletions").some((frame) =>
+        frame.type === "deletions" && frame.ids.includes(message.id),
+      );
+      if (!deletionReceived) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(deletionReceived).toBe(true);
+
+    resumed.send({ type: "deletions.ack", ids: [message.id] });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(host.store.deletedMessageIds(paired.deviceId)).not.toContain(message.id);
+
+    resumed.send({ type: "sync.req", after: previousCursor, limit: 100 });
+    const sync = await resumed.waitFor("sync.res");
+    expect(sync.type === "sync.res" && sync.messages.some((item) => item.id === message.id)).toBe(false);
+    expect(host.store.hasDeletion(message.id)).toBe(true);
+    resumed.close();
+  });
+
   it("撤销删除会分配新同步序号，离线设备可以按游标补回消息", async () => {
     const message = await host.sendText("撤销删除后的同步测试");
     host.deleteMessage(message.id);
