@@ -39,7 +39,19 @@ export class LocalApiServer {
   async start(port: number): Promise<void> {
     const server = createServer((request, response) => {
       this.handle(request, response).catch((error) => {
-        this.json(response, 500, { error: String(error) });
+        // A peer may abort an upload while readBody is consuming the stream.
+        // Never write to a destroyed/already-finished response.
+        if (response.destroyed || response.writableEnded) return;
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        const tooLarge = error && typeof error === "object" && "name" in error &&
+          (error as { name?: string }).name === "RequestBodyTooLargeError";
+        const malformed = error instanceof SyntaxError;
+        this.json(response, tooLarge ? 413 : malformed ? 400 : 500, {
+          error: tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : String(error),
+        });
       });
     });
     await new Promise<void>((resolve, reject) => {
