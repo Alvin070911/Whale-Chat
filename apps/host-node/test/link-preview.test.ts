@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { LinkPreviewer, type LinkResolution } from "../src/link-preview.js";
+import { LinkPreviewer, isPrivateIp, type LinkResolution } from "../src/link-preview.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
 const PDF = Buffer.from("%PDF-1.4\nhello pdf\n");
@@ -327,6 +327,28 @@ describe("直链资源 → 原生消息", () => {
     ]);
     const outputs = await previewer.enrich("https://example.com/big.png");
     expect(outputs).toEqual([{ type: "text", text: "https://example.com/big.png" }]);
+  });
+});
+
+describe("IP 地址分类", () => {
+  it("拒绝 IPv4 特殊网段及各种 IPv4 嵌入式 IPv6 绕过形式", () => {
+    for (const address of [
+      "192.0.0.8",
+      "192.88.99.1",
+      "::ffff:192.168.1.1",
+      "::ffff:c0a8:0101",
+      "0:0:0:0:0:ffff:c0a8:0101",
+      "2002:c0a8:0101::1",
+      "64:ff9b::c0a8:0101",
+      "64:ff9b:1::c0a8:0101",
+      "fc00::1",
+      "fe80::1",
+      "2001:db8::1",
+    ]) {
+      expect(isPrivateIp(address), address).toBe(true);
+    }
+    expect(isPrivateIp("8.8.8.8")).toBe(false);
+    expect(isPrivateIp("2001:4860:4860::8888")).toBe(false);
   });
 });
 
