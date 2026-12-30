@@ -160,6 +160,11 @@ export function isPrivateIp(address: string): boolean {
   return true;
 }
 
+/** 返回 Node lookup 在 all 模式下要求的结果形状。 */
+export function pinnedLookupResult(address: string, family: number, all: boolean): string | Array<{ address: string; family: number }> {
+  return all ? [{ address, family }] : address;
+}
+
 /**
  * 默认网络传输层：先解析并验证全部 DNS 答案，再将 TCP lookup 固定到
  * 本次验证通过的地址，避免 assertSafeUrl 与 fetch 之间的 DNS rebinding。
@@ -202,8 +207,9 @@ async function fetchPinned(
       lookup: ((_name: string, options: { all?: boolean }, callback: (error: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void) => {
         // Node may request all DNS results even though this lookup is pinned.
         // Honor that callback shape while returning only the already-validated address.
-        if (options.all) callback(null, [{ address: pinnedAddress!, family: pinnedFamily }]);
-        else callback(null, pinnedAddress!, pinnedFamily);
+        const result = pinnedLookupResult(pinnedAddress!, pinnedFamily, Boolean(options.all));
+        if (Array.isArray(result)) callback(null, result);
+        else callback(null, result, pinnedFamily);
       }) as never,
     }),
   };
