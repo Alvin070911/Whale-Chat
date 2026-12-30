@@ -96,6 +96,15 @@ class TestClient {
     return this.received.filter((frame) => frame.type === type);
   }
 
+  async waitClosed(timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.socket.readyState === WebSocket.CLOSED) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error("WebSocket 未按预期关闭");
+  }
+
   close(): void {
     this.socket.close();
   }
@@ -906,6 +915,35 @@ describe("host-node 与手机端协议互通", () => {
   });
 
 describe("HostService WebSocket lifecycle", () => {
+  it("全部解除配对时关闭每一台已配对设备的 WebSocket", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-unpair-"));
+    const host2 = new HostService(resolvePaths(dir));
+    let stopped = false;
+    try {
+      host2.init();
+      await host2.start();
+      const pair = async (name: string): Promise<TestClient> => {
+        host2.beginPairing();
+        const client = await TestClient.connect(host2.wsPort);
+        await client.pair(host2.pairingCode!, name);
+        return client;
+      };
+      const first = await pair("解除配对设备一");
+      const second = await pair("解除配对设备二");
+      expect(host2.listDevices().filter((device) => device.online)).toHaveLength(2);
+
+      await host2.unpair();
+      await Promise.all([first.waitClosed(), second.waitClosed()]);
+      expect(host2.phoneOnline).toBe(false);
+      expect(host2.listDevices()).toHaveLength(0);
+    } finally {
+      await host2.stop();
+      stopped = true;
+      host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it("停止服务时关闭所有已配对设备连接，不因最后一条 socket 之外的连接而挂起", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-stop-"));
     const host2 = new HostService(resolvePaths(dir));
