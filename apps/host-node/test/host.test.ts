@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -859,6 +859,16 @@ describe("host-node 与手机端协议互通", () => {
       expect(retained.has(sticker.id)).toBe(true);
       expect(retained.has(photo.id)).toBe(true);
       expect(retained.has(orphan.id)).toBe(false);
+
+      const dbPath = resolvePaths(dir2).dbPath;
+      const expectedDbBytes = [dbPath, dbPath + "-wal", dbPath + "-shm"].reduce((total, file) => {
+        try {
+          return total + statSync(file).size;
+        } catch {
+          return total;
+        }
+      }, 0);
+      expect(host2.storageStats().dbBytes).toBe(expectedDbBytes);
     } finally {
       host2.dispose();
       rmSync(dir2, { recursive: true, force: true });
