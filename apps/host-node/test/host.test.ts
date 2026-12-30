@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { connect } from "node:net";
+import { createServer } from "node:http";
 
 import {
   SecureChannel,
@@ -1082,6 +1083,37 @@ describe("HostService WebSocket lifecycle", () => {
       first.close();
     } finally {
       await host2.stop();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
+  it("API 端口绑定失败时回滚已经启动的 WebSocket 与媒体监听", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-partial-start-"));
+    const occupied = createServer();
+    await new Promise<void>((resolve) => occupied.listen(0, "127.0.0.1", resolve));
+    const address = occupied.address();
+    if (!address || typeof address === "string") throw new Error("测试占用端口失败");
+    const host2 = new HostService(resolvePaths(dir));
+    host2.wsPort = 0;
+    host2.mediaPort = 0;
+    host2.apiPort = address.port;
+    try {
+      host2.init();
+      await host2.start();
+      expect(host2.state).toBe("failed");
+      await new Promise<void>((resolve) => occupied.close(() => resolve()));
+      await expect(fetch("http://127.0.0.1:" + host2.wsPort, {
+        signal: AbortSignal.timeout(500),
+      })).rejects.toBeTruthy();
+      await expect(fetch("http://127.0.0.1:" + host2.mediaPort + "/ping", {
+        signal: AbortSignal.timeout(500),
+      })).rejects.toBeTruthy();
+    } finally {
+      await new Promise<void>((resolve) => {
+        if (!occupied.listening) return resolve();
+        occupied.close(() => resolve());
+      });
       await host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
