@@ -830,6 +830,41 @@ describe("host-node 与手机端协议互通", () => {
     expect(options.updatedAt).toBeGreaterThan(0);
   });
 
+  it("孤儿媒体清理必须保留日记、空间相册、表情包和照片引用", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "whale-media-references-"));
+    const host2 = new HostService(resolvePaths(dir2));
+    try {
+      const save = (name: string) => host2.saveMedia(Buffer.from("media:" + name), name + ".png", "image/png");
+      const [diary, moment, sticker, photo, orphan] = await Promise.all([
+        save("diary"), save("moment"), save("sticker"), save("photo"), save("orphan"),
+      ]);
+
+      host2.store.addDiary({
+        id: "diary-media-reference",
+        date: "2026-12-30",
+        author: "pc",
+        text: "日记附件",
+        media: [{ mediaId: diary.id, kind: "image" }],
+        createdAt: Date.now(),
+      });
+      host2.store.addMoment({ author: "pc", text: "空间动态", images: [moment.id] });
+      host2.store.addSticker({ id: "sticker-media-reference", name: "测试表情", mediaId: sticker.id, createdAt: Date.now() });
+      host2.store.addPhoto({ mediaId: photo.id, caption: "相册照片" });
+
+      const result = host2.cleanOrphans();
+      expect(result.removed).toBe(1);
+      const retained = new Set(host2.store.listMediaIds().map((row) => row.id));
+      expect(retained.has(diary.id)).toBe(true);
+      expect(retained.has(moment.id)).toBe(true);
+      expect(retained.has(sticker.id)).toBe(true);
+      expect(retained.has(photo.id)).toBe(true);
+      expect(retained.has(orphan.id)).toBe(false);
+    } finally {
+      host2.dispose();
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
   it("老库里的群会话：启动时清掉，不只是藏起来", async () => {
     const dir2 = mkdtempSync(path.join(tmpdir(), "whale-host-group-"));
     try {
