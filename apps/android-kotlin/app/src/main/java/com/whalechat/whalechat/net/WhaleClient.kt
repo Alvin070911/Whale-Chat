@@ -952,6 +952,10 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         val request = Request.Builder().url("ws://" + host + ":" + prefs.port).build()
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (socket !== webSocket || closing) {
+                    webSocket.close(1000, "stale-connection")
+                    return
+                }
                 val token = pendingPairToken
                 if (token != null) {
                     webSocket.send(
@@ -976,6 +980,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (socket !== webSocket || closing) return
                 scope.launch {
                     frameLock.withLock {
                         try {
@@ -988,6 +993,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (socket !== webSocket || closing) return
                 _status.value = ClientStatus.Idle
                 _error.value = "连不上电脑：" + (t.message ?: "网络错误")
                 onCalendarDisconnected()
@@ -995,6 +1001,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (socket !== webSocket || closing) return
                 _status.value = ClientStatus.Idle
                 onCalendarDisconnected()
                 scheduleReconnect()
