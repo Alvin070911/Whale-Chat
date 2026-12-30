@@ -53,8 +53,9 @@ export class MediaHttpServer {
     const server = createServer((request, response) => {
       this.handle(request, response).catch((error) => {
         try {
-          response.writeHead(500, { "content-type": "text/plain" });
-          response.end(String(error));
+          const tooLarge = error instanceof RequestBodyTooLargeError;
+          response.writeHead(tooLarge ? 413 : 500, { "content-type": "text/plain; charset=utf-8" });
+          response.end(tooLarge ? "请求体过大" : String(error));
         } catch {
           // 连接已断
         }
@@ -342,13 +343,20 @@ export function contentDisposition(name: string): string {
   return 'inline; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(name);
 }
 
+export class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("请求体过大");
+    this.name = "RequestBodyTooLargeError";
+  }
+}
+
 export async function readBody(request: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of request) {
     const buffer = chunk as Buffer;
     total += buffer.length;
-    if (total > limit) throw new Error("请求体过大");
+    if (total > limit) throw new RequestBodyTooLargeError();
     chunks.push(buffer);
   }
   return Buffer.concat(chunks);
