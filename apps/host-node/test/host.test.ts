@@ -304,7 +304,7 @@ describe("host-node 与手机端协议互通", () => {
 
   afterAll(async () => {
     await host.stop();
-    host.dispose();
+    await host.dispose();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -890,7 +890,7 @@ describe("host-node 与手机端协议互通", () => {
       }, 0);
       expect(host2.storageStats().dbBytes).toBe(expectedDbBytes);
     } finally {
-      host2.dispose();
+      await host2.dispose();
       rmSync(dir2, { recursive: true, force: true });
     }
   });
@@ -908,7 +908,7 @@ describe("host-node 与手机端协议互通", () => {
       host2.init();
       expect(host2.conversations.some((item) => item.id === "group:old")).toBe(false);
       expect(host2.conversations.some((item) => item.id === "chat")).toBe(true);
-      host2.dispose();
+      await host2.dispose();
     } finally {
       rmSync(dir2, { recursive: true, force: true });
     }
@@ -937,7 +937,7 @@ describe("HostService WebSocket lifecycle", () => {
       expect(host2.listDevices()).toHaveLength(0);
     } finally {
       await host2.stop();
-      host2.dispose();
+      await host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 10000);
@@ -970,7 +970,7 @@ describe("HostService WebSocket lifecycle", () => {
       for (const client of clients) client.close();
       await host2.unpair();
       await host2.stop();
-      host2.dispose();
+      await host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15000);
@@ -1004,7 +1004,30 @@ describe("HostService WebSocket lifecycle", () => {
       first.close();
     } finally {
       await host2.stop();
-      host2.dispose();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
+  it("直接 dispose 时等待全部服务关闭，且并发 dispose 只执行一次", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-dispose-"));
+    const host2 = new HostService(resolvePaths(dir));
+    let client: TestClient | null = null;
+    try {
+      host2.init();
+      await host2.start();
+      host2.beginPairing();
+      client = await TestClient.connect(host2.wsPort);
+      await client.pair(host2.pairingCode!, "dispose 测试设备");
+
+      await Promise.all([host2.dispose(), host2.dispose()]);
+      await client.waitClosed();
+      expect(host2.state).toBe("stopped");
+      expect(host2.phoneOnline).toBe(false);
+      await expect(host2.start()).rejects.toThrow("HostService 已释放");
+    } finally {
+      await host2.dispose();
+      client?.close();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 10000);
@@ -1032,7 +1055,7 @@ describe("HostService WebSocket lifecycle", () => {
       second.close();
     } finally {
       await host2.stop();
-      host2.dispose();
+      await host2.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 10000);
