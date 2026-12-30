@@ -340,7 +340,9 @@ export class HostService extends EventEmitter {
   private sessionSecret: Buffer | null = null;
   private maxSeq = 0;
   private frameQueue: Promise<void> = Promise.resolve();
+  private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
+  private stopRequested = false;
   private disposePromise: Promise<void> | null = null;
   private disposed = false;
 
@@ -1334,11 +1336,25 @@ export class HostService extends EventEmitter {
 
   // ---------------- 生命周期 ----------------
 
-  async start(): Promise<void> {
+  start(): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error("HostService 已释放"));
+    if (this.stopPromise) return this.stopPromise.then(() => this.start());
+    if (this.startPromise) return this.startPromise;
+    if (this.state === "running") return Promise.resolve();
+    this.stopRequested = false;
+    const pending = Promise.resolve().then(() => this.startInternal());
+    this.startPromise = pending;
+    void pending.then(
+      () => { if (this.startPromise === pending) this.startPromise = null; },
+      () => { if (this.startPromise === pending) this.startPromise = null; },
+    );
+    return pending;
+  }
+
+  private async startInternal(): Promise<void> {
     if (this.disposed) throw new Error("HostService 已释放");
-    if (this.stopPromise) await this.stopPromise;
-    if (this.disposed) throw new Error("HostService 已释放");
-    if (this.state === "running" || this.state === "starting") return;
+    if (this.stopRequested) return;
+    if (this.state === "running") return;
     this.state = "starting";
     this.lastError = null;
     this.publish("status");
@@ -1385,10 +1401,12 @@ export class HostService extends EventEmitter {
       // 节假日/节气数据：先同步载入内置+缓存，后台检查更新（不阻塞启动；vitest 环境默认不联网）
       void this.holiday.load().catch((error) => log(this.paths, "日历节日数据加载失败：" + String(error)));
     } catch (error) {
-      this.state = "failed";
-      this.lastError = String(error);
-      log(this.paths, "服务启动失败: " + String(error));
-      await this.stop();
+      const cancelled = this.stopRequested || this.disposed;
+      this.state = cancelled ? "stopped" : "failed";
+      this.lastError = cancelled ? null : String(error);
+      if (!cancelled) log(this.paths, "服务启动失败: " + String(error));
+      // Do not call stop(): stop() waits for this startPromise, which would deadlock.
+      await this.stopInternal();
     }
     this.publish("status");
   }
@@ -1396,7 +1414,14 @@ export class HostService extends EventEmitter {
   stop(): Promise<void> {
     if (this.disposed && this.disposePromise) return this.disposePromise;
     if (this.stopPromise) return this.stopPromise;
-    const pending = Promise.resolve().then(() => this.stopInternal());
+    this.stopRequested = true;
+    const starting = this.startPromise;
+    const pending = Promise.resolve().then(async () => {
+      // A start may still be binding WS/media/API listeners. Wait for it to
+      // either finish or roll back before taking the server references down.
+      if (starting) await starting;
+      await this.stopInternal();
+    });
     this.stopPromise = pending;
     void pending.then(
       () => { if (this.stopPromise === pending) this.stopPromise = null; },
