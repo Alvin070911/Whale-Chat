@@ -28,6 +28,13 @@ object Crypto {
 
     fun generatePrivateKey(): ByteArray = randomBytes(32)
 
+    /** Decode a stored X25519 private key only when it is a valid 32-byte key. */
+    fun decodePrivateKeyOrNull(encoded: String?): ByteArray? {
+        if (encoded.isNullOrBlank()) return null
+        val decoded = runCatching { Base64.decode(encoded) }.getOrNull() ?: return null
+        return decoded.takeIf { it.size == 32 }
+    }
+
     /**
      * Compare the host public key embedded in the pairing QR code with the key
      * returned by pair.ok. Decode and compare fixed-size key bytes in constant time.

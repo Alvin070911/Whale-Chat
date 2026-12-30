@@ -16,6 +16,15 @@ class VectorTest {
     }
 
     @Test
+    fun storedPrivateKeyMustBeExactly32Bytes() {
+        val valid = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+        assertEquals(valid, Base64.encode(Crypto.decodePrivateKeyOrNull(valid)!!))
+        assertTrue(Crypto.decodePrivateKeyOrNull("not-base64") == null)
+        assertTrue(Crypto.decodePrivateKeyOrNull(Base64.encode(ByteArray(31))) == null)
+        assertTrue(Crypto.decodePrivateKeyOrNull(null) == null)
+    }
+
+    @Test
     fun pairingHostKeyMustMatchQrPinnedKey() {
         val pinned = "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw="
         assertTrue(Crypto.publicKeysMatch(pinned, pinned))

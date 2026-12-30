@@ -171,13 +171,11 @@ class AppPrefs(context: Context) {
     /** 本机长期私钥，第一次用就生成。 */
     fun privateKey(): ByteArray {
         val stored = prefs.getString("identity", null)
-        if (stored != null) {
-            return try {
-                Base64.decode(stored)
-            } catch (error: Exception) {
-                Crypto.generatePrivateKey()
-            }
-        }
+        val decoded = Crypto.decodePrivateKeyOrNull(stored)
+        if (decoded != null) return decoded
+
+        // Repair invalid/corrupt stored keys and persist the replacement. Returning an
+        // unpersisted fallback would generate a different identity on the next call.
         val created = Crypto.generatePrivateKey()
         prefs.edit().putString("identity", Base64.encode(created)).apply()
         return created
