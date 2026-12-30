@@ -1656,7 +1656,14 @@ export class HostService extends EventEmitter {
       const id = typeof payload.id === "string" ? payload.id : "";
       const body = typeof payload.text === "string" ? payload.text : "";
       const deviceId = this.connections.get(socket)?.peer.deviceId;
-      if (id && body.trim() && deviceId) this.editMessage(id, body, deviceId);
+      if (!id || !body.trim() || !deviceId) {
+        this.sendToSocket(socket, { type: "error", code: "message_edit_invalid", message: "编辑请求无效" });
+        return;
+      }
+      const updated = this.editMessage(id, body, deviceId);
+      if (!updated) {
+        this.sendToSocket(socket, { type: "error", code: "message_edit_denied", message: "无法编辑这条消息" });
+      }
       return;
     }
     if (op === "message.undo") {
