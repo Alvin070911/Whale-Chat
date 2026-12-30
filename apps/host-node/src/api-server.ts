@@ -145,8 +145,19 @@ export class LocalApiServer {
     const publicAsset =
       (request.method === "GET" || request.method === "HEAD") &&
       (route.startsWith("/media/") || route.startsWith("/deco/"));
+    // 浏览器原生 EventSource 不支持自定义请求头；仅允许这两个 SSE 路由从查询参数接收令牌。
+    // 其他路由即使带 ?token= 也不会绕过 x-whale-token 校验。
+    let authHeaders = request.headers as Record<string, string | string[] | undefined>;
+    if (
+      request.method === "GET" &&
+      (route === "/events" || route === "/plugin/events") &&
+      !authHeaders["x-whale-token"]
+    ) {
+      const streamToken = url.searchParams.get("token");
+      if (streamToken) authHeaders = { ...authHeaders, "x-whale-token": streamToken };
+    }
     if (request.method !== "OPTIONS" && !publicAsset) {
-      if (!this.host.checkToken(request.headers as Record<string, string | string[] | undefined>)) {
+      if (!this.host.checkToken(authHeaders)) {
         this.json(response, 401, { error: "缺少或错误的 x-whale-token" });
         return;
       }
@@ -156,7 +167,7 @@ export class LocalApiServer {
       response.writeHead(204, {
         "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-        "access-control-allow-headers": "content-type,authorization",
+        "access-control-allow-headers": "content-type,authorization,x-whale-token",
       });
       response.end();
       return;

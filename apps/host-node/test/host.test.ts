@@ -231,6 +231,26 @@ describe("host-node 与手机端协议互通", () => {
     const unauthorizedHistory = await fetch(base + "/history?chatId=chat");
     expect(unauthorizedHistory.status).toBe(401);
 
+    const unauthorizedEvents = await fetch(base + "/events");
+    expect(unauthorizedEvents.status).toBe(401);
+
+    const preflight = await fetch(base + "/state", {
+      method: "OPTIONS",
+      headers: {
+        origin: "http://localhost",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "x-whale-token",
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-headers") ?? "").toContain("x-whale-token");
+
+    const eventStream = await fetch(base + "/events?token=" + encodeURIComponent(host.apiToken), {
+      headers: { accept: "text/event-stream" },
+    });
+    expect(eventStream.status).toBe(200);
+    await eventStream.body?.cancel();
+
     const health = (await (await fetch(base + "/health", { headers: token })).json()) as { protocol: number };
     expect(health.protocol).toBe(1);
 

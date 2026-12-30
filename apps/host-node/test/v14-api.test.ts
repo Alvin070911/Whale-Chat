@@ -18,9 +18,13 @@ interface Sse {
   close(): void;
 }
 
-async function openSse(url: string): Promise<Sse> {
+async function openSse(url: string, token: string): Promise<Sse> {
   const controller = new AbortController();
-  const response = await fetch(url, { signal: controller.signal, headers: { accept: "text/event-stream" } });
+  const separator = url.includes("?") ? "&" : "?";
+  const response = await fetch(url + separator + "token=" + encodeURIComponent(token), {
+    signal: controller.signal,
+    headers: { accept: "text/event-stream" },
+  });
   expect(response.ok).toBe(true);
   const events: { type: string; data?: any }[] = [];
   const reader = response.body!.getReader();
@@ -117,20 +121,22 @@ describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
     const patched = await call("PATCH", "/conversations", { id: conv.id, relationship: "朋友", persona: "", language: "bad", autoTranslate: true });
     expect(patched.status).toBe(200);
     expect(patched.body.conversation).toMatchObject({ relationship: "朋友", persona: "", language: "zh", autoTranslate: true, avatarMediaId: "abc123" });
-    const list = await call("GET", "/conversations", undefined, false);
+    const list = await call("GET", "/conversations");
     expect(list.body.conversations.find((c: any) => c.id === conv.id)).toMatchObject({ relationship: "朋友", language: "zh", autoTranslate: true });
   });
 
   it("人格参考模板与题库：下载新参考、生成、校验错误、鉴权", async () => {
-    const { base, call } = await boot();
-    const tpl = await fetch(base + "/persona/template");
+    const { host, base, call } = await boot();
+    const tpl = await fetch(base + "/persona/template", {
+      headers: { "x-whale-token": host.apiToken },
+    });
     expect(tpl.status).toBe(200);
     expect(tpl.headers.get("content-type") ?? "").toContain("text/markdown");
     expect(tpl.headers.get("content-disposition") ?? "").toContain("whalechat-persona-reference.md");
     const tplText = await tpl.text();
     expect(tplText).toContain("# 人格卡");
     expect(tplText).toContain("## 硬格式");
-    const metaRes = await call("GET", "/persona/quiz", undefined, false);
+    const metaRes = await call("GET", "/persona/quiz");
     expect(metaRes.status).toBe(200);
     const meta = metaRes.body;
     expect(meta.modes.map((m: any) => m.count)).toEqual([6, 12]);
@@ -158,8 +164,8 @@ describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
 
   it("翻译事件流：translate 只给插件、translation 给 UI；结果写库并可查询；缓存命中", async () => {
     const { host, base, call } = await boot();
-    const ui = await openSse(base + "/events");
-    const plugin = await openSse(base + "/plugin/events");
+    const ui = await openSse(base + "/events", host.apiToken);
+    const plugin = await openSse(base + "/plugin/events", host.apiToken);
     cleanups.at(-1)!.sse.push(ui, plugin);
     await plugin.waitFor("ready");
     const created = await call("POST", "/conversations", { title: "日语朋友", language: "ja" });
@@ -177,7 +183,7 @@ describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
     expect(ready.data).toMatchObject({ lang: "ja", text: "今日はとても疲れた" });
     await sleep(40);
     expect(plugin.events.slice(pluginTruth).some((e) => e.type === "translation")).toBe(false);
-    const list = await call("GET", "/translations?chatId=" + encodeURIComponent(chatId), undefined, false);
+    const list = await call("GET", "/translations?chatId=" + encodeURIComponent(chatId));
     expect(list.status).toBe(200);
     expect(list.body.translations).toHaveLength(1);
     expect(list.body.translations[0]).toMatchObject({ messageId: sent.id, chatId, lang: "ja", text: "今日はとても疲れた" });
@@ -191,10 +197,10 @@ describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
     expect(stale.body).toEqual({ ok: true, accepted: false });
   });
 
-  it("节假日状态与刷新接口：GET 免 token；POST 强制刷新；失败保留现有数据并回报 lastError", async () => {
+  it("节假日状态与刷新接口：读取和刷新都需要 token；失败保留现有数据并回报 lastError", async () => {
     const fakeFetch: typeof fetch = async () => new Response("nope", { status: 404 });
     const { call } = await boot({ holidayFetch: fakeFetch, holidayAutoRefresh: false });
-    const status = await call("GET", "/calendar/holiday-status", undefined, false);
+    const status = await call("GET", "/calendar/holiday-status");
     expect(status.status).toBe(200);
     expect(status.body.years).toEqual(expect.arrayContaining([2024, 2025, 2026, 2027]));
     expect(status.body.sources).toContain("内置数据");
