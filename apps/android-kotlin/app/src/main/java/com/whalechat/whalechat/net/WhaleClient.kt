@@ -68,6 +68,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.File
+import java.security.MessageDigest
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -1462,17 +1463,61 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         }
     }
 
-    /** 下载到缓存目录，返回本地文件。 */
+    /** 下载到缓存目录；以内容哈希校验，避免残缺文件或错误缓存被当作有效媒体。 */
     suspend fun download(mediaId: String, name: String): File = withContext(Dispatchers.IO) {
-        val target = File(context.cacheDir, mediaId + "_" + name.replace('/', '_'))
-        if (target.exists() && target.length() > 0) return@withContext target
-        val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-        val request = Request.Builder().url(mediaUrl(mediaId)).header("Authorization", token).build()
-        http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IllegalStateException("下载失败 " + response.code)
-            target.outputStream().use { output -> response.body?.byteStream()?.copyTo(output) }
+        if (!mediaId.matches(Regex("^[a-f0-9]{64}$"))) {
+            throw IllegalArgumentException("媒体 ID 无效")
         }
-        target
+        // 不把服务端文件名拼入路径，避免路径分隔符和同名文件造成缓存错配。
+        val target = File(context.cacheDir, "media_" + mediaId)
+        if (target.isFile && target.length() > 0 && sha256File(target) == mediaId) {
+            return@withContext target
+        }
+        target.delete()
+        val temporary = File(context.cacheDir, "media_" + mediaId + ".part")
+        temporary.delete()
+        try {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val request = Request.Builder().url(mediaUrl(mediaId)).header("Authorization", token).build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IllegalStateException("下载失败 " + response.code)
+                val body = response.body ?: throw IllegalStateException("下载内容为空")
+                val digest = MessageDigest.getInstance("SHA-256")
+                temporary.outputStream().buffered().use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            digest.update(buffer, 0, count)
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actual != mediaId) throw IllegalStateException("媒体完整性校验失败")
+            }
+            if (!temporary.renameTo(target)) {
+                throw IllegalStateException("无法保存媒体缓存")
+            }
+            target
+        } catch (error: Exception) {
+            temporary.delete()
+            throw error
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun markRead() {
