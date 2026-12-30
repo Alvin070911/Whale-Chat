@@ -52,10 +52,17 @@ export class MediaHttpServer {
   async start(port: number): Promise<void> {
     const server = createServer((request, response) => {
       this.handle(request, response).catch((error) => {
+        if (response.destroyed || response.writableEnded) return;
         try {
+          if (response.headersSent) {
+            response.destroy();
+            return;
+          }
           const tooLarge = error instanceof RequestBodyTooLargeError;
-          response.writeHead(tooLarge ? 413 : 500, { "content-type": "text/plain; charset=utf-8" });
-          response.end(tooLarge ? "请求体过大" : String(error));
+          const malformed = error instanceof SyntaxError;
+          const status = tooLarge ? 413 : malformed ? 400 : 500;
+          response.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : String(error));
         } catch {
           // 连接已断
         }
