@@ -188,9 +188,15 @@ object Crypto {
 
     // ---------------- AES-256-GCM ----------------
 
-    fun gcmEncrypt(key: ByteArray, nonce: ByteArray, plaintext: ByteArray): Pair<ByteArray, ByteArray> {
+    fun gcmEncrypt(
+        key: ByteArray,
+        nonce: ByteArray,
+        plaintext: ByteArray,
+        aad: ByteArray = ByteArray(0),
+    ): Pair<ByteArray, ByteArray> {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        if (aad.isNotEmpty()) cipher.updateAAD(aad)
         val out = cipher.doFinal(plaintext)
         val body = out.copyOfRange(0, out.size - 16)
         val tag = out.copyOfRange(out.size - 16, out.size)
