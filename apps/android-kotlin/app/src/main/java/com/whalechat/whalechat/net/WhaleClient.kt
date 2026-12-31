@@ -202,6 +202,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         }.getOrNull() ?: return
         _calendar.value = cached
         _calendarRange.value = CalendarRange(cached.from, cached.to)
+        // Android cancels this package's alarms on force-stop. Restore reminders from
+        // the durable calendar snapshot on the next explicit app launch, even offline.
+        runCatching { CalendarAlarms.schedule(context, cached) }
     }
 
     /**

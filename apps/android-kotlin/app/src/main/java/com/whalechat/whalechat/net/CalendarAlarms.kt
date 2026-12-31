@@ -56,6 +56,18 @@ object CalendarAlarms {
      * - 稍后中且 snoozeUntil 在未来的，按 snoozeUntil 排；
      * - 其余按 remindAt；只排未来的，最多最近 100 条。
      */
+    /** Reject alarms left behind by deletion, completion, or a changed reminder time. */
+    fun isCurrentReminder(item: CalendarItem?, scheduledAt: Long): Boolean {
+        if (item == null || item.done) return false
+        val remindAt = item.remindAt ?: return false
+        val snooze = item.snoozeUntil
+        val expected = if (snooze != null) maxOf(remindAt, snooze) else {
+            if (item.remindedAt != null) return false
+            remindAt
+        }
+        return expected == scheduledAt
+    }
+
     fun upcoming(state: CalendarState, now: Long = System.currentTimeMillis()): List<Pair<CalendarItem, Long>> {
         val result = mutableListOf<Pair<CalendarItem, Long>>()
         for (item in state.items + state.undated) {
@@ -204,11 +216,10 @@ class CalendarAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != CalendarAlarms.ACTION_REMIND) return
         val id = intent.getStringExtra("itemId") ?: return
-        val cached = CalendarAlarms.cachedState(context)
-        if (cached != null) {
-            val item = (cached.items + cached.undated).firstOrNull { it.id == id }
-            if (item != null && item.done) return
-        }
+        val cached = CalendarAlarms.cachedState(context) ?: return
+        val item = (cached.items + cached.undated).firstOrNull { it.id == id }
+        val scheduledAt = intent.getLongExtra("triggerAt", Long.MIN_VALUE)
+        if (!CalendarAlarms.isCurrentReminder(item, scheduledAt)) return
         val kind = intent.getStringExtra("kind") ?: CALENDAR_KIND_EVENT
         val title = intent.getStringExtra("title") ?: "日历提醒"
         val time = intent.getStringExtra("time") ?: ""
