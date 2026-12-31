@@ -17,6 +17,8 @@ jobs:
           node-version: 22
           cache: npm
       - name: Regenerate lockfile from declared patched toolchain
+        run: rm -f package-lock.json
+      - name: Resolve patched dependency graph
         run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
       - name: Verify the regenerated dependency tree
         run: npm ci --ignore-scripts --no-audit --no-fund
