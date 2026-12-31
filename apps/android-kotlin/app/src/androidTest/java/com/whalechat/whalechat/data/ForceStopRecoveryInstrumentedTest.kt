@@ -73,8 +73,9 @@ class ForceStopRecoveryInstrumentedTest {
             assertEquals(0, store.recoverPendingOutgoing())
             assertEquals("failed", store.recent(20).single { it.id == "force-stop-pending" }.status)
         } finally {
+            // MainActivity's Whale singleton may still hold its own open MessageStore.
+            // Leave this database intact until the emulator is discarded.
             store.close()
-            context.deleteDatabase("whalechat.db")
         }
     }
 }
