@@ -1099,7 +1099,26 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             handleFrame(Wire.parse(clear))
             return
         }
-        handleFrame(Wire.parse(text))
+        val frame = Wire.parse(text)
+        if (channel != null) {
+            throw ProtocolException("安全通道建立后拒绝明文业务帧")
+        }
+        val pendingNonce = pendingClientNonce
+        if (pendingNonce == null && frame.type != "error") {
+            throw ProtocolException("未发起握手时收到明文帧")
+        }
+        if (pendingNonce != null) {
+            if (frame.type !in setOf("session.init", "pair.ok", "error")) {
+                throw ProtocolException("握手完成前拒绝明文业务帧")
+            }
+            if (frame.type == "pair.ok" && pendingPairToken == null) {
+                throw ProtocolException("非配对流程收到 pair.ok")
+            }
+            if (frame.type == "session.init" && pendingPairToken != null) {
+                throw ProtocolException("配对流程收到无效 session.init")
+            }
+        }
+        handleFrame(frame)
     }
 
     private fun handshakeBytes(frame: Frame, field: String): ByteArray {
