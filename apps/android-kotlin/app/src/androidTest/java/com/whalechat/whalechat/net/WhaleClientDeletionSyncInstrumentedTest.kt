@@ -92,6 +92,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val earlyServiceRequest = AtomicBoolean(false)
         val serverSocket = AtomicReference<WebSocket?>(null)
         val ackSeen = AtomicBoolean(false)
+        val serverChannel = AtomicReference<SecureChannel?>(null)
         val master = ByteArray(64) { (it + 1).toByte() }
         val prefs = AppPrefs(context)
         prefs.clearPairing()
@@ -170,6 +171,8 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val closing = CountDownLatch(1)
         val ack = AtomicBoolean(false)
         val closeCode = AtomicReference<Int?>(null)
+        val serverChannel = AtomicReference<SecureChannel?>(null)
+        val master = ByteArray(64) { (it + 1).toByte() }
         val prefs = AppPrefs(context)
         prefs.clearPairing()
         val store = MessageStore(context)
