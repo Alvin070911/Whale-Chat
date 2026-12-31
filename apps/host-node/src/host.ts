@@ -21,6 +21,7 @@ import {
   b64,
   deriveMediaToken,
   deriveSessionSecret,
+  verifyClientHelloProof,
   wrapSessionSecret,
   frameFromJson,
   frameToJson,
@@ -2061,6 +2062,22 @@ export class HostService extends EventEmitter {
     } catch {
       this.rawSend(socket, { v: 1, type: "error", body: { code: "handshake", message: "客户端握手随机数无效，请升级客户端" } });
       socket.close(1008, "invalid-client-nonce");
+      return;
+    }
+    let proofValid = false;
+    try {
+      proofValid = verifyClientHelloProof(
+        check.secret,
+        hello.deviceId,
+        clientNonce,
+        fromB64(hello.proof ?? ""),
+      );
+    } catch {
+      proofValid = false;
+    }
+    if (!proofValid) {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "unauthorized", message: "设备身份验证失败，请重新配对" } });
+      socket.close(1008, "invalid-device-proof");
       return;
     }
     const sessionKey = randomBytes(64);
