@@ -56,11 +56,56 @@ jobs:
           disable-linux-hw-accel: true
           script: |
             cd apps/android-kotlin
-            ./gradlew connectedDebugAndroidTest --no-daemon || {
+            set +e
+            ./gradlew connectedDebugAndroidTest --no-daemon
+            result=$?
+            if [ "$result" -eq 0 ]; then
+              ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#seedPersistentStateBeforeForceStop --no-daemon
+              result=$?
+            fi
+            if [ "$result" -eq 0 ]; then
+              before_pid="$(adb shell pidof com.whalechat.whalechat 2>/dev/null | tr -d '\r')"
+              if [ -z "$before_pid" ]; then
+                echo "Force-stop test could not find the app process before force-stop"
+                result=1
+              fi
+            fi
+            if [ "$result" -eq 0 ]; then
+              echo "App PID before force-stop: $before_pid"
+              adb shell am force-stop com.whalechat.whalechat
+              sleep 1
+              stopped_pid="$(adb shell pidof com.whalechat.whalechat 2>/dev/null | tr -d '\r')"
+              if [ -n "$stopped_pid" ]; then
+                echo "App process survived am force-stop: $stopped_pid"
+                result=1
+              else
+                echo "Confirmed: am force-stop terminated the app process"
+              fi
+            fi
+            if [ "$result" -eq 0 ]; then
+              ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#verifyPersistentStateAfterForceStop --no-daemon
+              result=$?
+            fi
+            if [ "$result" -eq 0 ]; then
+              after_pid="$(adb shell pidof com.whalechat.whalechat 2>/dev/null | tr -d '\r')"
+              echo "App PID after force-stop relaunch: $after_pid"
+              if [ -z "$after_pid" ] || [ "$after_pid" = "$before_pid" ]; then
+                echo "App did not relaunch in a distinct process after force-stop"
+                result=1
+              fi
+            fi
+            {
+              echo "model=$(adb shell getprop ro.product.model)"
+              echo "release=$(adb shell getprop ro.build.version.release)"
+              echo "sdk=$(adb shell getprop ro.build.version.sdk)"
+              echo "fingerprint=$(adb shell getprop ro.build.fingerprint)"
+              echo "abi=$(adb shell getprop ro.product.cpu.abi)"
+            } > ../../android-device-info.txt
+            if [ "$result" -ne 0 ]; then
               adb logcat -d -v threadtime > ../../android-instrumentation-logcat.txt || true
               adb shell getprop > ../../android-device-props.txt || true
-              exit 1
-            }
+            fi
+            exit "$result"
 
       - name: Upload Android instrumentation diagnostics
         if: always()
@@ -71,5 +116,6 @@ jobs:
           path: |
             android-instrumentation-logcat.txt
             android-device-props.txt
+            android-device-info.txt
             apps/android-kotlin/app/build/reports/androidTests/connected/debug/
             apps/android-kotlin/app/build/outputs/androidTest-results/connected/debug/
