@@ -1,0 +1,216 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import {
+  SecureChannel, WhaleIdentity, WireFrame, b64, deriveSessionSecret, frameFromJson, frameToJson, fromB64, parsePairing,
+} from "@whale/protocol";
+import { HostService } from "../src/host.js";
+import { resolvePaths } from "../src/paths.js";
+
+process.env.WHALE_NO_BRIDGE = "1";
+process.env.WHALE_WS_PORT = "0";
+process.env.WHALE_MEDIA_PORT = "0";
+process.env.WHALE_API_PORT = "0";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class TestClient {
+  identity = WhaleIdentity.generate();
+  channel: SecureChannel | null = null;
+  master: Buffer | null = null;
+  received: WireFrame[] = [];
+  private constructor(private readonly socket: WebSocket) {}
+  static async connect(port: number): Promise<TestClient> {
+    const socket = new WebSocket("ws://127.0.0.1:" + port);
+    await new Promise<void>((resolve, reject) => { socket.once("open", () => resolve()); socket.once("error", reject); });
+    const client = new TestClient(socket);
+    socket.on("message", (data: Buffer) => {
+      try {
+        const json = JSON.parse(data.toString()) as Record<string, unknown>;
+        if ("e" in json && "c" in json) {
+          if (client.channel) client.received.push(frameFromJson(client.channel.open(json)));
+          return;
+        }
+        const frame = frameFromJson(json);
+        if (frame.type === "pair.ok") {
+          const master = deriveSessionSecret(client.identity, fromB64(frame.serverPublicKey));
+          client.master = master;
+          client.channel = SecureChannel.forClient(master);
+        }
+        client.received.push(frame);
+      } catch { /* ignore */ }
+    });
+    return client;
+  }
+  private sendPlain(frame: WireFrame) { this.socket.send(JSON.stringify(frameToJson(frame))); }
+  send(frame: WireFrame) {
+    if (!this.channel) return this.sendPlain(frame);
+    this.socket.send(JSON.stringify(this.channel.seal(frameToJson(frame))));
+  }
+  async waitFor<T>(predicate: (frame: WireFrame) => T | false | null | undefined, label: string, timeout = 4000): Promise<T> {
+    const start = Date.now();
+    for (;;) {
+      for (const frame of this.received) {
+        const value = predicate(frame);
+        if (value) return value;
+      }
+      if (Date.now() - start > timeout) throw new Error("等不到 " + label + "，收到 " + this.received.map((f) => f.type).join(","));
+      await sleep(15);
+    }
+  }
+  close() { this.socket.close(); }
+}
+
+const cleanups: Array<{ host: HostService; dir: string; client?: TestClient }> = [];
+afterEach(async () => {
+  while (cleanups.length) {
+    const item = cleanups.pop()!;
+    try { item.client?.close(); } catch { /* ignore */ }
+    try { await item.host.stop(); } catch { /* ignore */ }
+    try { item.host.dispose(); } catch { /* ignore */ }
+    try { rmSync(item.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+async function pairedHost() {
+  const dir = mkdtempSync(path.join(tmpdir(), "whale-v14-ws-"));
+  const host = new HostService(resolvePaths(dir), { translationTimeoutMs: 1500 });
+  host.init();
+  await host.start();
+  host.beginPairing();
+  const client = await TestClient.connect(host.wsPort);
+  const payload = parsePairing(host.pairingCode!);
+  client.send({ type: "pair.request", token: payload.token, deviceName: "测试手机", devicePublicKey: client.identity.publicKeyBase64 });
+  await client.waitFor((f) => f.type === "pair.ok", "pair.ok");
+  await client.waitFor((f) => f.type === "welcome", "welcome");
+  cleanups.push({ host, dir, client });
+  return { host, client };
+}
+
+describe("v1.4 WS：会话新字段与翻译帧", () => {
+  it("space conversation.create/update 带新字段并广播 conversations", async () => {
+    const { host, client } = await pairedHost();
+    client.send({
+      type: "space",
+      op: "conversation.create",
+      payload: {
+        kind: "ai", title: "小满", role: "", language: "ja", relationship: "同学",
+        avatarMediaId: "abc123", autoTranslate: false, persona: "# 人格卡 · 小满",
+      },
+    });
+    const created = await client.waitFor(
+      (f) => f.type === "conversations" && f.conversations.find((c) => c.title === "小满") ? f : false,
+      "新会话广播",
+    );
+    const conv = created.conversations.find((c) => c.title === "小满")!;
+    expect(conv).toMatchObject({ language: "ja", relationship: "同学", avatarMediaId: "abc123", autoTranslate: false });
+    expect(conv.persona).toContain("人格卡");
+    expect(host.conversations.find((c) => c.id === conv.id)).toMatchObject({ relationship: "同学", autoTranslate: false });
+    client.received = [];
+    client.send({
+      type: "space",
+      op: "conversation.update",
+      payload: { id: conv.id, relationship: "朋友", language: "en", autoTranslate: true, avatarMediaId: "" },
+    });
+    const updated = await client.waitFor(
+      (f) => f.type === "conversations" && f.conversations.find((c) => c.id === conv.id && c.relationship === "朋友") ? f : false,
+      "会话更新广播",
+    );
+    const next = updated.conversations.find((c) => c.id === conv.id)!;
+    expect(next).toMatchObject({ relationship: "朋友", language: "en", autoTranslate: true });
+    expect(next.avatarMediaId ?? "").toBe("");
+    expect(next.persona).toContain("人格卡");
+  });
+
+  it("翻译 pending/ready 以 WS translation 帧推送；手机不需要知道 jobId", async () => {
+    const { host, client } = await pairedHost();
+    const conv = await host.createConversation("日语朋友", "", { language: "ja" });
+    host.attachPlugin("test");
+    const events: Array<{ type: string; data?: any }> = [];
+    host.on("event", (event: { type: string; data?: any }) => events.push(event));
+    client.received = [];
+    const sent = await host.sendText("今天好累", { chatId: conv.id });
+    const pending = await client.waitFor(
+      (f) => f.type === "translation" && f.messageId === sent.id && f.status === "pending" ? f : false,
+      "translation pending 帧",
+    );
+    expect(pending).toMatchObject({ chatId: conv.id, messageId: sent.id, status: "pending", lang: "ja" });
+    const start = Date.now();
+    let job: any;
+    while (Date.now() - start < 2000) {
+      job = events.find((e) => e.type === "translate")?.data;
+      if (job) break;
+      await sleep(10);
+    }
+    expect(job?.text).toBe("今天好累");
+    host.handleTranslationResult({ jobId: job.jobId, ok: true, text: "今日はとても疲れた" });
+    const ready = await client.waitFor(
+      (f) => f.type === "translation" && f.messageId === sent.id && f.status === "ready" ? f : false,
+      "translation ready 帧",
+    );
+    expect(ready).toMatchObject({ chatId: conv.id, messageId: sent.id, status: "ready", lang: "ja", text: "今日はとても疲れた" });
+    expect(JSON.stringify(ready)).not.toContain("jobId");
+  });
+
+  it("Media 47801：人格题/模板/翻译/手动翻译 均按 Bearer 鉴权可用", async () => {
+    const { host, client } = await pairedHost();
+    expect(client.master).toBeTruthy();
+    const token = b64(client.master!);
+    const media = "http://127.0.0.1:" + host.mediaPort;
+    const auth = { authorization: "Bearer " + token };
+    const unauth = await fetch(media + "/persona/quiz");
+    expect(unauth.status).toBe(401);
+    const metaRes = await fetch(media + "/persona/quiz", { headers: auth });
+    expect(metaRes.status).toBe(200);
+    const meta = (await metaRes.json()) as any;
+    expect(meta.modes.map((m: any) => m.count)).toEqual([6, 12]);
+    const answers: Record<string, { selected: string[] }> = {};
+    for (const q of meta.questions) if (q.mode === "both") answers[q.id] = { selected: [q.options[0].id] };
+    const gen = await fetch(media + "/persona/quiz", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "simple", name: "小满", answers }),
+    });
+    expect(gen.status).toBe(200);
+    const made = (await gen.json()) as any;
+    expect(made.markdown).toContain("小满");
+    const tpl = await fetch(media + "/persona/template", { headers: auth });
+    expect(tpl.status).toBe(200);
+    expect(await tpl.text()).toContain("# 人格卡");
+    const conv = await host.createConversation("日语朋友", "", { language: "ja", autoTranslate: false });
+    host.attachPlugin("test");
+    const events: Array<{ type: string; data?: any }> = [];
+    host.on("event", (event: { type: string; data?: any }) => events.push(event));
+    const sent = await host.sendText("今天好累", { chatId: conv.id });
+    const asked = await fetch(media + "/translate", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ messageId: sent.id }),
+    });
+    expect(asked.status).toBe(200);
+    expect(await asked.json()).toMatchObject({ ok: true, pending: true });
+    const job = await (async () => {
+      const start = Date.now();
+      while (Date.now() - start < 2000) {
+        const found = events.find((e) => e.type === "translate")?.data;
+        if (found) return found;
+        await sleep(10);
+      }
+      throw new Error("没收到 translate 任务");
+    })();
+    host.handleTranslationResult({ jobId: job.jobId, ok: true, text: "今日はとても疲れた" });
+    const list = await fetch(media + "/translations?chatId=" + encodeURIComponent(conv.id), { headers: auth });
+    expect(list.status).toBe(200);
+    const data = (await list.json()) as any;
+    expect(data.translations).toHaveLength(1);
+    expect(data.translations[0]).toMatchObject({ messageId: sent.id, lang: "ja", text: "今日はとても疲れた" });
+    const cached = await fetch(media + "/translate", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ messageId: sent.id }),
+    });
+    expect(await cached.json()).toMatchObject({ ok: true, translation: { messageId: sent.id, text: "今日はとても疲れた" } });
+  });
+});

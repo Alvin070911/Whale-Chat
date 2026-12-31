@@ -1,0 +1,296 @@
+package com.whalechat.whalechat.net
+
+import android.content.Context
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.whalechat.whalechat.data.AppPrefs
+import com.whalechat.whalechat.data.MessageStore
+import com.whalechat.whalechat.protocol.ChatMessage
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+@RunWith(AndroidJUnit4::class)
+class WhaleClientDeletionSyncInstrumentedTest {
+    private val context: Context
+        get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private fun message(id: String, sequence: Long) = ChatMessage(
+        id = id,
+        chatId = "chat",
+        sender = "host",
+        ts = sequence * 1000L,
+        seq = sequence,
+        type = "text",
+        payload = buildJsonObject { put("text", JsonPrimitive("sync-$id")) },
+    )
+
+    private fun frame(type: String, body: String): String =
+        """{"v":1,"type":"$type","body":$body}"""
+
+    @Test
+    fun websocketSnapshotIsCommittedBeforeAckAndReconnectRefreshRequests() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val ack = CountDownLatch(1)
+        val services = CountDownLatch(1)
+        val helloSeen = CountDownLatch(1)
+        val types = CopyOnWriteArrayList<String>()
+        val earlyServiceRequest = AtomicBoolean(false)
+        val serverSocket = AtomicReference<WebSocket?>(null)
+        val ackSeen = AtomicBoolean(false)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+
+        val store = MessageStore(context)
+        store.upsert(message("must-be-deleted", 1L))
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+                            serverSocket.set(webSocket)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            if (type.isBlank()) return
+                            if (type == "hello") {
+                                helloSeen.countDown()
+                                webSocket.send(frame("welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
+                                // Deliver pages out of order only after the client hello.
+                                webSocket.send(frame("deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":1,"pages":2,"ids":["other-deleted"]}"""))
+                                webSocket.send(frame("deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":0,"pages":2,"ids":["must-be-deleted"]}"""))
+                                return
+                            }
+                            types.add(type)
+                            if (type == "deletion.snapshot.ack") {
+                                ackSeen.set(true)
+                                ack.countDown()
+                            } else if (type in setOf("deco", "space", "calendar", "translation") && !ackSeen.get()) {
+                                earlyServiceRequest.set(true)
+                            }
+                            if (type == "calendar") services.countDown()
+                        }
+                    },
+                ),
+            )
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "instrumented-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            assertTrue("client hello was not received", helloSeen.await(20, TimeUnit.SECONDS))
+            assertTrue(
+                "client must ACK only after applying all snapshot pages; error=" + client.error.value,
+                ack.await(20, TimeUnit.SECONDS),
+            )
+            assertTrue("post-welcome service refresh should run after ACK", services.await(10, TimeUnit.SECONDS))
+            assertFalse("deletion cursor must be committed before ACK", earlyServiceRequest.get())
+            assertEquals("gen-live", store.deletionCheckpoint().generation)
+            assertEquals(7L, store.deletionCheckpoint().sequence)
+            assertFalse(store.recent(20).any { it.id == "must-be-deleted" })
+            assertTrue(types.indexOf("deletion.snapshot.ack") in 0 until types.indexOf("calendar"))
+        } finally {
+            client.dispose()
+            serverSocket.get()?.close(1000, "test-complete")
+            store.close()
+            runCatching { server.shutdown() }
+            context.deleteDatabase("whalechat.db")
+            prefs.clearPairing()
+        }
+    }
+    @Test
+    fun sqliteFailureClosesSocketWithoutAcknowledgingUncommittedDeletionSnapshot() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val hello = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val ack = AtomicBoolean(false)
+        val closeCode = AtomicReference<Int?>(null)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        store.upsert(message("must-remain-until-commit", 1L))
+        store.writableDatabase.execSQL(
+            """CREATE TRIGGER fail_snapshot_delete BEFORE DELETE ON messages
+                WHEN OLD.id = 'must-remain-until-commit'
+                BEGIN SELECT RAISE(ABORT, 'simulated storage write failure'); END""".trimIndent(),
+        )
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            if (type == "hello") {
+                                hello.countDown()
+                                webSocket.send(frame("welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
+                                webSocket.send(
+                                    frame(
+                                        "deletion.snapshot",
+                                        """{"snapshotId":"storage-failure","generation":"storage-gen","through":9,"page":0,"pages":1,"ids":["must-remain-until-commit"]}""",
+                                    ),
+                                )
+                            } else if (type == "deletion.snapshot.ack") {
+                                ack.set(true)
+                            }
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            closeCode.set(code)
+                            closed.countDown()
+                        }
+                    },
+                ),
+            )
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "storage-failure-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
+            assertTrue("client did not close after local SQLite transaction failure", closed.await(20, TimeUnit.SECONDS))
+            assertEquals(1011, closeCode.get())
+            assertFalse("must never ACK a deletion snapshot whose local commit failed", ack.get())
+            assertEquals("must-remain-until-commit", store.recent(10).single().id)
+            assertEquals(0L, store.deletionCheckpoint().sequence)
+        } finally {
+            client.disconnect()
+            client.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun repeatedConnectIsIdempotentAndExplicitReconnectWorksAfterDisconnect() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val helloCount = CountDownLatch(2)
+        val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            repeat(2) {
+                server.enqueue(
+                    MockResponse().withWebSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                                if (type == "hello") {
+                                    val number = requests.incrementAndGet()
+                                    helloCount.countDown()
+                                    if (number == 1) webSocket.close(1001, "simulate-first-network-loss")
+                                }
+                            }
+                        },
+                    ),
+                )
+            }
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "reconnect-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            client.connect()
+            assertFalse("pull refresh must not open another socket while connecting", client.pullRefresh())
+            assertTrue("first WebSocket hello was not received", helloCount.await(20, TimeUnit.SECONDS))
+            Thread.sleep(300)
+            client.disconnect()
+            Thread.sleep(2_500)
+            assertEquals("duplicate connect or canceled retry opened an extra WebSocket", 1, server.requestCount)
+
+            client.connect()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+            while (server.requestCount < 2 && System.nanoTime() < deadline) Thread.sleep(50)
+            assertEquals("explicit reconnect after disconnect should create one fresh socket", 2, server.requestCount)
+        } finally {
+            client.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun disposeCancelsScheduledReconnectAndReleasesSocketResources() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val hello = CountDownLatch(1)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            if (type == "hello") {
+                                hello.countDown()
+                                webSocket.close(1001, "simulate-network-loss")
+                            }
+                        }
+                    },
+                ),
+            )
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "dispose-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
+            // Let the close callback schedule its normal 2-second retry, then dispose.
+            Thread.sleep(300)
+            client.dispose()
+            Thread.sleep(2_500)
+            assertEquals("disposed client must not open another WebSocket", 1, server.requestCount)
+        } finally {
+            client.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+}

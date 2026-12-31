@@ -1,0 +1,1661 @@
+/* ---------------- 日历 / 任务 / 提醒（桌面端） ----------------
+ * 依赖 styles.css 里的主题变量；在 main.tsx 里最后引入，覆盖/补充基础样式。
+ * 颜色：日记=粉、日程=蓝、任务=绿、提醒=橙；深/浅色各一套。
+ */
+:root {
+  --cal-diary: #fb7299;
+  --cal-event: #00a1d6;
+  --cal-task: #34c759;
+  --cal-reminder: #ff9f0a;
+  /* v1.4 节日/节气与休/班角标 */
+  --cal-festival-statutory: #ff7a8a;
+  --cal-festival-traditional: #ffbd5a;
+  --cal-festival-solar: #5fe0b5;
+  --cal-festival-gregorian: #8cb8ff;
+  --cal-rest: #d92d54;
+}
+html[data-theme="light"] {
+  --cal-diary: #e85a8a;
+  --cal-event: #0086b3;
+  --cal-task: #1e9e5a;
+  --cal-reminder: #d97706;
+  --cal-festival-statutory: #c92a52;
+  --cal-festival-traditional: #9a5a00;
+  --cal-festival-solar: #0c7d63;
+  --cal-festival-gregorian: #2f5fc6;
+  --cal-rest: #d92d54;
+}
+
+/* 日历里的原生日期/时间控件：深色主题下让图标可见 */
+.cal-page input[type="date"],
+.cal-page input[type="time"],
+.cal-dialog input[type="date"],
+.cal-dialog input[type="time"],
+.cal-time-input {
+  color-scheme: dark;
+}
+html[data-theme="light"] .cal-page input[type="date"],
+html[data-theme="light"] .cal-page input[type="time"],
+html[data-theme="light"] .cal-dialog input[type="date"],
+html[data-theme="light"] .cal-dialog input[type="time"],
+html[data-theme="light"] .cal-time-input {
+  color-scheme: light;
+}
+
+/* ================= 左栏：月历 + 接下来 + 待办 ================= */
+.cal-side {
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  padding: 11px 9px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.cal-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 1px;
+}
+.cal-month-nav-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.cal-month-nav {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.cal-month-nav:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.cal-month-label {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  letter-spacing: 0.01em;
+}
+.cal-today-btn {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.cal-today-btn:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
+}
+
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
+}
+.cal-weekdays {
+  margin-top: 1px;
+}
+.cal-weekday {
+  text-align: center;
+  font-size: 10px;
+  color: var(--muted);
+  padding: 2px 0;
+  user-select: none;
+}
+.cal-cell {
+  position: relative;
+  height: 46px;
+  min-width: 0;
+  /* 给格子建立 inline-size 容器，节日标签用 cqw 跟着格宽缩放（3 字名不再截成「平…」） */
+  container-type: inline-size;
+  /* 覆盖浏览器默认 button 内边距，给三字节日名留出宽度 */
+  padding: 0 1px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.5px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--text-dim);
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.16s var(--ease-out);
+}
+.cal-cell:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.cal-cell-num {
+  font-size: 12px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+/* 有休/班角标时，日期数字让出右上角位置，避免压住角标 */
+.cal-cell.has-holiday .cal-cell-num {
+  padding-right: 10px;
+}
+.cal-cell-holiday {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 12px;
+  padding: 1px 2px;
+  border-radius: 4px;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: 0;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+.cal-cell-holiday.rest {
+  color: #fff;
+  background: var(--cal-rest);
+}
+.cal-cell-holiday.work {
+  color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+}
+/* 格子下方主标签：法定/传统 > 节气 > 公历。
+ * 2–3 字名按格子宽度自动缩放（容器查询 cqw），保证「平安夜 / 圣诞节 / 情人节」完整显示；
+ * 只有超过 3 字才省略，完整名称仍在格子的 title 里。 */
+.cal-cell-festival {
+  max-width: 100%;
+  padding: 0;
+  font-size: 8px;
+  font-size: clamp(6.3px, 31cqw, 9.5px);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.04em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
+.cal-cell-festival.is-long {
+  font-size: 9px;
+  text-overflow: ellipsis;
+}
+.cal-cell-festival.kind-statutory { color: var(--cal-festival-statutory); }
+.cal-cell-festival.kind-traditional { color: var(--cal-festival-traditional); }
+.cal-cell-festival.kind-solarTerm { color: var(--cal-festival-solar); }
+.cal-cell-festival.kind-gregorian { color: var(--cal-festival-gregorian); }
+.cal-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 4px;
+}
+.cal-dot {
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--muted);
+}
+.cal-dot.diary { background: var(--cal-diary); }
+.cal-dot.event { background: var(--cal-event); }
+.cal-dot.task { background: var(--cal-task); }
+.cal-dot.reminder { background: var(--cal-reminder); }
+.cal-cell.other {
+  color: var(--muted);
+  opacity: 0.52;
+}
+.cal-cell.other:hover {
+  opacity: 0.85;
+}
+.cal-cell.today {
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 650;
+}
+.cal-cell.selected,
+.cal-cell.selected:hover {
+  background: linear-gradient(135deg, var(--accent), #e8537f);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 650;
+  opacity: 1;
+  box-shadow: 0 4px 12px rgba(251, 114, 153, 0.3);
+}
+.cal-cell.selected .cal-dot {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9);
+}
+/* 选中格是粉底白字：主标签统一白色，休/班角标反白保证可读 */
+ .cal-cell.selected .cal-cell-festival {
+  color: rgba(255, 255, 255, 0.95);
+}
+ .cal-cell.selected .cal-cell-holiday.rest {
+  color: var(--cal-rest);
+  background: rgba(255, 255, 255, 0.95);
+}
+ .cal-cell.selected .cal-cell-holiday.work {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.38);
+}
+.cal-cell.selected.today {
+  border-color: rgba(255, 255, 255, 0.55);
+}
+.cal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px 9px;
+  padding: 2px 2px 0;
+  font-size: 10px;
+  color: var(--muted);
+}
+.cal-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.cal-side-retry {
+  font-size: 11.5px;
+  color: var(--danger);
+  padding: 6px 8px;
+  border: 1px dashed color-mix(in srgb, var(--danger) 45%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+  text-align: left;
+}
+
+.cal-side-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.cal-side-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.cal-side-title em {
+  font-style: normal;
+  font-weight: 400;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.cal-side-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.65;
+  padding: 3px 2px 4px;
+}
+.cal-up-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 264px;
+  overflow-y: auto;
+  padding-right: 2px;
+  margin-right: -2px;
+}
+.cal-up-row {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  border-radius: 9px;
+  transition: background 0.14s ease;
+}
+.cal-up-row:hover {
+  background: var(--surface-2);
+}
+.cal-up-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  padding: 5px 4px 5px 5px;
+  border-radius: 9px;
+  color: inherit;
+}
+.cal-kind-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--cal-event);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cal-event) 18%, transparent);
+}
+.cal-kind-dot.task { background: var(--cal-task); box-shadow: 0 0 0 2px color-mix(in srgb, var(--cal-task) 18%, transparent); }
+.cal-kind-dot.reminder { background: var(--cal-reminder); box-shadow: 0 0 0 2px color-mix(in srgb, var(--cal-reminder) 18%, transparent); }
+.cal-up-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cal-up-title {
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-up-row.overdue .cal-up-title {
+  color: var(--text-dim);
+}
+.cal-up-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.cal-up-missed {
+  font-style: normal;
+  font-weight: 600;
+  font-size: 9.5px;
+  color: var(--cal-reminder);
+  background: color-mix(in srgb, var(--cal-reminder) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cal-reminder) 32%, transparent);
+  border-radius: 999px;
+  padding: 0 5px;
+  line-height: 1.55;
+}
+.cal-up-edit {
+  width: 25px;
+  height: 25px;
+  flex: none;
+  color: var(--muted);
+  opacity: 0.65;
+}
+.cal-up-row:hover .cal-up-edit,
+.cal-up-edit:hover {
+  opacity: 1;
+  color: var(--text-dim);
+}
+.cal-todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cal-todo-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 4px;
+  border-radius: 9px;
+  transition: background 0.14s ease;
+}
+.cal-todo-row:hover {
+  background: var(--surface-2);
+}
+.cal-todo-title {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.5;
+  padding: 3px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-todo-row:hover .cal-todo-title {
+  color: var(--accent);
+}
+.cal-side-foot {
+  margin-top: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--line);
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.cal-side-foot svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--accent);
+  opacity: 0.8;
+}
+
+/* ================= 勾选圆点（当天卡片 + 待办共用） ================= */
+.cal-check {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  padding: 0;
+  border-radius: 6px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--bg-soft);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+.cal-check:hover {
+  border-color: var(--accent);
+}
+.cal-check.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.cal-check:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.cal-check.small {
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  font-size: 10px;
+}
+.cal-check-busy {
+  font-size: 10px;
+  line-height: 1;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* ================= 主区：日历页 ================= */
+.cal-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 22px 30px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+  max-width: 860px;
+  width: 100%;
+}
+.cal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.cal-head-badge {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: linear-gradient(140deg, color-mix(in srgb, var(--accent) 20%, var(--surface-2)), var(--surface-2));
+  border: 1px solid var(--line);
+}
+.cal-head-text {
+  min-width: 0;
+}
+.cal-head-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  font-size: 16.5px;
+  font-weight: 680;
+  color: var(--text);
+  line-height: 1.35;
+}
+.cal-head-week {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.cal-today-tag,
+.cal-future-tag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.cal-today-tag {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.cal-future-tag {
+  color: var(--cal-event);
+  background: color-mix(in srgb, var(--cal-event) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cal-event) 30%, transparent);
+}
+.cal-head-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 3px;
+  line-height: 1.55;
+}
+/* 选中日：当天全部节日/节气 + 休/班 */
+.cal-day-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 5px;
+  min-width: 0;
+}
+.cal-holiday-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+.cal-holiday-tag.rest {
+  color: #fff;
+  background: var(--cal-rest);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--cal-rest) 28%, transparent);
+}
+.cal-holiday-tag.work {
+  color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+}
+.cal-day-festival {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--festival-color, var(--text-dim));
+  background: color-mix(in srgb, var(--festival-color, var(--muted)) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--festival-color, var(--muted)) 32%, transparent);
+}
+.cal-day-festival.kind-statutory { --festival-color: var(--cal-festival-statutory); }
+.cal-day-festival.kind-traditional { --festival-color: var(--cal-festival-traditional); }
+.cal-day-festival.kind-solarTerm { --festival-color: var(--cal-festival-solar); }
+.cal-day-festival.kind-gregorian { --festival-color: var(--cal-festival-gregorian); }
+.cal-day-holiday-name {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.65;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.cal-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  /* 极窄窗口下允许整组按钮收缩换行，避免把标题区撑出横向滚动 */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.cal-head-actions .btn {
+  padding: 6px 11px;
+  font-size: 12px;
+  border-radius: 9px;
+}
+.cal-refresh-btn {
+  color: var(--text-dim);
+}
+.cal-refresh-btn:hover {
+  color: var(--text);
+}
+
+.cal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-width: 820px;
+  width: 100%;
+}
+.cal-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  padding: 0 1px;
+}
+.cal-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+}
+.cal-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+}
+.cal-section-sub {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.cal-loading {
+  padding: 22px 4px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+.cal-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 24px 16px 26px;
+  background: var(--surface);
+  border: 1px dashed var(--line-strong);
+  border-radius: 16px;
+  text-align: center;
+}
+.cal-empty-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+  color: var(--accent);
+  margin-bottom: 3px;
+}
+.cal-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.cal-empty-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.65;
+  max-width: 380px;
+}
+.cal-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 7px;
+}
+.cal-empty-actions .btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 9px;
+}
+
+/* ---- 当天安排卡片 ---- */
+.cal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cal-item {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 11px 11px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  transition: transform 0.2s var(--ease-out), border-color 0.18s ease, box-shadow 0.2s var(--ease-out), opacity 0.18s ease;
+}
+.cal-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--cal-event);
+  opacity: 0.8;
+}
+.cal-item.kind-event::before { background: var(--cal-event); }
+.cal-item.kind-task::before { background: var(--cal-task); }
+.cal-item.kind-reminder::before { background: var(--cal-reminder); }
+.cal-item:hover {
+  transform: translateY(-1px);
+  border-color: var(--line-strong);
+  box-shadow: 0 9px 24px rgba(0, 0, 0, 0.16);
+}
+html[data-theme="light"] .cal-item:hover {
+  box-shadow: 0 8px 22px rgba(24, 25, 28, 0.08);
+}
+.cal-item.missed {
+  border-color: color-mix(in srgb, var(--cal-reminder) 36%, var(--line));
+}
+.cal-item.done {
+  opacity: 0.62;
+}
+.cal-item.done:hover {
+  opacity: 0.78;
+}
+.cal-item.done .cal-item-title {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.cal-item > .cal-check {
+  margin-top: 1px;
+}
+.cal-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  border-radius: 8px;
+  outline: none;
+}
+.cal-item-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cal-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+.cal-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.65;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+.cal-kind.event {
+  color: var(--cal-event);
+  background: color-mix(in srgb, var(--cal-event) 13%, transparent);
+  border-color: color-mix(in srgb, var(--cal-event) 28%, transparent);
+}
+.cal-kind.task {
+  color: var(--cal-task);
+  background: color-mix(in srgb, var(--cal-task) 13%, transparent);
+  border-color: color-mix(in srgb, var(--cal-task) 28%, transparent);
+}
+.cal-kind.reminder {
+  color: var(--cal-reminder);
+  background: color-mix(in srgb, var(--cal-reminder) 13%, transparent);
+  border-color: color-mix(in srgb, var(--cal-reminder) 30%, transparent);
+}
+.cal-item-time {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 1px 6px;
+  line-height: 1.6;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.cal-item-title {
+  font-size: 13.8px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.cal-item-note-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+.cal-item-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cal-item-note.clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cal-note-toggle {
+  font-size: 11px;
+  color: var(--accent);
+  padding: 0;
+  line-height: 1.5;
+}
+.cal-note-toggle:hover {
+  opacity: 0.8;
+}
+.cal-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 1px;
+}
+.cal-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  line-height: 1.6;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.cal-badge.remind {
+  color: var(--cal-event);
+  background: color-mix(in srgb, var(--cal-event) 10%, transparent);
+  border-color: color-mix(in srgb, var(--cal-event) 24%, transparent);
+}
+.cal-badge.snooze {
+  color: var(--cal-reminder);
+  background: color-mix(in srgb, var(--cal-reminder) 11%, transparent);
+  border-color: color-mix(in srgb, var(--cal-reminder) 28%, transparent);
+}
+.cal-badge.missed {
+  color: #fff;
+  background: var(--cal-reminder);
+  border-color: transparent;
+  font-weight: 600;
+}
+.cal-badge.author {
+  color: var(--teal);
+  background: color-mix(in srgb, var(--teal) 10%, transparent);
+  border-color: color-mix(in srgb, var(--teal) 24%, transparent);
+}
+.cal-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  flex: none;
+  margin: -2px -5px 0 0;
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+.cal-item:hover .cal-item-actions,
+.cal-item:focus-within .cal-item-actions {
+  opacity: 1;
+}
+.cal-item-actions .icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+.cal-del-btn:hover {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+/* ---- 日记区 ---- */
+.cal-diary-section {
+  margin-top: 2px;
+}
+.cal-diary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cal-diary-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 22px 14px 24px;
+  color: var(--muted);
+  font-size: 12.5px;
+  background: var(--surface);
+  border: 1px dashed var(--line);
+  border-radius: 14px;
+  text-align: center;
+  width: 100%;
+}
+.cal-diary-empty svg {
+  color: var(--accent);
+  opacity: 0.75;
+  margin-bottom: 2px;
+}
+.diary-date-fixed {
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 600;
+}
+.diary-composer.disabled {
+  opacity: 0.8;
+}
+.diary-composer.disabled textarea {
+  background: var(--surface-2);
+  cursor: not-allowed;
+}
+.diary-mood:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.diary-composer-foot .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ================= 新建 / 编辑弹窗 ================= */
+.cal-dialog {
+  width: min(540px, 100%);
+  max-height: calc(100vh - 48px);
+}
+.cal-dialog .dialog-head {
+  gap: 8px;
+}
+.cal-dialog .dialog-body {
+  gap: 12px;
+}
+.cal-dialog-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cal-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+  align-items: start;
+}
+.cal-field-hint {
+  display: block;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.55;
+  margin-top: 1px;
+}
+.cal-check-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+.cal-check-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+.cal-check-row.disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+.cal-check-row em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.cal-scope-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.cal-scope-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.cal-scope-opts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.cal-scope-opt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-dim);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.cal-scope-opt:hover {
+  border-color: var(--line-strong);
+}
+.cal-scope-opt strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cal-scope-opt em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.cal-scope-opt.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.cal-form-tip {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.65;
+  padding: 7px 9px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+}
+.cal-form-error {
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.55;
+  padding: 7px 9px;
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  border-radius: 9px;
+}
+
+/* 删除重复项范围选择 */
+.cal-delete-dialog {
+  width: min(450px, 100%);
+}
+.cal-delete-text {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.cal-delete-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cal-delete-opt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.cal-delete-opt:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+.cal-delete-opt strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cal-delete-opt em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.cal-delete-opt.danger {
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--line));
+}
+.cal-delete-opt.danger:hover {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.cal-delete-opt.danger strong {
+  color: var(--danger);
+}
+
+/* ================= 全局提醒弹窗 ================= */
+.reminder-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(4, 8, 16, 0.56);
+  backdrop-filter: blur(7px);
+  animation: reminder-fade 0.18s ease both;
+}
+html[data-theme="light"] .reminder-backdrop {
+  background: rgba(24, 25, 28, 0.32);
+}
+.reminder-card {
+  width: min(580px, 100%);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 20px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5);
+  animation: reminder-in 0.26s var(--ease-spring) both;
+}
+html[data-theme="light"] .reminder-card {
+  box-shadow: 0 26px 70px rgba(24, 25, 28, 0.22);
+}
+.reminder-card.missed {
+  border-color: color-mix(in srgb, var(--cal-reminder) 48%, var(--line-strong));
+}
+.reminder-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.reminder-card.missed .reminder-head {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--cal-reminder) 13%, transparent), transparent);
+}
+.reminder-badge {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.reminder-card.missed .reminder-badge {
+  background: color-mix(in srgb, var(--cal-reminder) 18%, transparent);
+  color: var(--cal-reminder);
+}
+.reminder-head-text {
+  flex: 1;
+  min-width: 0;
+}
+.reminder-title {
+  font-size: 16px;
+  font-weight: 680;
+  color: var(--text);
+  line-height: 1.35;
+}
+.reminder-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.55;
+  margin-top: 3px;
+}
+.reminder-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  border-radius: 9px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line);
+}
+.reminder-close:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.reminder-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px;
+}
+.reminder-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+  padding: 10px 11px 10px 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  overflow: hidden;
+}
+.reminder-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--cal-event);
+}
+.reminder-item.kind-task::before { background: var(--cal-task); }
+.reminder-item.kind-reminder::before { background: var(--cal-reminder); }
+.reminder-item-main {
+  flex: 1 1 210px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.reminder-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+.reminder-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.reminder-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.reminder-item-note {
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.reminder-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: none;
+}
+.btn.small {
+  padding: 5px 10px;
+  font-size: 11.5px;
+  border-radius: 8px;
+}
+.reminder-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+.reminder-foot-hint {
+  flex: 1 1 160px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.reminder-foot .btn.primary {
+  padding: 7px 14px;
+}
+
+@keyframes reminder-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes reminder-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* ================= 设置 → 日历 tab ================= */
+.cal-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.cal-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.cal-radio:hover {
+  border-color: var(--line-strong);
+}
+.cal-radio-dot {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: transparent;
+  transition: border-color 0.14s ease;
+}
+.cal-radio.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.cal-radio.on .cal-radio-dot {
+  border-color: var(--accent);
+  background: radial-gradient(circle, var(--accent) 0 42%, transparent 46%);
+}
+.cal-radio-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cal-radio-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cal-radio-text em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.cal-time-input {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  color: var(--text);
+  outline: none;
+}
+.cal-time-input:focus {
+  border-color: var(--accent);
+}
+.cal-time-input:disabled {
+  opacity: 0.5;
+}
+/* 设置 → 日历：节日/节气祝福与节假日数据状态 */
+.holiday-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.holiday-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.holiday-panel-intro {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.holiday-panel-title {
+  font-size: 13px;
+  color: var(--text);
+}
+.holiday-panel-head .btn {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 9px;
+}
+.holiday-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.holiday-status-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.holiday-status-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+.holiday-status-label {
+  flex: none;
+  width: 54px;
+  color: var(--muted);
+}
+.holiday-status-value {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.holiday-year-chip,
+.holiday-source-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.75;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.holiday-year-chip {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.holiday-source-chip {
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.holiday-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.holiday-retry-btn {
+  padding: 1px 8px;
+  font-size: 11.5px;
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent);
+  border-radius: 7px;
+  background: transparent;
+}
+.holiday-retry-btn:hover {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+/* ================= 窄窗适配 ================= */
+@media (max-width: 1100px) {
+  .cal-page {
+    padding: 14px 14px 24px;
+  }
+  .cal-head-title {
+    font-size: 15px;
+  }
+}
+@media (max-width: 700px) {
+  .cal-form-grid,
+  .cal-scope-opts {
+    grid-template-columns: 1fr;
+  }
+  .cal-side {
+    padding: 9px 7px 12px;
+  }
+  .cal-cell {
+    height: 42px;
+  }
+  .cal-cell-festival {
+    font-size: clamp(6.3px, 31cqw, 8.5px);
+  }
+  .cal-cell-festival.is-long {
+    font-size: 8px;
+  }
+  .cal-cell.has-holiday .cal-cell-num {
+    padding-right: 8px;
+  }
+  .cal-cell-holiday {
+    top: 1px;
+    right: 1px;
+    min-width: 10px;
+    padding: 1px;
+    font-size: 7px;
+  }
+  .reminder-foot {
+    padding: 10px 14px 12px;
+  }
+  .reminder-head {
+    padding: 13px 14px 10px;
+  }
+  .reminder-list {
+    padding: 9px 10px;
+  }
+}
+
+/* 减少动效：只保留颜色变化 */
+html[data-reduced-motion="true"] .reminder-backdrop,
+html[data-reduced-motion="true"] .reminder-card {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .reminder-backdrop,
+  .reminder-card,
+  .cal-item,
+  .cal-cell {
+    animation: none;
+    transition: none;
+  }
+}

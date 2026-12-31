@@ -1,0 +1,98 @@
+import { execSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { build } from "esbuild";
+
+const repo = path.resolve(import.meta.dirname, "..", "..", "..");
+const appDir = path.join(repo, "apps", "desktop-ui");
+const hostDir = path.join(repo, "apps", "host-node");
+const outRoot = path.join(repo, "build");
+const outDir = path.join(outRoot, "WhaleChat-win32-x64");
+const electronDist = path.join(repo, "node_modules", "electron", "dist");
+const VERSION = JSON.parse(readFileSync(path.join(appDir, "package.json"), "utf8")).version;
+
+if (!existsSync(path.join(electronDist, "electron.exe"))) {
+  console.error("没有找到 Electron 运行时，先跑 npm install");
+  process.exit(1);
+}
+
+console.log("1/6 构建界面与主进程…");
+execSync("npm run build", { cwd: appDir, stdio: "inherit" });
+
+console.log("2/6 复制 Electron 运行时…");
+rmSync(outDir, { recursive: true, force: true });
+rmSync(path.join(outRoot, "resources"), { recursive: true, force: true });
+cpSync(electronDist, outDir, { recursive: true });
+renameSync(path.join(outDir, "electron.exe"), path.join(outDir, "WhaleChat.exe"));
+rmSync(path.join(outDir, "resources", "default_app.asar"), { force: true });
+
+console.log("3/6 打包 Node 主机服务…");
+const resources = path.join(outDir, "resources");
+cpSync(path.join(repo, "LICENSE"), path.join(resources, "LICENSE"));
+if (existsSync(path.join(repo, "THIRD_PARTY_NOTICES.md"))) cpSync(path.join(repo, "THIRD_PARTY_NOTICES.md"), path.join(resources, "THIRD_PARTY_NOTICES.md"));
+await build({
+  entryPoints: [path.join(hostDir, "src", "bin.ts")],
+  outfile: path.join(resources, "host.mjs"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  external: ["ws", "bufferutil", "utf-8-validate"],
+  logLevel: "warning",
+});
+// ws 是 CJS 包，动态 require 不能内联，跟着主机一起放
+cpSync(path.join(repo, "node_modules", "ws"), path.join(resources, "node_modules", "ws"), {
+  recursive: true,
+  filter: (source) => !/[\\/]test[\\/]/.test(source),
+});
+// 装扮资源：主机从 host.mjs 同级的 deco/ 读（resolveDecoDir 的第一候选）
+cpSync(path.join(hostDir, "assets", "deco"), path.join(resources, "deco"), { recursive: true });
+// 人格参考 / 节假日数据：主机从 host.mjs 同级 persona/ 与 calendar/ 找（v1.4）
+cpSync(path.join(hostDir, "assets", "persona"), path.join(resources, "persona"), { recursive: true });
+cpSync(path.join(hostDir, "assets", "calendar"), path.join(resources, "calendar"), { recursive: true });
+
+console.log("4/6 组装应用目录…");
+const appPayload = path.join(outDir, "resources", "app");
+mkdirSync(appPayload, { recursive: true });
+cpSync(path.join(appDir, "dist"), path.join(appPayload, "dist"), { recursive: true });
+cpSync(path.join(appDir, "dist-electron"), path.join(appPayload, "dist-electron"), { recursive: true });
+writeFileSync(
+  path.join(appPayload, "package.json"),
+  JSON.stringify(
+    {
+      name: "whalechat",
+      productName: "鲸聊 WhaleChat",
+      version: VERSION,
+      description: "端到端加密聊天 + DSH AI 对话",
+      license: "Apache-2.0",
+      main: "dist-electron/main.cjs",
+      author: "Alvin",
+    },
+    null,
+    2,
+  ),
+  "utf8",
+);
+cpSync(path.join(appDir, "assets", "tray.ico"), path.join(outDir, "resources", "tray.ico"));
+
+// DSH 插件（聊天只走它，安装器要把整个目录带进包里）
+const dshPluginSrc = path.join(repo, "plugins", "dsh-whale-chat-plugin");
+cpSync(dshPluginSrc, path.join(outDir, "resources", "plugins", "dsh-whale-chat-plugin"), {
+  recursive: true,
+  filter: (source) => !/[\\/]node_modules[\\/]/.test(source),
+});
+
+console.log("5/6 生成安装包…");
+const iscc =
+  process.env.WHALE_ISCC ||
+  path.join(process.env.LOCALAPPDATA ?? "", "Programs", "Inno Setup 6", "ISCC.exe");
+if (process.env.WHALE_SKIP_ISCC === "1") {
+  console.log("   跳过安装包（WHALE_SKIP_ISCC=1）");
+} else if (!existsSync(iscc)) {
+  console.log("   没找到 Inno Setup，跳过：", iscc);
+} else {
+  mkdirSync(path.join(repo, "dist"), { recursive: true });
+  execSync('"' + iscc + '" "' + path.join(repo, "installer", "whalechat-electron.iss") + '"', { stdio: "inherit" });
+}
+
+console.log("6/6 完成 →", outDir);

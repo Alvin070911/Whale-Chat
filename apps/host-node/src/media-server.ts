@@ -1,0 +1,381 @@
+import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { MessageStore, MediaRecord } from "./store.js";
+import {
+  PERSONA_REFERENCE_DOWNLOAD_NAME,
+  PersonaQuizError,
+  generatePersonaFromQuiz,
+  personaQuizMeta,
+  readPersonaReference,
+} from "./persona-quiz.js";
+
+export interface MediaOptions {
+  store: MessageStore;
+  mediaDir: string;
+  authorize: (request: IncomingMessage) => boolean;
+  /** 装扮资源目录：/deco/* 不需要鉴权（都是随安装包发的公开美术资源）。 */
+  decoDir?: string;
+  /** 表情包：给手机用的两个口子（手机够不着 127.0.0.1 的 API，只能走这里）。 */
+  listStickers?: () => { id: string; name: string; mediaId: string }[];
+  sendSticker?: (mediaId: string, name: string) => void | Promise<void>;
+  /** 人格：手机也要能读能改（同样够不着 47802）。 */
+  removeCustom?: (id: string) => boolean;
+  addSticker?: (name: string, mediaId: string) => unknown;
+  removeSticker?: (id: string) => void;
+  getPersona?: () => string;
+  setPersona?: (markdown: string) => void;
+  /** v1.4：翻译查询与手动翻译（手机经 47801 触发；结果另走 WS translation 帧）。 */
+  translations?: (chatId?: string) => unknown[];
+  translate?: (messageId: unknown, options?: { force?: boolean }) => unknown;
+  /** v1.4：翻译来源连接测试（DeepSeek API）；手机设置页经 47801 调用。 */
+  testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
+}
+
+/** Media IDs are the lowercase SHA-256 digest of uploaded bytes. */
+export function isValidMediaId(id: string): boolean {
+  return /^[a-f0-9]{64}$/.test(id);
+}
+
+/** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
+export class MediaHttpServer {
+  private server: Server | null = null;
+  private readonly options: MediaOptions;
+
+  constructor(options: MediaOptions) {
+    this.options = options;
+  }
+
+  port = 0;
+
+  async start(port: number): Promise<void> {
+    const server = createServer((request, response) => {
+      this.handle(request, response).catch((error) => {
+        if (response.destroyed || response.writableEnded) return;
+        try {
+          if (response.headersSent) {
+            response.destroy();
+            return;
+          }
+          const tooLarge = error instanceof RequestBodyTooLargeError;
+          const malformed = error instanceof SyntaxError;
+          const status = tooLarge ? 413 : malformed ? 400 : 500;
+          response.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : String(error));
+        } catch {
+          // 连接已断
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
+      server.listen(port, "0.0.0.0", () => {
+        const address = server.address();
+        if (address && typeof address === "object") this.port = address.port;
+        resolve();
+      });
+    });
+    this.server = server;
+  }
+
+  async stop(): Promise<void> {
+    const server = this.server;
+    this.server = null;
+    if (!server) return;
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // Abort slow uploads and abandoned keep-alive requests during shutdown.
+    server.closeAllConnections();
+    await closed;
+  }
+
+  async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
+    const id = createHash("sha256").update(bytes).digest("hex");
+    const file = path.join(this.options.mediaDir, id);
+    if (!existsSync(file)) writeFileSync(file, bytes);
+    const record: MediaRecord = { id, name, mime, size: bytes.length };
+    this.options.store.saveMedia(record);
+    return record;
+  }
+
+  /** 某个媒体 id 是否已经存过（校验用户上传的装饰）。 */
+  has(id: string): boolean {
+    if (!isValidMediaId(id)) return false;
+    return existsSync(path.join(this.options.mediaDir, id));
+  }
+
+  /** 手机侧的两个表情包接口：都走同一套 Bearer 鉴权。 */
+  private async handleStickerApi(
+    request: IncomingMessage,
+    response: ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    if (url.pathname === "/stickers" && request.method === "GET") {
+      const list = this.options.listStickers?.() ?? [];
+      const body = JSON.stringify({ stickers: list });
+      response.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+      });
+      response.end(body);
+      return true;
+    }
+    if (url.pathname === "/sticker" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      const text = body.toString("utf8");
+      const payload = (JSON.parse(text || "{}") ?? {}) as { mediaId?: string; name?: string };
+      if (payload.mediaId) await this.options.sendSticker?.(payload.mediaId, payload.name ?? "");
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end('{"ok":true}');
+      return true;
+    }
+    if (url.pathname === "/sticker-add" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { mediaId?: string; name?: string };
+      const made = this.options.addSticker?.(payload.name ?? "", payload.mediaId ?? "");
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ ok: !!made }));
+      return true;
+    }
+    if (url.pathname === "/sticker" && request.method === "DELETE") {
+      this.options.removeSticker?.(url.searchParams.get("id") ?? "");
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end('{"ok":true}');
+      return true;
+    }
+    if (url.pathname === "/deco-delete" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { id?: string };
+      const ok = this.options.removeCustom?.(payload.id ?? "") ?? false;
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ ok }));
+      return true;
+    }
+    if (url.pathname === "/persona" && request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ markdown: this.options.getPersona?.() ?? "" }));
+      return true;
+    }
+    if (url.pathname === "/persona" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { markdown?: string };
+      this.options.setPersona?.(typeof payload.markdown === "string" ? payload.markdown : "");
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end('{"ok":true}');
+      return true;
+    }
+    if (url.pathname === "/persona/quiz" && request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify(personaQuizMeta()));
+      return true;
+    }
+    if (url.pathname === "/persona/quiz" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      try {
+        const payload = JSON.parse(body.toString("utf8") || "{}");
+        const result = generatePersonaFromQuiz(payload);
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(result));
+      } catch (error) {
+        const status = error instanceof PersonaQuizError ? error.status : 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : "生成人格卡失败" }));
+      }
+      return true;
+    }
+    if (url.pathname === "/persona/template" && request.method === "GET") {
+      try {
+        const data = Buffer.from(readPersonaReference(), "utf8");
+        response.writeHead(200, {
+          "content-type": "text/markdown; charset=utf-8",
+          "content-disposition": 'attachment; filename="' + PERSONA_REFERENCE_DOWNLOAD_NAME + '"',
+          "content-length": String(data.byteLength),
+          "cache-control": "no-store",
+        });
+        response.end(data);
+      } catch {
+        response.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+        response.end('{"error":"人格参考模板还没生成"}');
+      }
+      return true;
+    }
+    if (url.pathname === "/translations" && request.method === "GET") {
+      const chatId = (url.searchParams.get("chatId") ?? "").trim();
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ translations: this.options.translations?.(chatId || undefined) ?? [] }));
+      return true;
+    }
+    if (url.pathname === "/translate/test" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      try {
+        const payload = JSON.parse(body.toString("utf8") || "{}") as {
+          apiKey?: unknown;
+          baseUrl?: unknown;
+          model?: unknown;
+        };
+        const result = await this.options.testTranslate?.({
+          apiKey: payload.apiKey,
+          baseUrl: payload.baseUrl,
+          model: payload.model,
+        });
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(result ?? { ok: false, error: "翻译测试服务未就绪" }));
+      } catch (error) {
+        const status = Number((error as { status?: number })?.status) || 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : "DeepSeek 连接测试失败" }));
+      }
+      return true;
+    }
+    if (url.pathname === "/translate" && request.method === "POST") {
+      const body = await readBody(request, 128 * 1024);
+      try {
+        const payload = JSON.parse(body.toString("utf8") || "{}") as { messageId?: unknown; force?: unknown };
+        const result = this.options.translate?.(payload.messageId, { force: payload.force === true });
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(result ?? { ok: false, error: "翻译服务未就绪" }));
+      } catch (error) {
+        const status = Number((error as { status?: number })?.status) || 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : "翻译失败" }));
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private serveDeco(name: string, response: ServerResponse): void {
+    const dir = this.options.decoDir;
+    if (!dir || !/^[A-Za-z0-9_.-]+$/.test(name) || name.includes("..")) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    const file = path.join(dir, name);
+    if (!existsSync(file) || !statSync(file).isFile()) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    const stat = statSync(file);
+    const ext = path.extname(name).toLowerCase();
+    const mime = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".json" ? "application/json; charset=utf-8" : "application/octet-stream";
+    response.writeHead(200, {
+      "content-type": mime,
+      "content-length": String(stat.size),
+      // 资源名带内容语义，可以放心长缓存
+      "cache-control": "public, max-age=31536000, immutable",
+      "access-control-allow-origin": "*",
+    });
+    const stream = createReadStream(file);
+    stream.on("error", () => response.destroy());
+    response.on("close", () => stream.destroy());
+    stream.pipe(response);
+  }
+
+  private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    if (url.pathname === "/ping") {
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end("whalechat-media");
+      return;
+    }
+    // 装扮资源公开可读，不校验 token —— 手机重连时也要能立刻拉到
+    if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/deco/")) {
+      this.serveDeco(url.pathname.slice("/deco/".length), response);
+      return;
+    }
+    if (
+      [
+        "/stickers",
+        "/sticker",
+        "/sticker-add",
+        "/persona",
+        "/persona/quiz",
+        "/persona/template",
+        "/translations",
+        "/translate",
+        "/translate/test",
+        "/deco-delete",
+      ].includes(url.pathname)
+    ) {
+      if (!this.options.authorize(request)) {
+        response.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+        response.end('{"error":"unauthorized"}');
+        return;
+      }
+      if (await this.handleStickerApi(request, response, url)) return;
+    }
+    if (!this.options.authorize(request)) {
+      response.writeHead(401);
+      response.end();
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/upload") {
+      const name = url.searchParams.get("name") ?? "file";
+      const mime = url.searchParams.get("mime") ?? "application/octet-stream";
+      const bytes = await readBody(request, 200 * 1024 * 1024);
+      const record = await this.saveMedia(bytes, name, mime);
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: record.id, size: record.size, name: record.name }));
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/media/")) {
+      const id = url.pathname.slice("/media/".length);
+      // Media IDs are content hashes, never arbitrary filesystem path segments.
+      if (!isValidMediaId(id)) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      const record = this.options.store.getMedia(id);
+      const file = path.join(this.options.mediaDir, id);
+      if (!record || !existsSync(file)) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      const stat = statSync(file);
+      response.writeHead(200, {
+        "content-type": record.mime,
+        "content-length": String(stat.size),
+        // HTTP 头只能是 ASCII，中文名走 RFC 5987 的 filename*
+        "content-disposition": contentDisposition(record.name),
+      });
+      const stream = createReadStream(file);
+      stream.on("error", () => response.destroy());
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  }
+}
+
+export function contentDisposition(name: string): string {
+  const ascii = name.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+  return 'inline; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(name);
+}
+
+export class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("请求体过大");
+    this.name = "RequestBodyTooLargeError";
+  }
+}
+
+export async function readBody(request: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of request) {
+    const buffer = chunk as Buffer;
+    total += buffer.length;
+    if (total > limit) throw new RequestBodyTooLargeError();
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
