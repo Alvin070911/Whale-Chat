@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -45,7 +45,7 @@ describe("MessageStore open and schema recovery", () => {
       // Recovery tooling must still be able to move the corrupt file aside and
       // create a fresh database at the original path after open() has failed.
       const corruptPath = path.join(dir, "host.corrupt");
-      rmSync(corruptPath, { force: true });
+      renameSync(dbPath, corruptPath);
       const fresh = new DatabaseSync(dbPath);
       try {
         fresh.exec("CREATE TABLE recovery_probe (id INTEGER PRIMARY KEY)");
