@@ -57,7 +57,7 @@ Limitations:
 
 ## Latest CI evidence (2026-12-31)
 
-- Latest Codex head: `a5e9187cd2520f28a38fb7e2f41e4ce359b2f5444217112ce4036186a061d5df`.
+- Latest code revision covered by the complete CI run: `a5e9187cd2520f28a38fb7e2f41e4ce359b2f5444217112ce4036186a061d5df`; subsequent commits only updated audit documentation.
 - [Actions run 52977508180](https://github.com/Alvin070911/Whale-Chat/actions/runs/52977508180): both `verify` and `android` jobs completed successfully.
 - Verify includes npm ci, protocol/Host builds, workspace tests, DSH plugin tests, desktop UI build, CSS checks, and npm audit; audit reported `found 0 vulnerabilities`.
 - Android unit tests/build and emulator instrumentation completed successfully; diagnostics artifact was uploaded.
