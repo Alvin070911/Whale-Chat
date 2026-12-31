@@ -12,11 +12,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import javax.crypto.spec.SecretKeySpec
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class AppPrefsRecoveryTest {
     private val context: Application = RuntimeEnvironment.getApplication()
+    private val testKey = SecretKeySpec(ByteArray(32) { (it + 1).toByte() }, "AES")
+    private fun prefs() = AppPrefs(context, testKey)
 
     @Before
     fun clearPreferences() {
@@ -25,31 +28,31 @@ class AppPrefsRecoveryTest {
 
     @Test
     fun sessionKeyMustDecodeToExactly64BytesAndCorruptValueIsRemoved() {
-        val prefs = AppPrefs(context)
+        val prefs = prefs()
         prefs.deviceId = "device"
         prefs.hostPublicKey = "host-key"
         prefs.host = "127.0.0.1"
         prefs.masterKey = "not-base64!"
 
         assertNull(prefs.master())
-        assertNull(AppPrefs(context).masterKey)
+        assertNull(prefs().masterKey)
     }
 
     @Test
     fun validSessionKeySurvivesNewPrefsInstance() {
         val expected = ByteArray(64) { (it * 3).toByte() }
-        AppPrefs(context).saveMaster(expected)
-        assertArrayEquals(expected, AppPrefs(context).master())
+        prefs().saveMaster(expected)
+        assertArrayEquals(expected, prefs().master())
     }
 
     @Test
     fun invalidPrivateIdentityIsRegeneratedAndPersisted() {
         val raw = context.getSharedPreferences("whalechat", 0)
         raw.edit().putString("identity", "invalid-key").commit()
-        val prefs = AppPrefs(context)
+        val prefs = prefs()
 
         val first = prefs.privateKey()
-        val second = AppPrefs(context).privateKey()
+        val second = prefs().privateKey()
 
         assertEquals(32, first.size)
         assertArrayEquals(first, second)
@@ -60,15 +63,15 @@ class AppPrefsRecoveryTest {
 
     @Test
     fun clearingPairingRemovesAllAuthenticationMaterialDurably() {
-        val prefs = AppPrefs(context)
+        val prefs = prefs()
         prefs.deviceId = "device"
         prefs.hostPublicKey = "host"
         prefs.host = "127.0.0.1"
         prefs.saveMaster(ByteArray(64) { 7 })
         assertTrue(prefs.paired)
 
-        AppPrefs(context).clearPairing()
-        val reopened = AppPrefs(context)
+        prefs().clearPairing()
+        val reopened = prefs()
         assertTrue(!reopened.paired)
         assertNull(reopened.deviceId)
         assertNull(reopened.hostPublicKey)
