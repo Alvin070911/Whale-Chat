@@ -130,6 +130,17 @@ import { loadIdentity } from "./identity.js";
 import { MediaHttpServer, detectMediaMime, sanitizeMediaName } from "./media-server.js";
 import { LocalApiServer } from "./api-server.js";
 
+export function matchesMediaToken(candidate: string, tokens: ReadonlySet<string>): boolean {
+  const supplied = Buffer.from(candidate, "utf8");
+  let matched = false;
+  // Always compare every active device token; do not leak which device matched.
+  for (const token of tokens) {
+    const expected = Buffer.from(token, "utf8");
+    if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) matched = true;
+  }
+  return matched;
+}
+
 export type HostState = "stopped" | "starting" | "running" | "failed";
 
 namespace HostServiceDefaultPorts {
@@ -3071,8 +3082,7 @@ export class HostService extends EventEmitter {
       this.noteMediaReject("没有带 token");
       return false;
     }
-    if (this.mediaTokens.has(candidate)) return true;
-    if (this.mediaToken === candidate) return true;
+    if (matchesMediaToken(candidate, this.mediaTokens)) return true;
     this.noteMediaReject("token 不属于任何已配对设备");
     return false;
   }
