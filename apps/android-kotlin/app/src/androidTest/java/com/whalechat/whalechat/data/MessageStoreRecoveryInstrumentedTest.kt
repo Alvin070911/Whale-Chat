@@ -1,6 +1,7 @@
 package com.whalechat.whalechat.data
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.protocol.ChatMessage
@@ -100,6 +101,49 @@ class MessageStoreRecoveryInstrumentedTest {
             assertTrue(reopened.recent(10).isEmpty())
         } finally {
             reopened.close()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun independentSqliteConnectionsWaitForWriterTransactionAndCommit() {
+        context.deleteDatabase("whalechat.db")
+        val store = MessageStore(context)
+        store.writableDatabase
+        val path = context.getDatabasePath("whalechat.db").path
+        val blocker = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE)
+        val contender = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE)
+        val executor = Executors.newSingleThreadExecutor()
+        val started = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        try {
+            blocker.beginTransaction()
+            executor.execute {
+                try {
+                    started.countDown()
+                    contender.execSQL("UPDATE app_meta SET value = value + 1 WHERE key = 'message_seq'")
+                } catch (error: Throwable) {
+                    errors.add(error)
+                } finally {
+                    done.countDown()
+                }
+            }
+            assertTrue("competing SQLite connection did not start", started.await(5, TimeUnit.SECONDS))
+            Thread.sleep(400)
+            assertEquals("second writer should wait for the first transaction", 1L, done.count)
+            blocker.setTransactionSuccessful()
+            blocker.endTransaction()
+            assertTrue("second connection did not commit after lock release", done.await(10, TimeUnit.SECONDS))
+            errors.peek()?.let { throw AssertionError("independent SQLite connection failed", it) }
+            assertEquals(1L, store.maxSeq())
+        } finally {
+            if (blocker.inTransaction()) blocker.endTransaction()
+            executor.shutdownNow()
+            executor.awaitTermination(10, TimeUnit.SECONDS)
+            contender.close()
+            blocker.close()
+            store.close()
             context.deleteDatabase("whalechat.db")
         }
     }
