@@ -10,7 +10,6 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.util.Log
-import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.protocol.ChatMessage
@@ -48,12 +47,6 @@ class OsProcessRecoveryInstrumentedTest {
         }
     }
 
-    private fun recentRecoveryLogs(): String = runCatching {
-        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
-            .executeShellCommand("logcat -d -v threadtime -t 400 -s ActivityManager AndroidRuntime WhaleRecovery")
-        ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText().takeLast(8_000) }
-    }.getOrElse { "unable to read logcat: " + (it.message ?: it.javaClass.simpleName) }
-
     private fun bindProbe(): Pair<LinkedBlockingQueue<Messenger>, ServiceConnection> {
         val component = ComponentName(context, RecoveryProbeService::class.java)
         // Ensure the debug manifest actually registered the service in the target APK.
@@ -82,7 +75,7 @@ class OsProcessRecoveryInstrumentedTest {
         assertTrue(context.bindService(intent, connection, Context.BIND_AUTO_CREATE))
         assertTrue(
             "recovery probe service did not bind (" + (bindingFailure.get() ?: "no callback") + "); package=" + context.packageName +
-                "; process=" + Process.myPid() + "; recovery logs:\\n" + recentRecoveryLogs(),
+                "; process=" + Process.myPid() + "; see CI android-instrumentation-logcat artifact",
             connected.await(30, TimeUnit.SECONDS),
         )
         assertTrue("recovery probe returned no binder: " + bindingFailure.get(), remotes.peek() != null)
@@ -124,7 +117,7 @@ class OsProcessRecoveryInstrumentedTest {
             // This avoids racing an immediate unbind against ActivityManager death handling.
             val restartedRemote = remotes.poll(30, TimeUnit.SECONDS)
             assertNotNull(
-                "Android did not restart the bound recovery service after Process.killProcess; logs:\\n" + recentRecoveryLogs(),
+                "Android did not restart the bound recovery service after Process.killProcess; see CI android-instrumentation-logcat artifact",
                 restartedRemote,
             )
             val restored = request(requireNotNull(restartedRemote), RecoveryProbeService.VERIFY_RECOVERY)
