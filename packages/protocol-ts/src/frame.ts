@@ -140,7 +140,7 @@ export interface FrameBase { frameId?: string }
 
 export interface HelloFrame extends FrameBase {
   type: "hello"; deviceId: string; deviceName: string; platform: string;
-  appVersion: string; since: number; clientNonce?: string;
+  appVersion: string; since: number; clientNonce?: string; proof?: string;
   deletionGeneration?: string; deletionCursor?: number; fullSyncPending?: boolean;
 }
 export interface WelcomeFrame extends FrameBase {
@@ -256,6 +256,7 @@ function bodyToJson(frame: WireFrame): Json {
         deviceId: frame.deviceId, deviceName: frame.deviceName, platform: frame.platform,
         appVersion: frame.appVersion, since: frame.since,
         ...(frame.clientNonce !== undefined ? { clientNonce: frame.clientNonce } : {}),
+        ...(frame.proof !== undefined ? { proof: frame.proof } : {}),
         ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
         ...(frame.deletionCursor !== undefined ? { deletionCursor: frame.deletionCursor } : {}),
         ...(frame.fullSyncPending !== undefined ? { fullSyncPending: frame.fullSyncPending } : {}),
@@ -365,6 +366,7 @@ export function frameFromJson(json: Json): WireFrame {
         appVersion: optString(body, "appVersion") ?? "",
         since: optInt(body, "since") ?? 0,
         clientNonce: reqNonEmptyString(body, "clientNonce"),
+        proof: reqNonEmptyString(body, "proof"),
         deletionGeneration: optString(body, "deletionGeneration"),
         deletionCursor: optInt(body, "deletionCursor"),
         fullSyncPending: optBool(body, "fullSyncPending"),
