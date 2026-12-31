@@ -53,7 +53,12 @@ class AppPrefsRecoveryTest {
 
         assertEquals(32, first.size)
         assertArrayEquals(first, second)
-        assertArrayEquals(first, Base64.decode(raw.getString("identity", null)!!))
+        assertNull(raw.getString("identity", null))
+        assertTrue(!raw.getString("identity.enc", null).isNullOrBlank())
+        assertArrayEquals(first, Base64.decode(AppPrefs(context).let {
+            // Read through the encrypted preference API; raw SharedPreferences must not expose the key.
+            Base64.encode(it.privateKey())
+        }))
     }
 
     @Test
