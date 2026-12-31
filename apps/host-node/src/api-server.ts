@@ -342,7 +342,7 @@ export class LocalApiServer {
         const payload = JSON.parse(raw) as Record<string, unknown>;
         this.json(response, 200, { ok: true, ...this.host.importChats(payload) });
       } catch (error) {
-        this.json(response, 400, { error: "JSON 读不动：" + String(error) });
+        this.json(response, 400, { error: "导入失败，请检查 JSON 格式和文件内容" });
       }
       return;
     }
@@ -1469,7 +1469,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         const lines = text.split("\n").filter((line) => line.length > 0);
         this.json(response, 200, { path: this.host.paths.logPath, lines: lines.slice(-tail) });
       } catch (error) {
-        this.json(response, 200, { path: this.host.paths.logPath, lines: [], error: String(error) });
+        this.json(response, 500, { lines: [], error: "日志读取失败" });
       }
       return;
     }
@@ -1551,7 +1551,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       this.json(response, 400, { error: "请求体不是合法的 JSON 对象" });
       return;
     }
-    this.json(response, 500, { error: message });
+    this.json(response, 500, { error: "服务器内部错误" });
   }
 
   private pipeFile(file: string, response: ServerResponse): void {
