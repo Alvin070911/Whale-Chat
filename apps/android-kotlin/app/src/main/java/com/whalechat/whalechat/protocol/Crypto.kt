@@ -150,6 +150,42 @@ object Crypto {
         return out
     }
 
+    private const val SESSION_WRAP_INFO = "whalechat/session-wrap/v2"
+    private const val MEDIA_TOKEN_INFO = "whalechat/media/v1"
+
+    /** A distinct credential for the HTTP media API; never expose the WS master key as Bearer. */
+    fun deriveMediaToken(masterKey: ByteArray): ByteArray {
+        if (masterKey.size != 64) throw ProtocolException("会话密钥应为 64 字节")
+        return hkdfSha256(masterKey, ByteArray(0), MEDIA_TOKEN_INFO.toByteArray(Charsets.UTF_8), 32)
+    }
+
+    /**
+     * Unwrap the fresh per-connection channel key. The client nonce is authenticated
+     * as GCM AAD so a captured response cannot be replayed into a later connection.
+     */
+    fun unwrapSessionSecret(
+        masterKey: ByteArray,
+        clientNonce: ByteArray,
+        nonce: ByteArray,
+        ciphertext: ByteArray,
+        tag: ByteArray,
+    ): ByteArray {
+        if (masterKey.size != 64 || clientNonce.size != 32 || nonce.size != 12 ||
+            ciphertext.size != 64 || tag.size != 16
+        ) throw ProtocolException("会话握手参数长度无效")
+        val wrappingKey = hkdfSha256(
+            masterKey, ByteArray(0), SESSION_WRAP_INFO.toByteArray(Charsets.UTF_8), 32,
+        )
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrappingKey, "AES"), GCMParameterSpec(128, nonce))
+            cipher.updateAAD(clientNonce)
+            cipher.doFinal(ciphertext + tag)
+        } catch (_: Exception) {
+            throw ProtocolException("会话握手验证失败")
+        }
+    }
+
     // ---------------- AES-256-GCM ----------------
 
     fun gcmEncrypt(key: ByteArray, nonce: ByteArray, plaintext: ByteArray): Pair<ByteArray, ByteArray> {
