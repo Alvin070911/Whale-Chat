@@ -1,5 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { WhaleIdentity, SecureChannel, deriveSessionSecret } from "../src/index.js";
+import {
+  WhaleIdentity, SecureChannel, deriveSessionSecret, deriveMediaToken,
+  wrapSessionSecret, unwrapSessionSecret,
+} from "../src/index.js";
 import { VECTOR } from "./vectors.js";
 
 const b64 = (value: string) => new Uint8Array(Buffer.from(value, "base64"));
@@ -59,5 +63,34 @@ describe("安全通道（与 Dart 端字节兼容）", () => {
     const phoneSide = SecureChannel.forClient(master);
     const reply = phoneSide.seal({ v: 1, type: "pong", body: {} });
     expect(hostSide.open(reply)).toEqual({ v: 1, type: "pong", body: {} });
+  });
+
+  it("每次连接使用新随机会话密钥，旧握手不能跨连接重放", () => {
+    const master = Buffer.from(VECTOR.master, "base64");
+    const clientNonceA = randomBytes(32);
+    const clientNonceB = randomBytes(32);
+    const sessionA = randomBytes(64);
+    const sessionB = randomBytes(64);
+    const wrappedA = wrapSessionSecret(master, sessionA, clientNonceA);
+    const wrappedB = wrapSessionSecret(master, sessionB, clientNonceB);
+
+    expect(unwrapSessionSecret(master, clientNonceA, wrappedA)).toEqual(sessionA);
+    expect(unwrapSessionSecret(master, clientNonceB, wrappedB)).toEqual(sessionB);
+    expect(wrappedA.nonce).not.toBe(wrappedB.nonce);
+    expect(() => unwrapSessionSecret(master, clientNonceB, wrappedA)).toThrow();
+    expect(() => unwrapSessionSecret(master, clientNonceA, {
+      ...wrappedA,
+      ciphertext: Buffer.from(randomBytes(64)).toString("base64"),
+    })).toThrow();
+  });
+
+  it("媒体 Bearer Token 与长期共享密钥分离且具有独立用途", () => {
+    const master = Buffer.from(VECTOR.master, "base64");
+    const token = deriveMediaToken(master);
+    expect(token).toHaveLength(32);
+    expect(token).not.toEqual(master);
+    expect(token).not.toEqual(master.subarray(0, 32));
+    expect(token).not.toEqual(master.subarray(32, 64));
+    expect(deriveMediaToken(master)).toEqual(token);
   });
 });
