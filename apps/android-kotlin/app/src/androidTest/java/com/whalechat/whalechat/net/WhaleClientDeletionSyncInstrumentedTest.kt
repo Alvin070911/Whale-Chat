@@ -255,6 +255,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         // and cancels the automatic retry; the second hello belongs to the later connect().
         val helloCount = CountDownLatch(1)
         val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        val master = ByteArray(64) { (it + 1).toByte() }
         val prefs = AppPrefs(context)
         prefs.clearPairing()
         val store = MessageStore(context)
@@ -282,7 +283,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.port = server.port
             prefs.deviceId = "reconnect-device"
             prefs.hostPublicKey = "pinned-test-host-key"
-            prefs.masterKey = null
+            prefs.saveMaster(master)
 
             client.connect()
             client.connect()
@@ -311,6 +312,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         context.deleteDatabase("whalechat.db")
         val server = MockWebServer()
         val hello = CountDownLatch(1)
+        val master = ByteArray(64) { (it + 1).toByte() }
         val prefs = AppPrefs(context)
         prefs.clearPairing()
         val store = MessageStore(context)
@@ -335,7 +337,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.port = server.port
             prefs.deviceId = "dispose-device"
             prefs.hostPublicKey = "pinned-test-host-key"
-            prefs.masterKey = null
+            prefs.saveMaster(master)
 
             client.connect()
             assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
