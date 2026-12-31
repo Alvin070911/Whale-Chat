@@ -1,60 +1,76 @@
 # Android key-material and media-transport review
 
-Review target: PR #7, branch `Codex`. This document records source-backed findings and the remediation added in the current review. CI evidence is linked to the exact commit/run; anything still running is not treated as passed.
+Review target: PR #7, branch `Codex`. This document records source-backed findings, implemented controls, current CI evidence, and release blockers. An implementation is not called verified until its corresponding test has passed.
 
-## Confirmed findings
+## Confirmed finding: P0 media HTTP is unencrypted on the LAN
 
-### P0 — Media HTTP is exposed on the LAN without transport encryption
+- `apps/host-node/src/media-server.ts` uses plain `node:http` and binds to `0.0.0.0`.
+- Android builds media API and playback URLs using `http://<host>:<mediaPort>/...`.
+- The Android main manifest allows cleartext traffic.
+- Media APIs accept per-device Bearer credentials; video playback can also pass the same long-lived media token in a URL query parameter.
 
-- `apps/host-node/src/media-server.ts` creates a plain `node:http` server and binds it to `0.0.0.0`.
-- `HostService` starts the media listener on the configured media port (normally the host port + 1); Android constructs `http://<host>:<mediaPort>/...` URLs.
-- Android's main manifest explicitly sets `android:usesCleartextTraffic="true"`.
-- The media API accepts a long-lived per-device Bearer credential. The video playback path also supports the same credential in a URL query parameter.
+Impact: a same-network attacker able to observe or modify traffic can capture/replay media credentials and read or tamper with media responses. WebSocket message-frame encryption does not protect this separate HTTP channel.
 
-Impact: an attacker able to observe or modify traffic on the same network can capture/replay media credentials and read or tamper with media responses. E2E encryption of WebSocket message frames does not protect this separate HTTP channel.
+### Existing compensating controls (not a TLS substitute)
 
-Required remediation before release:
-1. Introduce authenticated TLS for the media listener and define certificate provisioning, rotation, expiry, and recovery.
-2. Pin/trust the host certificate or public key on Android and desktop; reject hostname/certificate mismatch and downgrade to HTTP.
-3. Remove long-lived credentials from URL query strings. If media playback cannot send headers, use short-lived, media-ID/path-bound signed URLs with strict expiry and replay limits.
-4. Add integration tests for valid trust, wrong certificate, expired/rotated certificate, HTTP downgrade rejection, and unauthorized media access.
-5. Only then remove broad cleartext allowance and add an explicit development-only exception if needed.
+- Media tokens are derived using a distinct HKDF info value from the long-lived WebSocket/session secret.
+- Query-token authorization is limited to GET requests for a single content-addressed `/media/:sha256` resource.
+- Query tokens cannot authorize uploads, sticker endpoints, or other state-changing/control endpoints.
+- Device unpairing immediately revokes both Bearer and query media credentials.
+- Media content type, media ID, filename, response headers, and cache policy are hardened.
 
-Do not change only the URL scheme to HTTPS: the server, certificate lifecycle, and both client trust implementations must ship together.
+Regression coverage: `apps/host-node/test/host.test.ts`, `media-server.test.ts`, and `v14-api.test.ts`.
 
-### P1 — Android long-term identity and session key were plaintext in SharedPreferences
+These controls reduce credential scope and post-revocation exposure, but **do not protect credentials or media in transit**.
 
-Source review found that `AppPrefs` previously wrote the X25519 private identity and 64-byte paired master/session key directly to the `whalechat` SharedPreferences file. `allowBackup="false"` reduces backup exposure but does not encrypt these values at rest.
+### Required remediation before release
 
-### Remediation committed to Codex
+1. Implement host certificate provisioning, secure persistence, expiry, rotation, and recovery.
+2. Transfer a certificate/public-key fingerprint through an authenticated pairing flow; pin/verify it on Android and desktop clients.
+3. Move every media API and media playback path to TLS and reject HTTP downgrade.
+4. Replace long-lived query credentials with short-lived media-ID/method-bound playback grants with expiry and replay protection, or use player support for Authorization headers.
+5. Test valid trust, wrong certificate, expiry, rotation, downgrade rejection, authorization, and revocation.
+6. Only after client/server migration is complete, remove broad Android cleartext allowance.
 
-- `AppPrefs` now encrypts the `identity` and `masterKey` values with AES-256-GCM.
-- The wrapping key is generated and retained by Android Keystore; it is not stored in SharedPreferences.
-- Each value uses a distinct AAD label (`whalechat/prefs/<name>/v1`) and a fresh randomized GCM IV.
-- Existing installations migrate legacy plaintext values on first read and remove the plaintext entry only after the encrypted value is durably committed.
-- If ciphertext cannot be authenticated or the Keystore key is unavailable/invalidated, pairing material is cleared and the device identity is regenerated rather than silently retaining an unusable old pairing.
-- Clearing pairing removes the encrypted session key while preserving the device identity.
+Do not change only the URL scheme to HTTPS. The server, trust bootstrap, certificate lifecycle, and both clients must be migrated together.
 
-Regression coverage added in `AppPrefsKeyMaterialInstrumentedTest`:
-- ciphertext-only persistence and reopen/decrypt stability;
-- migration of legacy plaintext identity and session key;
-- pairing clear removes the encrypted session key but retains the device identity.
+## Android Keystore key-material remediation
 
-Limitations: this uses Android Keystore but does not yet require biometric/device-credential authentication, and the code does not assert that the generated key is hardware-backed. Device compromise/root access and memory extraction while the app is running remain outside this at-rest control. CI instrumentation must pass before this remediation is marked verified.
+Previously, the X25519 identity private key and paired 64-byte master/session secret were stored as plaintext SharedPreferences values.
 
-## Current release blockers not closed by this change
+The current Codex implementation:
+- encrypts identity and session material with AES-256-GCM;
+- keeps the wrapping key in Android Keystore, not SharedPreferences;
+- uses distinct AAD labels and randomized GCM IVs;
+- migrates legacy plaintext values and removes them after encrypted persistence;
+- clears pairing material if ciphertext authentication or Keystore key recovery fails;
+- preserves the device identity when pairing is explicitly cleared, while deleting the session secret.
+
+Regression coverage:
+- `AppPrefsKeyMaterialInstrumentedTest`: ciphertext-only persistence, reopen/decrypt, legacy migration, and clear-pairing behavior.
+- `AppPrefsRecoveryTest`: corrupt session value recovery, invalid identity regeneration, and durable pairing cleanup.
+
+Limitations:
+- biometric/device-credential authentication is not required;
+- hardware-backed status is not asserted;
+- rooted/compromised devices and in-memory extraction while the process is active are outside this at-rest control.
+
+## Latest CI evidence (2026-12-31)
+
+- Latest Codex head: `a5e9187cd2520f28a38fb7e2f41e4ce359b2f5444217112ce4036186a061d5df`.
+- [Actions run 52977508180](https://github.com/Alvin070911/Whale-Chat/actions/runs/52977508180): both `verify` and `android` jobs completed successfully.
+- Verify includes npm ci, protocol/Host builds, workspace tests, DSH plugin tests, desktop UI build, CSS checks, and npm audit; audit reported `found 0 vulnerabilities`.
+- Android unit tests/build and emulator instrumentation completed successfully; diagnostics artifact was uploaded.
+- This is Android Emulator evidence only, not a physical-device/OEM/Doze/network-switch certification.
+
+## Remaining release blockers
 
 | Area | State |
 | --- | --- |
-| Android Keystore wrapping for identity/session key | Implemented on Codex; instrumentation/CI pending |
-| Media HTTP TLS and certificate pinning | Not implemented; P0 release blocker |
-| Long-lived query-string media credential | Still supported; replace with short-lived path-bound authorization |
-| npm audit | Latest verified audit reported 6 findings: 3 Critical and 3 Moderate, including `tinypool`, `@vitest/mocker`, `vite`, and `esbuild`; toolchain upgrade still pending |
-| Real-device network/Doze/OEM behavior | Not verified by emulator-only CI |
+| Android Keystore wrapping | Implemented; current Android CI passed |
+| Media HTTP TLS and client pinning | Not implemented; P0 release blocker |
+| Long-lived query media token | Restricted to read-only single-media GET, but still present; replace before release |
+| Physical Android network/Doze/OEM behavior | Not verified; requires real devices |
 | PR merge | PR #7 remains open; no automatic merge |
 
-## Evidence
-
-- Dependency remediation was subsequently completed and verified on an earlier Codex commit: [Actions run 52975042288](https://github.com/Alvin070911/Whale-Chat/actions/runs/52975042288) completed both `verify` and `android` successfully; the audit step explicitly reported `found 0 vulnerabilities`. This supersedes the older six-finding result in run 52973909492 for that earlier dependency tree.
-- The Keystore implementation and its new instrumentation tests were committed after run 52975042288. Runs for the newer commits were cancelled by later pushes; the latest Codex head must complete a fresh Android CI run before this change is marked verified.
-- The zero-vulnerability result is evidence for the dependency-lock state tested by run 52975042288, not a substitute for re-running CI on the current head.
+PR #7 remains open. All code changes must stay on `Codex`; do not modify `main` or auto-merge.
