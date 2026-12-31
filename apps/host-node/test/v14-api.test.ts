@@ -108,6 +108,17 @@ function simpleAnswers(meta: any): Record<string, { selected: string[] }> {
   return out;
 }
 
+describe("API token validation", () => {
+  it("rejects missing, duplicate, wrong-length and incorrect tokens", async () => {
+    const { host } = await boot();
+    expect(host.checkToken({})).toBe(false);
+    expect(host.checkToken({ "x-whale-token": [host.apiToken, "attacker"] })).toBe(false);
+    expect(host.checkToken({ "x-whale-token": host.apiToken.slice(1) })).toBe(false);
+    expect(host.checkToken({ "x-whale-token": host.apiToken + "x" })).toBe(false);
+    expect(host.checkToken({ "x-whale-token": host.apiToken })).toBe(true);
+  });
+});
+
 describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
   it("POST/PATCH /conversations 新字段往返，空串清空，非法值归一化", async () => {
     const { call } = await boot();
