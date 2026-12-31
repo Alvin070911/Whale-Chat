@@ -59,6 +59,7 @@ object Wire {
         platform: String,
         appVersion: String,
         since: Long,
+        clientNonceBase64: String,
         deletionGeneration: String? = null,
         deletionCursor: Long = 0L,
         fullSyncPending: Boolean = false,
@@ -71,6 +72,7 @@ object Wire {
                 put("platform", JsonPrimitive(platform))
                 put("appVersion", JsonPrimitive(appVersion))
                 put("since", JsonPrimitive(since))
+                put("clientNonce", JsonPrimitive(clientNonceBase64))
                 if (deletionGeneration != null) put("deletionGeneration", JsonPrimitive(deletionGeneration))
                 put("deletionCursor", JsonPrimitive(deletionCursor))
                 if (fullSyncPending) put("fullSyncPending", JsonPrimitive(true))
@@ -81,7 +83,8 @@ object Wire {
         token: String,
         deviceName: String,
         publicKeyBase64: String,
-        appVersion: String = "0.4.0",
+        clientNonceBase64: String,
+        appVersion: String = "0.5.0",
     ): String =
         frame(
             "pair.request",
@@ -90,6 +93,7 @@ object Wire {
                 put("deviceName", JsonPrimitive(deviceName))
                 put("devicePublicKey", JsonPrimitive(publicKeyBase64))
                 put("appVersion", JsonPrimitive(appVersion))
+                put("clientNonce", JsonPrimitive(clientNonceBase64))
             },
         ).toString()
 
