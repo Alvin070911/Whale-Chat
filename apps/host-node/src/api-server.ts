@@ -4,7 +4,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { MessagePayload, WhaleMessage, messageToJson } from "@whale/protocol";
 import { HostService, TranslationError, conversationFieldsFrom } from "./host.js";
 import { CalendarError } from "./calendar.js";
-import { readBody } from "./media-server.js";
+import { contentDisposition, isValidMediaId, readBody, readMediaMime } from "./media-server.js";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
   PersonaQuizError,
@@ -708,6 +708,10 @@ export class LocalApiServer {
 
 if (request.method === "GET" && route.startsWith("/media/")) {
       const id = route.slice("/media/".length);
+      if (!isValidMediaId(id)) {
+        this.json(response, 404, { error: "媒体不存在" });
+        return;
+      }
       const record = this.host.mediaRecord(id);
       const file = this.host.mediaPathFor(id);
       if (!record || !existsSync(file)) {
@@ -715,11 +719,17 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         return;
       }
       const stat = statSync(file);
+      const mime = readMediaMime(file);
+      const inline = mime === "image/png" || mime === "image/jpeg" ||
+        mime === "image/gif" || mime === "image/webp" || mime === "image/avif";
       response.writeHead(200, {
-        "content-type": record.mime,
+        "content-type": mime,
         "content-length": String(stat.size),
+        "content-disposition": contentDisposition(record.name, inline ? "inline" : "attachment"),
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
         "access-control-allow-origin": "*",
-        "cache-control": "public, max-age=31536000, immutable",
+        "cache-control": "private, no-store",
       });
       this.pipeFile(file, response);
       return;
