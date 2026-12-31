@@ -1,11 +1,19 @@
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { Worker } from "node:worker_threads";
 
 import { MessageStore } from "../src/store.js";
+
+const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
+  DatabaseSync: new (path: string) => {
+    exec(sql: string): void;
+    prepare(sql: string): { all(): Array<Record<string, unknown>>; get(): Record<string, unknown> | undefined };
+    close(): void;
+  };
+};
 
 describe("MessageStore open and schema recovery", () => {
   it("rolls back every schema change when a legacy schema migration fails", () => {
