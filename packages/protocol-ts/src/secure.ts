@@ -85,7 +85,7 @@ export function createClientHelloProof(
     throw new ProtocolError("客户端身份验证参数无效", "helloProof");
   }
   return createHmac("sha256", masterKey)
-    .update(Buffer.from(CLIENT_HELLO_INFO + "\\0", "utf8"))
+    .update(Buffer.from(CLIENT_HELLO_INFO + "\0", "utf8"))
     .update(Buffer.from(deviceId, "utf8"))
     .update(Buffer.from([0]))
     .update(Buffer.from(clientNonce))
