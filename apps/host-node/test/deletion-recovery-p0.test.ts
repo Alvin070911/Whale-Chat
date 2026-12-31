@@ -276,7 +276,7 @@ describe("P0 deletion generation and sequence fence", () => {
     const workerCount = 4;
     const iterations = 40;
     const shared = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
-    const workers: { worker: Worker; ready: Promise<void>; done: Promise<void>; exit: Promise<number> }[] = [];
+    const workers: { worker: Worker; ready: Promise<void>; done: Promise<void>; failure: Promise<never>; exit: Promise<number> }[] = [];
     try {
       for (let workerId = 0; workerId < workerCount; workerId += 1) {
         const deviceId = "worker-device-" + workerId;
@@ -303,15 +303,13 @@ describe("P0 deletion generation and sequence fence", () => {
           if (message.error) fail(new Error(message.error));
         });
         worker.once("error", fail);
-        workers.push({ worker, ready, done, exit });
+        workers.push({ worker, ready, done, failure, exit });
         await Promise.race([ready, failure]);
       }
 
       Atomics.store(shared, 1, 1);
       Atomics.notify(shared, 1, workerCount);
-      await Promise.all(workers.map(({ done }, index) => Promise.race([done, new Promise<never>((_, reject) => {
-        workers[index].worker.once("error", reject);
-      })])));
+      await Promise.all(workers.map(({ done, failure }) => Promise.race([done, failure])));
       const exitCodes = await Promise.all(workers.map(({ exit }) => exit));
       expect(exitCodes).toEqual(Array(workerCount).fill(0));
 
