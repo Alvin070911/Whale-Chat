@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
-  SecureChannel, WhaleIdentity, WireFrame, b64, deriveSessionSecret, frameFromJson, frameToJson, fromB64,
+  SecureChannel, WhaleIdentity, WireFrame, b64, deriveMediaToken, deriveSessionSecret, frameFromJson, frameToJson, fromB64,
   parsePairing, unwrapSessionSecret,
 } from "@whale/protocol";
 import { HostService } from "../src/host.js";
@@ -186,7 +186,7 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
   it("Media 47801：人格题/模板/翻译/手动翻译 均按 Bearer 鉴权可用", async () => {
     const { host, client } = await pairedHost();
     expect(client.master).toBeTruthy();
-    const token = b64(client.master!);
+    const token = b64(deriveMediaToken(client.master!));
     const media = "http://127.0.0.1:" + host.mediaPort;
     const auth = { authorization: "Bearer " + token };
     const unauth = await fetch(media + "/persona/quiz");
