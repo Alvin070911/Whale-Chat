@@ -288,4 +288,11 @@ class AppPrefs(context: Context) {
     fun clearPairing() {
         paired = false
     }
+    companion object {
+        private const val ANDROID_KEY_STORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "com.whalechat.whalechat.preferences.v1"
+        private const val IV_BYTES = 12
+        private const val GCM_TAG_BYTES = 16
+        private val KEY_LOCK = Any()
+    }
 }
