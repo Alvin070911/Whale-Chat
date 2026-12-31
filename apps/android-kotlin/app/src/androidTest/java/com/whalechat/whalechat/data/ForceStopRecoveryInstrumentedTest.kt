@@ -13,13 +13,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.io.FileInputStream
-import java.util.concurrent.TimeUnit
 
 /**
- * Exercises a real package force-stop and launcher restart inside one instrumentation
- * invocation. Keeping the test runner alive avoids Gradle uninstalling the target APK
- * between separately-filtered connectedAndroidTest invocations.
+ * The CI workflow seeds data, performs adb am force-stop outside instrumentation,
+ * relaunches the launcher activity, and verifies state in a fresh instrumentation run.
+ * AGP is configured to leave both APKs installed between those invocations.
  */
 @RunWith(AndroidJUnit4::class)
 class ForceStopRecoveryInstrumentedTest {
@@ -38,13 +36,8 @@ class ForceStopRecoveryInstrumentedTest {
             status = status,
         )
 
-    private fun shell(command: String): String {
-        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
-        return FileInputStream(descriptor.fileDescriptor).bufferedReader().use { it.readText() }
-    }
-
     @Test
-    fun persistentStateSurvivesRealPackageForceStopAndLauncherRestart() {
+    fun seedPersistentStateBeforeForceStop() {
         AppPrefs(context).clearPairing()
         context.deleteDatabase("whalechat.db")
         val store = MessageStore(context)
@@ -64,38 +57,34 @@ class ForceStopRecoveryInstrumentedTest {
         } finally {
             store.close()
         }
+    }
 
-        // The instrumentation process belongs to the test APK, so force-stopping the
-        // target package does not kill the test runner itself.
-        shell("am force-stop com.whalechat.whalechat")
-        val stoppedPid = shell("pidof com.whalechat.whalechat").trim()
-        assertTrue("Target app process should be absent after force-stop, got: $stoppedPid", stoppedPid.isEmpty())
+    @Test
+    fun verifyPersistentStateAfterForceStop() {
+        // Instrumentation starts in the target app process. Explicitly launch the
+        // real launcher Activity so its Whale.init() recovery path runs after the
+        // externally verified force-stop/relaunch boundary.
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val launchIntent = Intent(Intent.ACTION_MAIN)
+            .setClassName(context, "com.whalechat.whalechat.ui.MainActivity")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        instrumentation.startActivitySync(launchIntent)
+        instrumentation.waitForIdleSync()
 
-        val launchOutput = shell("am start -W -n com.whalechat.whalechat/.ui.MainActivity")
-        assertTrue("MainActivity failed to launch: $launchOutput", launchOutput.contains("Status: ok"))
-
-        var relaunchedPid = ""
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
-        while (System.nanoTime() < deadline && relaunchedPid.isEmpty()) {
-            relaunchedPid = shell("pidof com.whalechat.whalechat").trim()
-            if (relaunchedPid.isEmpty()) Thread.sleep(250)
-        }
-        assertFalse("Target app process did not return after launcher restart", relaunchedPid.isEmpty())
-
-        // MainActivity -> Whale.init() recovers pending outgoing rows on startup.
-        val recovered = MessageStore(context)
+        val store = MessageStore(context)
         try {
-            assertEquals("force-stop-generation", recovered.deletionCheckpoint().generation)
-            assertEquals(77L, recovered.deletionCheckpoint().sequence)
-            assertTrue(recovered.fullSyncPending())
-            val messages = recovered.recent(20)
+            assertEquals("force-stop-generation", store.deletionCheckpoint().generation)
+            assertEquals(77L, store.deletionCheckpoint().sequence)
+            assertTrue(store.fullSyncPending())
+            val messages = store.recent(20)
             assertTrue(messages.any { it.id == "force-stop-retained" })
             assertFalse(messages.any { it.id == "force-stop-deleted" })
             assertTrue(messages.any { it.id == "force-stop-pending" })
-            assertEquals(0, recovered.recoverPendingOutgoing())
-            assertEquals("failed", recovered.recent(20).single { it.id == "force-stop-pending" }.status)
+            // MainActivity -> Whale.init() has already recovered pending outgoing rows.
+            assertEquals(0, store.recoverPendingOutgoing())
+            assertEquals("failed", store.recent(20).single { it.id == "force-stop-pending" }.status)
         } finally {
-            recovered.close()
+            store.close()
         }
     }
 }
