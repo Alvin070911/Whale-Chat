@@ -19,7 +19,9 @@ import {
   WhaleMessage,
   WireFrame,
   b64,
+  deriveMediaToken,
   deriveSessionSecret,
+  wrapSessionSecret,
   frameFromJson,
   frameToJson,
   fromB64,
@@ -1107,7 +1109,7 @@ export class HostService extends EventEmitter {
 
   /** 当前会话的媒体 token（最后一次握手的那台设备）。 */
   get mediaToken(): string | null {
-    return this.sessionSecret ? this.sessionSecret.toString("base64") : null;
+    return this.sessionSecret ? deriveMediaToken(this.sessionSecret).toString("base64") : null;
   }
 
   /**
@@ -1121,7 +1123,7 @@ export class HostService extends EventEmitter {
     for (const peer of this.store.listPeers()) {
       try {
         const secret = deriveSessionSecret(this.identity, fromB64(peer.publicKeyBase64));
-        next.add(secret.toString("base64"));
+        next.add(deriveMediaToken(secret).toString("base64"));
       } catch {
         // 单个设备密钥坏了不影响其他设备
       }
@@ -2052,7 +2054,18 @@ export class HostService extends EventEmitter {
       socket.close();
       return;
     }
-    const channel = check.channel;
+    let clientNonce: Buffer;
+    try {
+      clientNonce = fromB64(hello.clientNonce ?? "");
+      if (clientNonce.length !== 32) throw new Error("client nonce length");
+    } catch {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "handshake", message: "客户端握手随机数无效，请升级客户端" } });
+      socket.close(1008, "invalid-client-nonce");
+      return;
+    }
+    const sessionKey = randomBytes(64);
+    const wrapped = wrapSessionSecret(check.secret, sessionKey, clientNonce);
+    const channel = SecureChannel.forHost(sessionKey);
     const appVersion = hello.appVersion ?? "";
     const usesDeletionBarrier = this.supportsDeletionBarrier(appVersion);
     let ledger = this.store.deletionLedgerState();
@@ -2098,6 +2111,16 @@ export class HostService extends EventEmitter {
       historySyncTarget: this.maxSeq,
     });
     this.publish("status");
+    this.rawSend(socket, {
+      v: 1,
+      type: "session.init",
+      body: {
+        clientNonce: hello.clientNonce,
+        nonce: wrapped.nonce,
+        ciphertext: wrapped.ciphertext,
+        tag: wrapped.tag,
+      },
+    });
     this.sendToSocket(socket, {
       type: "welcome",
       serverName: this.deviceName,
@@ -2165,6 +2188,18 @@ export class HostService extends EventEmitter {
       socket.close();
       return;
     }
+    let clientNonce: Buffer;
+    try {
+      clientNonce = fromB64(request.clientNonce ?? "");
+      if (clientNonce.length !== 32) throw new Error("client nonce length");
+    } catch {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "handshake", message: "客户端握手随机数无效，请升级客户端" } });
+      socket.close(1008, "invalid-client-nonce");
+      return;
+    }
+    const sessionKey = randomBytes(64);
+    const wrapped = wrapSessionSecret(check.secret, sessionKey, clientNonce);
+    const channel = SecureChannel.forHost(sessionKey);
     const peerKey = check.peerKey;
     const nextPeer: Peer = {
       deviceId: "dev_" + randomToken(6),
@@ -2176,12 +2211,12 @@ export class HostService extends EventEmitter {
     this.refreshMediaTokens();
     this.peer = nextPeer;
     this.sessionSecret = check.secret;
-    this.channel = check.channel;
+    this.channel = channel;
     const appVersion = request.appVersion ?? "";
     const usesDeletionBarrier = this.supportsDeletionBarrier(appVersion);
     this.connections.set(socket, {
       peer: nextPeer,
-      channel: this.channel,
+      channel,
       appVersion,
       deletionSyncRequired: usesDeletionBarrier,
       deletionSnapshotId: null,
@@ -2196,7 +2231,15 @@ export class HostService extends EventEmitter {
     this.phoneOnline = true;
     this.rawSend(socket, {
       v: 1, type: "pair.ok",
-      body: { deviceId: nextPeer.deviceId, serverPublicKey: this.publicKeyBase64, pairedAt: nextPeer.pairedAt },
+      body: {
+        deviceId: nextPeer.deviceId,
+        serverPublicKey: this.publicKeyBase64,
+        pairedAt: nextPeer.pairedAt,
+        clientNonce: request.clientNonce,
+        nonce: wrapped.nonce,
+        ciphertext: wrapped.ciphertext,
+        tag: wrapped.tag,
+      },
     });
     this.publish("peer");
     const ledger = this.store.deletionLedgerState();
