@@ -1347,6 +1347,25 @@ describe("host-node 与手机端协议互通", () => {
   });
 
 describe("HostService WebSocket lifecycle", () => {
+  it("does not send host broadcasts to an unauthenticated WebSocket connection", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-unauthenticated-broadcast-"));
+    const host2 = new HostService(resolvePaths(dir));
+    let unauthenticated: TestClient | null = null;
+    try {
+      host2.init();
+      await host2.start();
+      unauthenticated = await TestClient.connect(host2.wsPort);
+      await host2.sendText("这条消息只能发给已配对设备");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(unauthenticated.received).toHaveLength(0);
+    } finally {
+      unauthenticated?.close();
+      await host2.stop();
+      await host2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it("长期离线设备撤销配对后旧身份失效，重新配对创建新 epoch 并重放全部历史删除", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-host-repair-epoch-"));
     const host2 = new HostService(resolvePaths(dir));

@@ -2227,22 +2227,8 @@ export class HostService extends EventEmitter {
 
   send(frame: WireFrame): void {
     const json = frameToJson(frame);
-    if (this.connections.size === 0) {
-      const socket = this.socket;
-      if (!socket) return;
-      const channel = this.channel;
-      if (!channel) {
-        this.rawSend(socket, json);
-        return;
-      }
-      try {
-        const sealed: SealedFrame = channel.seal(json);
-        socket.send(JSON.stringify(sealed));
-      } catch (error) {
-        log(this.paths, "发送失败: " + String(error));
-      }
-      return;
-    }
+    // Only sockets that completed pairing and have an authenticated connection entry
+    // may receive host broadcasts. A raw WebSocket upgrade is not an authenticated peer.
     for (const [socket, entry] of this.connections) {
       try {
         const sealed: SealedFrame = entry.channel.seal(json);
