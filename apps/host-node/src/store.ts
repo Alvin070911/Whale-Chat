@@ -347,7 +347,7 @@ export class MessageStore {
     addColumnIfMissing("conversations", "members", "members TEXT NOT NULL DEFAULT '[]'");
     // 本对话自己的设置（拟人行为 / 音色）：空 = 跟随全局
     addColumnIfMissing("conversations", "behavior", "behavior TEXT NOT NULL DEFAULT ''");
-    addColumnIfMissing("conversations", "voice", "voice TEXT NOT NULL DEFAULT '');
+    addColumnIfMissing("conversations", "voice", "voice TEXT NOT NULL DEFAULT ''");
     // v1.4 本对话设置：人格卡 / 对方语言 / 关系 / 对方头像 / 自动翻译
     addColumnIfMissing("conversations", "persona", "persona TEXT NOT NULL DEFAULT ''");
     addColumnIfMissing("conversations", "language", "language TEXT NOT NULL DEFAULT ''");
