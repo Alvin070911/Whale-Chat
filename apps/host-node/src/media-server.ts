@@ -1,5 +1,5 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
@@ -31,6 +31,17 @@ export interface MediaOptions {
   translate?: (messageId: unknown, options?: { force?: boolean }) => unknown;
   /** v1.4：翻译来源连接测试（DeepSeek API）；手机设置页经 47801 调用。 */
   testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
+}
+
+export function matchesMediaToken(candidate: string, tokens: ReadonlySet<string>): boolean {
+  const supplied = Buffer.from(candidate, "utf8");
+  let matched = false;
+  // Always compare every active device token; do not leak which device matched.
+  for (const token of tokens) {
+    const expected = Buffer.from(token, "utf8");
+    if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) matched = true;
+  }
+  return matched;
 }
 
 /** Detect only formats whose signatures we can verify; never trust an upload Content-Type. */
