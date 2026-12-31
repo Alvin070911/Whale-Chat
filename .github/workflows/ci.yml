@@ -54,4 +54,22 @@ jobs:
           emulator-boot-timeout: 900
           disable-animations: true
           disable-linux-hw-accel: true
-          script: cd apps/android-kotlin && ./gradlew connectedDebugAndroidTest --no-daemon
+          script: |
+            cd apps/android-kotlin
+            ./gradlew connectedDebugAndroidTest --no-daemon || {
+              adb logcat -d -v threadtime > ../../android-instrumentation-logcat.txt || true
+              adb shell getprop > ../../android-device-props.txt || true
+              exit 1
+            }
+
+      - name: Upload Android instrumentation diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-instrumentation-diagnostics
+          if-no-files-found: ignore
+          path: |
+            android-instrumentation-logcat.txt
+            android-device-props.txt
+            apps/android-kotlin/app/build/reports/androidTests/connected/debug/
+            apps/android-kotlin/app/build/outputs/androidTest-results/connected/debug/

@@ -20,6 +20,12 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         setWriteAheadLoggingEnabled(true)
     }
 
+    // SQLite permits concurrent readers but only one writer. Serialize writes made through
+    // this helper so callers cannot contend for the same pooled connection indefinitely.
+    private val writeLock = Any()
+
+    private inline fun <T> withWriteLock(block: () -> T): T = synchronized(writeLock, block)
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -38,7 +44,6 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
             )
             """.trimIndent(),
         )
-        runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN sender_id TEXT") }
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq)")
         db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE IF NOT EXISTS deletion_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -63,20 +68,32 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         )
     }
 
+    private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, declaration: String) {
+        val exists = db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIndex = cursor.getColumnIndexOrThrow("name")
+            var found = false
+            while (cursor.moveToNext()) {
+                if (cursor.getString(nameIndex) == column) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        if (!exists) db.execSQL("ALTER TABLE $table ADD COLUMN $column $declaration")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // v1 → v2：消息加 sender_id（装扮要按发送者归因）
-        if (oldVersion < 2) {
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN sender_id TEXT") }
-        }
-        // v2 → v3：会话加 v1.4 的对话设置字段（老库自动迁移，旧会话默认中文/跟随全局/自动翻译开）
+        if (oldVersion < 2) addColumnIfMissing(db, "messages", "sender_id", "TEXT")
+        // SQLiteOpenHelper wraps onUpgrade in a transaction. Do not swallow ALTER errors:
+        // a partial migration must fail and roll back rather than masquerade as success.
         if (oldVersion < 3) {
-            listOf(
-                "ALTER TABLE conversations ADD COLUMN persona TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE conversations ADD COLUMN relationship TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE conversations ADD COLUMN avatar_media_id TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE conversations ADD COLUMN auto_translate INTEGER NOT NULL DEFAULT 1",
-            ).forEach { sql -> runCatching { db.execSQL(sql) } }
+            addColumnIfMissing(db, "conversations", "persona", "TEXT NOT NULL DEFAULT ''")
+            addColumnIfMissing(db, "conversations", "language", "TEXT NOT NULL DEFAULT ''")
+            addColumnIfMissing(db, "conversations", "relationship", "TEXT NOT NULL DEFAULT ''")
+            addColumnIfMissing(db, "conversations", "avatar_media_id", "TEXT NOT NULL DEFAULT ''")
+            addColumnIfMissing(db, "conversations", "auto_translate", "INTEGER NOT NULL DEFAULT 1")
         }
         if (oldVersion < 4) {
             db.execSQL("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
@@ -89,7 +106,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         }
     }
 
-    fun upsert(message: ChatMessage) {
+    fun upsert(message: ChatMessage) = withWriteLock {
         val values = ContentValues().apply {
             put("id", message.id)
             put("chat_id", message.chatId)
@@ -116,7 +133,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         }
     }
 
-    fun updateStatus(id: String, status: String) {
+    fun updateStatus(id: String, status: String) = withWriteLock {
         val values = ContentValues().apply { put("status", status) }
         writableDatabase.update("messages", values, "id = ?", arrayOf(id))
     }
@@ -140,7 +157,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         ids: Collection<String>,
         checkpointGeneration: String? = null,
         checkpointSequence: Long? = null,
-    ): Int {
+    ): Int = withWriteLock {
         require((checkpointGeneration == null) == (checkpointSequence == null)) {
             "deletion checkpoint generation and sequence must be supplied together"
         }
@@ -193,7 +210,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         }
     }
 
-    fun setFullSyncPending(pending: Boolean) {
+    fun setFullSyncPending(pending: Boolean) = withWriteLock {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -224,7 +241,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
     }
 
     /** Reset local messages only when the host explicitly requires an authoritative full-history sync. */
-    fun clearMessagesForFullSync() {
+    fun clearMessagesForFullSync() = withWriteLock {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -265,7 +282,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
     }
 
     /** Advance the durable sync high-water mark to the host's welcome cursor after the final page. */
-    fun advanceMessageCursor(sequence: Long) {
+    fun advanceMessageCursor(sequence: Long) = withWriteLock {
         require(sequence >= 0L) { "message cursor must not be negative" }
         val db = writableDatabase
         db.beginTransaction()
@@ -345,7 +362,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         return list
     }
 
-    fun saveConversation(info: ConversationInfo) {
+    fun saveConversation(info: ConversationInfo) = withWriteLock {
         val values = ContentValues().apply {
             put("id", info.id)
             put("title", info.title)
@@ -361,7 +378,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         writableDatabase.insertWithOnConflict("conversations", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun clearConversations() {
+    fun clearConversations() = withWriteLock {
         writableDatabase.delete("conversations", null, null)
     }
 }

@@ -346,6 +346,57 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun versionOneDatabaseMigratesColumnsWithoutDroppingExistingRows() {
+        val file = context.getDatabasePath("whalechat.db")
+        file.parentFile?.mkdirs()
+        val legacy = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null)
+        try {
+            legacy.execSQL(
+                """CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, sender TEXT NOT NULL,
+                    ts INTEGER NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL,
+                    payload TEXT NOT NULL, status TEXT NOT NULL, reasoning TEXT, reply_to TEXT
+                )""".trimIndent(),
+            )
+            legacy.execSQL(
+                """CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0
+                )""".trimIndent(),
+            )
+            legacy.execSQL(
+                "INSERT INTO messages(id, chat_id, sender, ts, seq, type, payload, status) VALUES('legacy-row', 'chat', 'host', 10, 7, 'text', '{\"text\":\"kept\"}', 'delivered')",
+            )
+            legacy.execSQL(
+                "INSERT INTO conversations(id, title, kind, role, updated_at) VALUES('legacy-chat', 'Legacy', 'chat', '', 10)",
+            )
+            legacy.version = 1
+        } finally {
+            legacy.close()
+        }
+
+        val migrated = MessageStore(context)
+        try {
+            assertEquals(5, migrated.readableDatabase.version)
+            assertEquals("legacy-row", migrated.recent(10).single().id)
+            assertEquals(7L, migrated.maxSeq())
+            val messageColumns = migrated.readableDatabase.rawQuery("PRAGMA table_info(messages)", null).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(c.getColumnIndexOrThrow("name"))) }
+            }
+            val conversationColumns = migrated.readableDatabase.rawQuery("PRAGMA table_info(conversations)", null).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(c.getColumnIndexOrThrow("name"))) }
+            }
+            assertTrue("sender_id migration missing", "sender_id" in messageColumns)
+            assertTrue("persona migration missing", "persona" in conversationColumns)
+            assertTrue("language migration missing", "language" in conversationColumns)
+            assertTrue("auto_translate migration missing", "auto_translate" in conversationColumns)
+            assertEquals("legacy-chat", migrated.conversations().single().id)
+        } finally {
+            migrated.close()
+        }
+    }
+
+    @Test
     fun emptyOrDuplicateDeletionIdsAreSafeAndIdempotent() {
         val store = MessageStore(context)
         try {

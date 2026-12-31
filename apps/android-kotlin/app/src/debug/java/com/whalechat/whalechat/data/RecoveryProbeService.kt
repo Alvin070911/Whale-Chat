@@ -8,16 +8,23 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Process
+import android.util.Log
 
 /**
  * Debug-only remote-process probe used by instrumentation to prove SQLite durability
  * across an actual Android process kill, not merely SQLiteOpenHelper.close().
  */
 class RecoveryProbeService : Service() {
+    override fun onCreate() {
+        super.onCreate()
+        Log.i("WhaleRecovery", "probe onCreate pid=" + Process.myPid())
+    }
+
     private val messenger by lazy {
         Messenger(
             Handler(Looper.getMainLooper()) { request ->
                 val replyTo = request.replyTo
+                Log.i("WhaleRecovery", "probe command=" + request.what + " pid=" + Process.myPid())
                 if (replyTo != null) {
                     val response = Message.obtain()
                     response.what = request.what
@@ -54,7 +61,10 @@ class RecoveryProbeService : Service() {
         )
     }
 
-    override fun onBind(intent: Intent?): IBinder = messenger.binder
+    override fun onBind(intent: Intent?): IBinder {
+        Log.i("WhaleRecovery", "probe onBind pid=" + Process.myPid())
+        return messenger.binder
+    }
 
     companion object {
         const val APPLY_DELETION = 1
