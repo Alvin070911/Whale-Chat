@@ -127,19 +127,8 @@ export function conversationFieldsFrom(raw: Record<string, unknown>): Conversati
   return fields;
 }
 import { loadIdentity } from "./identity.js";
-import { MediaHttpServer, detectMediaMime, sanitizeMediaName } from "./media-server.js";
+import { MediaHttpServer, detectMediaMime, matchesMediaToken, sanitizeMediaName } from "./media-server.js";
 import { LocalApiServer } from "./api-server.js";
-
-export function matchesMediaToken(candidate: string, tokens: ReadonlySet<string>): boolean {
-  const supplied = Buffer.from(candidate, "utf8");
-  let matched = false;
-  // Always compare every active device token; do not leak which device matched.
-  for (const token of tokens) {
-    const expected = Buffer.from(token, "utf8");
-    if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) matched = true;
-  }
-  return matched;
-}
 
 export type HostState = "stopped" | "starting" | "running" | "failed";
 
