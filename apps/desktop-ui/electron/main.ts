@@ -166,7 +166,7 @@ function createWindow(): void {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       // 语音要点一下才播，不能自动出声
       autoplayPolicy: "user-gesture-required",
     },
@@ -211,8 +211,32 @@ function createWindow(): void {
   win.on("closed", () => {
     win = null;
   });
+  // Renderer navigation must stay inside the app. External destinations are
+  // opened only through an explicit, narrow protocol allowlist.
+  const isAppUrl = (value: string): boolean => {
+    try {
+      const parsed = new URL(value);
+      if (isDev) return parsed.protocol === "http:" && parsed.hostname === "localhost" && parsed.port === "5174";
+      return parsed.protocol === "file:";
+    } catch {
+      return false;
+    }
+  };
+  const openApprovedExternalUrl = (value: string): void => {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "mailto:") return;
+      if (parsed.username || parsed.password) return;
+      void shell.openExternal(parsed.toString()).catch(() => undefined);
+    } catch {
+      // Invalid or non-standard URLs are intentionally ignored.
+    }
+  };
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isAppUrl(url)) event.preventDefault();
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url).catch(() => undefined);
+    openApprovedExternalUrl(url);
     return { action: "deny" };
   });
 }
