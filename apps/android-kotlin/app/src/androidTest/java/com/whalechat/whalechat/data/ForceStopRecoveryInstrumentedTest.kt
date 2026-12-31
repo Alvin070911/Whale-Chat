@@ -36,6 +36,7 @@ class ForceStopRecoveryInstrumentedTest {
 
     @Test
     fun seedPersistentStateBeforeForceStop() {
+        AppPrefs(context).clearPairing()
         context.deleteDatabase("whalechat.db")
         val store = MessageStore(context)
         try {
@@ -67,7 +68,9 @@ class ForceStopRecoveryInstrumentedTest {
             assertTrue(messages.any { it.id == "force-stop-retained" })
             assertFalse(messages.any { it.id == "force-stop-deleted" })
             assertTrue(messages.any { it.id == "force-stop-pending" })
-            assertEquals(1, store.recoverPendingOutgoing())
+            // MainActivity -> Whale.init() ran after the package was relaunched and
+            // already recovered pending outgoing rows before this verification process.
+            assertEquals(0, store.recoverPendingOutgoing())
             assertEquals("failed", store.recent(20).single { it.id == "force-stop-pending" }.status)
         } finally {
             store.close()

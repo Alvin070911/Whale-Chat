@@ -89,6 +89,23 @@ jobs:
               fi
             fi
             if [ "$result" -eq 0 ]; then
+              adb shell monkey -p com.whalechat.whalechat 1
+              launch_result=$?
+              if [ "$launch_result" -ne 0 ]; then
+                echo "monkey launch after force-stop failed with exit code $launch_result"
+                result=$launch_result
+              fi
+            fi
+            if [ "$result" -eq 0 ]; then
+              sleep 2
+              relaunched_pid="$(adb shell pidof com.whalechat.whalechat 2>/dev/null | tr -d '\r')"
+              echo "App PID after launcher restart: $relaunched_pid"
+              if [ -z "$relaunched_pid" ] || [ "$relaunched_pid" = "$before_pid" ]; then
+                echo "Launcher did not create a new app process after force-stop"
+                result=1
+              fi
+            fi
+            if [ "$result" -eq 0 ]; then
               timeout 20m ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#verifyPersistentStateAfterForceStop --no-daemon
               result=$?
             fi
