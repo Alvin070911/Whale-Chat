@@ -1194,6 +1194,23 @@ describe("host-node 与手机端协议互通", () => {
     const beforeQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token));
     expect(beforeQuery.status).toBe(200);
 
+    // Query credentials are permitted only for GET /media/:sha256 (video playback).
+    // They must not authorize uploads or state-changing/control endpoints.
+    const queryUpload = await fetch(
+      "http://127.0.0.1:" + host.mediaPort + "/upload?token=" + encodeURIComponent(token),
+      { method: "POST", body: Buffer.from("query token must not upload") },
+    );
+    expect(queryUpload.status).toBe(401);
+    const queryStickerAdd = await fetch(
+      "http://127.0.0.1:" + host.mediaPort + "/sticker-add?token=" + encodeURIComponent(token),
+      { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+    );
+    expect(queryStickerAdd.status).toBe(401);
+    const queryStickerList = await fetch(
+      "http://127.0.0.1:" + host.mediaPort + "/stickers?token=" + encodeURIComponent(token),
+    );
+    expect(queryStickerList.status).toBe(401);
+
     await host.unpair(client.deviceId!);
     const after = await fetch(mediaUrl, {
       headers: { authorization: "Bearer " + token },
