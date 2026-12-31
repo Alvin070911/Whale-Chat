@@ -435,6 +435,8 @@ describe("IP 地址分类", () => {
       "fc00::1",
       "fe80::1",
       "2001:db8::1",
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+      "2001:100::1",
     ]) {
       expect(isPrivateIp(address), address).toBe(true);
     }
