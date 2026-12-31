@@ -1,6 +1,6 @@
 import {
-  KeyObject, createCipheriv, createDecipheriv, createPrivateKey, createPublicKey,
-  diffieHellman, hkdfSync, randomBytes,
+  KeyObject, createCipheriv, createDecipheriv, createHmac, createPrivateKey, createPublicKey,
+  diffieHellman, hkdfSync, randomBytes, timingSafeEqual,
 } from "node:crypto";
 
 import { ProtocolError } from "./errors.js";
@@ -72,6 +72,35 @@ export function deriveSessionSecret(
   });
   const derived = hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from(SESSION_INFO), 64);
   return Buffer.from(derived);
+}
+
+const CLIENT_HELLO_INFO = "whalechat/client-hello/v2";
+
+export function createClientHelloProof(
+  masterKey: Uint8Array,
+  deviceId: string,
+  clientNonce: Uint8Array,
+): Buffer {
+  if (masterKey.length !== 64 || !deviceId.trim() || clientNonce.length !== 32) {
+    throw new ProtocolError("客户端身份验证参数无效", "helloProof");
+  }
+  return createHmac("sha256", masterKey)
+    .update(Buffer.from(CLIENT_HELLO_INFO + "\\0", "utf8"))
+    .update(Buffer.from(deviceId, "utf8"))
+    .update(Buffer.from([0]))
+    .update(Buffer.from(clientNonce))
+    .digest();
+}
+
+export function verifyClientHelloProof(
+  masterKey: Uint8Array,
+  deviceId: string,
+  clientNonce: Uint8Array,
+  proof: Uint8Array,
+): boolean {
+  if (proof.length !== 32) return false;
+  const expected = createClientHelloProof(masterKey, deviceId, clientNonce);
+  return timingSafeEqual(expected, Buffer.from(proof));
 }
 
 const SESSION_WRAP_INFO = "whalechat/session-wrap/v2";
