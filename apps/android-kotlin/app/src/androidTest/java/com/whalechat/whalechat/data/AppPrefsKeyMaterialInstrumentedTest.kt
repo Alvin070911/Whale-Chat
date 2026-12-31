@@ -61,6 +61,29 @@ class AppPrefsKeyMaterialInstrumentedTest {
     }
 
     @Test
+    fun authenticatedCiphertextCannotBeSwappedBetweenKeyFields() {
+        val prefs = AppPrefs(context)
+        val originalIdentity = prefs.privateKey()
+        prefs.deviceId = "test-device"
+        prefs.hostPublicKey = Base64.encode(ByteArray(32) { 5 })
+        prefs.host = "127.0.0.1"
+        prefs.saveMaster(ByteArray(64) { 11 })
+
+        val raw = context.getSharedPreferences("whalechat", Context.MODE_PRIVATE)
+        val sessionCiphertext = raw.getString("masterKey.enc", null)!!
+        raw.edit().putString("identity.enc", sessionCiphertext).commit()
+
+        // AES-GCM AAD binds each ciphertext to its preference key. A swap must
+        // invalidate the wrapping key and clear the stale pairing, not reuse it.
+        val recovered = AppPrefs(context)
+        val replacementIdentity = recovered.privateKey()
+        assertNull(recovered.deviceId)
+        assertNull(recovered.hostPublicKey)
+        assertNull(recovered.masterKey)
+        assertArrayEquals(false, originalIdentity.contentEquals(replacementIdentity))
+    }
+
+    @Test
     fun clearingPairingRemovesEncryptedSessionSecretButKeepsDeviceIdentity() {
         val prefs = AppPrefs(context)
         val privateKey = prefs.privateKey()
