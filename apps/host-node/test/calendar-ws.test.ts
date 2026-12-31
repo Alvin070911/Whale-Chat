@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ import {
   WireFrame,
   b64,
   deriveSessionSecret,
+  unwrapSessionSecret,
   frameFromJson,
   frameToJson,
   fromB64,
@@ -45,6 +47,7 @@ class TestClient {
   channel: SecureChannel | null = null;
   master: Buffer | null = null;
   received: WireFrame[] = [];
+  private pendingClientNonce: Buffer | null = null;
 
   private constructor(private readonly socket: WebSocket) {}
 
@@ -66,15 +69,39 @@ class TestClient {
       this.received.push(frameFromJson(this.channel.open(json)));
       return;
     }
+    if (json["type"] === "session.init") {
+      const body = json["body"] as Record<string, string>;
+      const nonce = this.pendingClientNonce;
+      if (!this.master || !nonce || body.clientNonce !== b64(nonce)) return;
+      const sessionKey = unwrapSessionSecret(this.master, nonce, {
+        nonce: body.nonce, ciphertext: body.ciphertext, tag: body.tag,
+      });
+      this.channel = SecureChannel.forClient(sessionKey);
+      this.pendingClientNonce = null;
+      return;
+    }
     const frame = frameFromJson(json);
     if (frame.type === "pair.ok") {
+      const nonce = this.pendingClientNonce;
+      if (!nonce || frame.clientNonce !== b64(nonce)) throw new Error("pair handshake nonce mismatch");
       this.master = deriveSessionSecret(this.identity, fromB64(frame.serverPublicKey));
-      this.channel = SecureChannel.forClient(this.master);
+      const sessionKey = unwrapSessionSecret(this.master, nonce, {
+        nonce: frame.nonce, ciphertext: frame.ciphertext, tag: frame.tag,
+      });
+      this.channel = SecureChannel.forClient(sessionKey);
+      this.pendingClientNonce = null;
     }
     this.received.push(frame);
   }
 
   sendPlain(frame: WireFrame): void {
+    if (frame.type === "hello" || frame.type === "pair.request") {
+      const nonce = randomBytes(32);
+      this.pendingClientNonce = nonce;
+      this.channel = null;
+      this.socket.send(JSON.stringify(frameToJson({ ...frame, clientNonce: b64(nonce) } as WireFrame)));
+      return;
+    }
     this.socket.send(JSON.stringify(frameToJson(frame)));
   }
 
