@@ -5,7 +5,12 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.data.AppPrefs
 import com.whalechat.whalechat.data.MessageStore
+import com.whalechat.whalechat.protocol.Base64
 import com.whalechat.whalechat.protocol.ChatMessage
+import com.whalechat.whalechat.protocol.Crypto
+import com.whalechat.whalechat.protocol.SecureChannel
+import com.whalechat.whalechat.protocol.Wire
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import okhttp3.WebSocket
@@ -42,6 +47,40 @@ class WhaleClientDeletionSyncInstrumentedTest {
     private fun frame(type: String, body: String): String =
         """{"v":1,"type":"$type","body":$body}"""
 
+    private fun establishSession(webSocket: WebSocket, helloText: String, master: ByteArray): SecureChannel {
+        val hello = JSONObject(helloText)
+        val clientNonce = Base64.decode(hello.getJSONObject("body").getString("clientNonce"))
+        val sessionKey = Crypto.randomBytes(64)
+        val wrappingKey = Crypto.hkdfSha256(
+            master,
+            ByteArray(0),
+            "whalechat/session-wrap/v2".toByteArray(Charsets.UTF_8),
+            32,
+        )
+        val nonce = Crypto.randomBytes(12)
+        val (ciphertext, tag) = Crypto.gcmEncrypt(wrappingKey, nonce, sessionKey, clientNonce)
+        val body = JSONObject()
+            .put("clientNonce", Base64.encode(clientNonce))
+            .put("nonce", Base64.encode(nonce))
+            .put("ciphertext", Base64.encode(ciphertext))
+            .put("tag", Base64.encode(tag))
+        webSocket.send(frame("session.init", body.toString()))
+        return SecureChannel(sessionKey, hostSide = true)
+    }
+
+    private fun secureFrame(channel: SecureChannel, type: String, body: String): String =
+        channel.seal(frame(type, body)).toString()
+
+    private fun incomingType(text: String, channel: SecureChannel?): String {
+        val json = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return ""
+        val clear = if (SecureChannel.isEncrypted(json)) {
+            channel?.open(json) ?: return ""
+        } else {
+            text
+        }
+        return runCatching { JSONObject(clear).optString("type") }.getOrDefault("")
+    }
+
     @Test
     fun websocketSnapshotIsCommittedBeforeAckAndReconnectRefreshRequests() {
         context.deleteDatabase("whalechat.db")
@@ -53,6 +92,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val earlyServiceRequest = AtomicBoolean(false)
         val serverSocket = AtomicReference<WebSocket?>(null)
         val ackSeen = AtomicBoolean(false)
+        val master = ByteArray(64) { (it + 1).toByte() }
         val prefs = AppPrefs(context)
         prefs.clearPairing()
 
@@ -69,16 +109,19 @@ class WhaleClientDeletionSyncInstrumentedTest {
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
-                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
-                            if (type.isBlank()) return
+                            var type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
                             if (type == "hello") {
                                 helloSeen.countDown()
-                                webSocket.send(frame("welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
+                                val channel = establishSession(webSocket, text, master)
+                                serverChannel.set(channel)
+                                webSocket.send(secureFrame(channel, "welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
                                 // Deliver pages out of order only after the client hello.
-                                webSocket.send(frame("deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":1,"pages":2,"ids":["other-deleted"]}"""))
-                                webSocket.send(frame("deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":0,"pages":2,"ids":["must-be-deleted"]}"""))
+                                webSocket.send(secureFrame(channel, "deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":1,"pages":2,"ids":["other-deleted"]}"""))
+                                webSocket.send(secureFrame(channel, "deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":0,"pages":2,"ids":["must-be-deleted"]}"""))
                                 return
                             }
+                            type = incomingType(text, serverChannel.get())
+                            if (type.isBlank()) return
                             types.add(type)
                             if (type == "deletion.snapshot.ack") {
                                 ackSeen.set(true)
@@ -96,7 +139,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.port = server.port
             prefs.deviceId = "instrumented-device"
             prefs.hostPublicKey = "pinned-test-host-key"
-            prefs.masterKey = null
+            prefs.saveMaster(master)
 
             client.connect()
             assertTrue("client hello was not received", helloSeen.await(20, TimeUnit.SECONDS))
@@ -143,18 +186,22 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 MockResponse().withWebSocketUpgrade(
                     object : WebSocketListener() {
                         override fun onMessage(webSocket: WebSocket, text: String) {
-                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            var type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
                             if (type == "hello") {
                                 hello.countDown()
-                                webSocket.send(frame("welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
+                                val channel = establishSession(webSocket, text, master)
+                                serverChannel.set(channel)
+                                webSocket.send(secureFrame(channel, "welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
                                 webSocket.send(
-                                    frame(
+                                    secureFrame(
+                                        channel,
                                         "deletion.snapshot",
                                         """{"snapshotId":"storage-failure","generation":"storage-gen","through":9,"page":0,"pages":1,"ids":["must-remain-until-commit"]}""",
                                     ),
                                 )
-                            } else if (type == "deletion.snapshot.ack") {
-                                ack.set(true)
+                            } else {
+                                type = incomingType(text, serverChannel.get())
+                                if (type == "deletion.snapshot.ack") ack.set(true)
                             }
                         }
 
@@ -171,7 +218,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.port = server.port
             prefs.deviceId = "storage-failure-device"
             prefs.hostPublicKey = "pinned-test-host-key"
-            prefs.masterKey = null
+            prefs.saveMaster(master)
 
             client.connect()
             assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
