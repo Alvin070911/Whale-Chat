@@ -18,6 +18,15 @@
 | WebSocket 依赖 | 将 `ws` 更新到 8.23.4，保留现有 `^8.18.0` 兼容范围 | `package-lock.json`；依赖安装与 audit 已通过 |
 | 测试工具链 | 三个 workspace 的 Vitest 统一升级至 4.1.12；Vite 升级至 6.4.6；esbuild 升级至 0.25.12；锁文件解析到 Electron 45.8.3 | `package.json`、`package-lock.json`；npm ci 与 npm audit 已通过 |
 
+## 最新验收补充（2026-12-31）
+
+- CI Run [52975042288](https://github.com/Alvin070911/Whale-Chat/actions/runs/52975042288)：verify 与 android 两个 job 均成功。
+- `npm audit --registry=https://registry.npmjs.org/ --audit-level=high` 输出 `found 0 vulnerabilities`；当前锁文件依赖审计已清零（以该 run 对应提交为准）。
+- Android API 35 / Android 15 Emulator：full-suite 10 项、force-stop seed 1 项、force-stop verify 1 项，合计 12 项 instrumentation，failures=0、errors=0、skipped=0。
+- 同一 Android job 成功完成 `testDebugUnitTest`、`assembleDebug` 与 `assembleRelease`；force-stop 阶段由 adb 实际停止应用，确认原进程消失后从 Launcher 启动并验证持久化状态恢复。
+- 以上是模拟器和 CI 证据，不代表真实厂商手机、Doze、电池限制或实际 LAN 网络切换已验收。
+- 后续提交新增 API 错误信息脱敏：导入失败不再返回解析器原始异常；日志读取失败不再返回底层错误字符串；日历接口未分类的 500 错误统一返回通用错误。新增 malformed import 回归测试；该提交仍需自身 CI 验证。
+
 ## CI 证据
 
 依赖修复验证运行：[`52974703890`](https://github.com/Alvin070911/Whale-Chat/actions/runs/52974703890)。
