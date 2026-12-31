@@ -296,6 +296,14 @@ export class MessageStore {
       db.exec("PRAGMA busy_timeout = 10000;");
       db.exec("PRAGMA journal_mode = WAL;");
       db.exec("BEGIN IMMEDIATE;");
+      const addColumnIfMissing = (table: string, column: string, definition: string): void => {
+        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+        if (!exists) return;
+        const columns = db.prepare("PRAGMA table_info(" + JSON.stringify(table) + ")").all() as { name: string }[];
+        if (!columns.some((item) => item.name === column)) {
+          db.exec("ALTER TABLE " + JSON.stringify(table) + " ADD COLUMN " + definition);
+        }
+      };
     // Wait for other host processes/workers holding SQLite write locks instead of failing immediately.
     db.exec("PRAGMA busy_timeout = 10000;");
     db.exec("PRAGMA journal_mode = WAL;");
@@ -320,16 +328,8 @@ export class MessageStore {
       "INSERT INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0)) " +
         "ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
     );
-    try {
-      db.exec("UPDATE messages SET chat_id = 'chat' WHERE chat_id = 'main'");
-    } catch {
-      // 老库可能没有 messages 表
-    }
-    try {
-      db.exec("ALTER TABLE messages ADD COLUMN reasoning TEXT");
-    } catch {
-      // 已经有了
-    }
+    db.exec("UPDATE messages SET chat_id = 'chat' WHERE chat_id = 'main'");
+    addColumnIfMissing("messages", "reasoning", "reasoning TEXT");
     db.exec(`
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
@@ -341,48 +341,19 @@ export class MessageStore {
       announce TEXT NOT NULL DEFAULT ''
       );
     `);
-    try {
-      db.exec("ALTER TABLE messages ADD COLUMN sender_id TEXT");
-    } catch {
-      // 已经有了
-    }
-    try {
-      db.exec("ALTER TABLE messages ADD COLUMN edited_at INTEGER");
-    } catch {
-      // 已经有了
-    }
-    try {
-      try { db.exec("ALTER TABLE guestbook ADD COLUMN reply_to TEXT"); } catch { /* 已有 */ }
-    try { db.exec("ALTER TABLE conversations ADD COLUMN announce TEXT NOT NULL DEFAULT ''"); } catch { /* 已有 */ }
-    db.exec("ALTER TABLE conversations ADD COLUMN members TEXT NOT NULL DEFAULT '[]'");
-    } catch {
-      // 老库已经有这一列
-    }
+    addColumnIfMissing("messages", "sender_id", "sender_id TEXT");
+    addColumnIfMissing("messages", "edited_at", "edited_at INTEGER");
+    addColumnIfMissing("conversations", "announce", "announce TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "members", "members TEXT NOT NULL DEFAULT '[]'");
     // 本对话自己的设置（拟人行为 / 音色）：空 = 跟随全局
-    try {
-      db.exec("ALTER TABLE conversations ADD COLUMN behavior TEXT NOT NULL DEFAULT ''");
-    } catch {
-      // 已有
-    }
-    try {
-      db.exec("ALTER TABLE conversations ADD COLUMN voice TEXT NOT NULL DEFAULT ''");
-    } catch {
-      // 已有
-    }
+    addColumnIfMissing("conversations", "behavior", "behavior TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "voice", "voice TEXT NOT NULL DEFAULT '');
     // v1.4 本对话设置：人格卡 / 对方语言 / 关系 / 对方头像 / 自动翻译
-    for (const sql of [
-      "ALTER TABLE conversations ADD COLUMN persona TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN relationship TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN avatar_media_id TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN auto_translate INTEGER NOT NULL DEFAULT 1",
-    ]) {
-      try {
-        db.exec(sql);
-      } catch {
-        // 已有
-      }
-    }
+    addColumnIfMissing("conversations", "persona", "persona TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "language", "language TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "relationship", "relationship TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "avatar_media_id", "avatar_media_id TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "auto_translate", "auto_translate INTEGER NOT NULL DEFAULT 1");
     db.exec(`
       CREATE TABLE IF NOT EXISTS message_translations (
         message_id TEXT NOT NULL,
@@ -467,6 +438,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         created_at INTEGER NOT NULL
       );
     `);
+    addColumnIfMissing("guestbook", "reply_to", "reply_to TEXT");
     db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
     // Durable deletion tombstones must not be truncated: an offline peer may miss
     // more than 500 deletions before it reconnects.
@@ -607,11 +579,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       );
     `);
     // 每天的心情：老库没有这一列就补上（空 = 没记）
-    try {
-      db.exec("ALTER TABLE diaries ADD COLUMN mood TEXT NOT NULL DEFAULT ''");
-    } catch {
-      // 已经有了
-    }
+    addColumnIfMissing("diaries", "mood", "mood TEXT NOT NULL DEFAULT ''");
     db.exec("CREATE INDEX IF NOT EXISTS idx_diaries_date ON diaries(date);");
     // ---- 日历 / 任务 / 提醒 ----
     // 老库自动补表：只新增，不动已有表的数据
