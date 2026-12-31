@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# Avoid several expensive emulator boots competing for CPU on successive PR pushes.
+concurrency:
+  group: whale-chat-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest

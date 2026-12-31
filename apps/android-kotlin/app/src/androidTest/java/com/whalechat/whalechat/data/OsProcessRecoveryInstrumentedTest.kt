@@ -82,7 +82,7 @@ class OsProcessRecoveryInstrumentedTest {
         assertTrue(
             "recovery probe service did not bind (" + (bindingFailure.get() ?: "no callback") + "); package=" + context.packageName +
                 "; process=" + Process.myPid() + "; see CI android-instrumentation-logcat artifact",
-            connected.await(30, TimeUnit.SECONDS),
+            connected.await(90, TimeUnit.SECONDS),
         )
         assertTrue("recovery probe returned no binder: " + bindingFailure.get(), remotes.peek() != null)
         return Triple(remotes, connection, disconnected)
