@@ -3113,13 +3113,18 @@ export class HostService extends EventEmitter {
       request.method === "GET" &&
       /^\/media\/[a-f0-9]{64}$/.test(url.pathname);
     const queryEntries = [...url.searchParams.entries()];
-    const hasSingleTokenOnly =
-      queryEntries.length === 1 &&
-      queryEntries[0]?.[0] === "token" &&
-      queryEntries[0][1].length > 0;
-    const queryToken = isMediaRead && hasSingleTokenOnly ? queryEntries[0][1] : undefined;
-    if (url.search && (!isMediaRead || !hasSingleTokenOnly)) return false;
-    return this.authorizeMedia(request.headers, queryToken);
+    const queryTokens = url.searchParams.getAll("token");
+    // Ordinary header-authenticated requests may carry their functional
+    // parameters (for example upload name/mime). Only apply the strict
+    // single-token rule when a URL credential is actually present.
+    if (queryTokens.length === 0) return this.authorizeMedia(request.headers);
+    if (
+      !isMediaRead ||
+      queryEntries.length !== 1 ||
+      queryTokens.length !== 1 ||
+      !queryTokens[0]
+    ) return false;
+    return this.authorizeMedia(request.headers, queryTokens[0]);
   }
 
   // ---------------- 状态快照 ----------------
