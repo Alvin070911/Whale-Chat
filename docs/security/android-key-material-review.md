@@ -15,6 +15,7 @@ Impact: a same-network attacker able to observe or modify traffic can capture/re
 
 - Media tokens are derived using a distinct HKDF info value from the long-lived WebSocket/session secret.
 - Query-token authorization is limited to GET requests for a single content-addressed `/media/:sha256` resource.
+- Duplicate `token` parameters and any extra query parameter alongside a query token are rejected; normal header-authenticated upload metadata (`name`/`mime`) remains supported.
 - Query tokens cannot authorize uploads, sticker endpoints, or other state-changing/control endpoints.
 - Device unpairing immediately revokes both Bearer and query media credentials.
 - Media content type, media ID, filename, response headers, and cache policy are hardened.
