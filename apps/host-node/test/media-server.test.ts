@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { matchesMediaToken } from "../src/host.js";
 import {
   contentDisposition,
   detectMediaMime,
@@ -35,5 +36,17 @@ describe("media content validation", () => {
     expect(contentDisposition("report.html")).toContain("attachment;");
     expect(contentDisposition("photo.png", "inline")).toContain("inline;");
     expect(contentDisposition("..\\\\x.html")).not.toContain("..\\\\");
+  });
+});
+
+describe("media bearer authorization", () => {
+  it("accepts only active device tokens and safely rejects wrong values", () => {
+    const active = new Set(["device-token-one", "device-token-two"]);
+    expect(matchesMediaToken("device-token-one", active)).toBe(true);
+    expect(matchesMediaToken("device-token-two", active)).toBe(true);
+    expect(matchesMediaToken("device-token-three", active)).toBe(false);
+    expect(matchesMediaToken("device-token-one-extra", active)).toBe(false);
+    expect(matchesMediaToken("", active)).toBe(false);
+    expect(matchesMediaToken("device-token-one", new Set())).toBe(false);
   });
 });
