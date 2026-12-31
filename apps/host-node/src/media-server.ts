@@ -108,7 +108,7 @@ export class MediaHttpServer {
           const malformed = error instanceof SyntaxError;
           const status = tooLarge ? 413 : malformed ? 400 : 500;
           response.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
-          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : String(error));
+          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : "服务器内部错误");
         } catch {
           // 连接已断
         }
