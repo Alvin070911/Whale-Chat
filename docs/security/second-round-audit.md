@@ -21,7 +21,7 @@
 
 ## 最新完整 CI 验收（2026-12-31）
 
-- 最新 Codex head：`a5e9187cd2520f28a38fb7e2f41e4ce359b2f5444217112ce4036186a061d5df`。
+- 最新完整 CI 所覆盖的代码提交：`a5e9187cd2520f28a38fb7e2f41e4ce359b2f5444217112ce4036186a061d5df`；之后的提交仅更新本审计文档。
 - CI Run [52977508180](https://github.com/Alvin070911/Whale-Chat/actions/runs/52977508180)：`android` 与 `verify` 两个 job 均为 success。
 - Verify Job：npm ci、协议构建、Host 构建、Node 工作区测试、DSH 插件测试、桌面 UI 构建、CSS 检查和 npm audit 全部通过；audit 输出 `found 0 vulnerabilities`。
 - Android Job：Android unit tests / Debug 构建和 Emulator instrumentation 均通过；instrumentation diagnostics artifact 已上传。
