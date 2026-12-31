@@ -1,10 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
-  SecureChannel, WhaleIdentity, WireFrame, b64, deriveSessionSecret, frameFromJson, frameToJson, fromB64, parsePairing,
+  SecureChannel, WhaleIdentity, WireFrame, b64, deriveSessionSecret, frameFromJson, frameToJson, fromB64,
+  parsePairing, unwrapSessionSecret,
 } from "@whale/protocol";
 import { HostService } from "../src/host.js";
 import { resolvePaths } from "../src/paths.js";
@@ -21,6 +23,7 @@ class TestClient {
   channel: SecureChannel | null = null;
   master: Buffer | null = null;
   received: WireFrame[] = [];
+  private pendingClientNonce: Buffer | null = null;
   private constructor(private readonly socket: WebSocket) {}
   static async connect(port: number): Promise<TestClient> {
     const socket = new WebSocket("ws://127.0.0.1:" + port);
@@ -33,18 +36,44 @@ class TestClient {
           if (client.channel) client.received.push(frameFromJson(client.channel.open(json)));
           return;
         }
+        if (json["type"] === "session.init") {
+          const body = json["body"] as Record<string, string>;
+          const nonce = client.pendingClientNonce;
+          if (!client.master || !nonce || body.clientNonce !== b64(nonce)) return;
+          const sessionKey = unwrapSessionSecret(client.master, nonce, {
+            nonce: body.nonce, ciphertext: body.ciphertext, tag: body.tag,
+          });
+          client.channel = SecureChannel.forClient(sessionKey);
+          client.pendingClientNonce = null;
+          return;
+        }
         const frame = frameFromJson(json);
         if (frame.type === "pair.ok") {
+          const nonce = client.pendingClientNonce;
+          if (!nonce || frame.clientNonce !== b64(nonce)) throw new Error("pair handshake nonce mismatch");
           const master = deriveSessionSecret(client.identity, fromB64(frame.serverPublicKey));
           client.master = master;
-          client.channel = SecureChannel.forClient(master);
+          const sessionKey = unwrapSessionSecret(master, nonce, {
+            nonce: frame.nonce, ciphertext: frame.ciphertext, tag: frame.tag,
+          });
+          client.channel = SecureChannel.forClient(sessionKey);
+          client.pendingClientNonce = null;
         }
         client.received.push(frame);
       } catch { /* ignore */ }
     });
     return client;
   }
-  private sendPlain(frame: WireFrame) { this.socket.send(JSON.stringify(frameToJson(frame))); }
+  private sendPlain(frame: WireFrame) {
+    if (frame.type === "hello" || frame.type === "pair.request") {
+      const nonce = randomBytes(32);
+      this.pendingClientNonce = nonce;
+      this.channel = null;
+      this.socket.send(JSON.stringify(frameToJson({ ...frame, clientNonce: b64(nonce) } as WireFrame)));
+      return;
+    }
+    this.socket.send(JSON.stringify(frameToJson(frame)));
+  }
   send(frame: WireFrame) {
     if (!this.channel) return this.sendPlain(frame);
     this.socket.send(JSON.stringify(this.channel.seal(frameToJson(frame))));
