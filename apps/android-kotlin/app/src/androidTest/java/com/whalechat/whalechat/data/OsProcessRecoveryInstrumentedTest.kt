@@ -72,6 +72,10 @@ class OsProcessRecoveryInstrumentedTest {
             }
         }
         val intent = Intent().setComponent(component)
+        // BIND_AUTO_CREATE alone does not promise that Android will recreate a
+        // process-killed bound-only service. Start it as START_STICKY first, then
+        // bind; the OS must recreate this started service after Process.killProcess.
+        assertNotNull("recovery probe startService returned null", context.startService(intent))
         assertTrue(context.bindService(intent, connection, Context.BIND_AUTO_CREATE))
         assertTrue(
             "recovery probe service did not bind (" + (bindingFailure.get() ?: "no callback") + "); package=" + context.packageName +

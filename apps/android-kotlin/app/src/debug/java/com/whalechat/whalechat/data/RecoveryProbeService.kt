@@ -20,6 +20,13 @@ class RecoveryProbeService : Service() {
         Log.i("WhaleRecovery", "probe onCreate pid=" + Process.myPid())
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.i("WhaleRecovery", "probe onStartCommand pid=" + Process.myPid() + " startId=" + startId)
+        // A started sticky service is eligible for Android's documented process
+        // recreation after an OS process kill while a client remains bound.
+        return START_STICKY
+    }
+
     private val messenger by lazy {
         Messenger(
             Handler(Looper.getMainLooper()) { request ->
