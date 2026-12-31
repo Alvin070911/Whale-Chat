@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { Worker } from "node:worker_threads";
 
 import { MessageStore } from "../src/store.js";
 
@@ -35,15 +36,13 @@ describe("MessageStore open and schema recovery", () => {
     }
   });
 
-  it("rejects a corrupt database without leaving it unusable for recovery tooling", () => {
+  it("rejects a corrupt database and allows recovery tooling to replace it", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-corrupt-db-"));
     const dbPath = path.join(dir, "host.sqlite");
     writeFileSync(dbPath, "this is not a sqlite database");
 
     try {
       expect(() => MessageStore.open(dbPath)).toThrow();
-      // Recovery tooling must still be able to move the corrupt file aside and
-      // create a fresh database at the original path after open() has failed.
       const corruptPath = path.join(dir, "host.corrupt");
       renameSync(dbPath, corruptPath);
       const fresh = new DatabaseSync(dbPath);
@@ -57,4 +56,39 @@ describe("MessageStore open and schema recovery", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("waits for a competing SQLite connection holding BEGIN IMMEDIATE", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-busy-timeout-"));
+    const dbPath = path.join(dir, "host.sqlite");
+    const store = MessageStore.open(dbPath);
+    const worker = new Worker(new URL("./fixtures/sqlite-lock-worker.mjs", import.meta.url), {
+      workerData: { dbPath, holdMs: 400 },
+    });
+    let lockedResolve!: () => void;
+    let releasedResolve!: () => void;
+    let failed!: (error: Error) => void;
+    const locked = new Promise<void>((resolve) => { lockedResolve = resolve; });
+    const released = new Promise<void>((resolve) => { releasedResolve = resolve; });
+    const failure = new Promise<never>((_, reject) => { failed = reject; });
+    worker.on("message", (message: { locked?: boolean; released?: boolean; error?: string }) => {
+      if (message.locked) lockedResolve();
+      if (message.released) releasedResolve();
+      if (message.error) failed(new Error(message.error));
+    });
+    worker.once("error", failed);
+
+    try {
+      await Promise.race([locked, failure]);
+      const started = Date.now();
+      store.transaction(() => store.setMeta("busy_timeout_probe", "committed"));
+      const waitedMs = Date.now() - started;
+      expect(waitedMs).toBeGreaterThanOrEqual(250);
+      await Promise.race([released, failure]);
+      expect(store.getMeta("busy_timeout_probe")).toBe("committed");
+    } finally {
+      await worker.terminate().catch(() => 0);
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
 });
