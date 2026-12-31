@@ -44,7 +44,7 @@ jobs:
           chmod +x gradlew
       - name: Run Android unit tests and debug build
         working-directory: apps/android-kotlin
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
       - name: Run Android instrumentation tests on emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
