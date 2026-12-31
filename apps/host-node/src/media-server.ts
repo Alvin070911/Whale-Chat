@@ -1,6 +1,6 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
 import {
@@ -31,6 +31,41 @@ export interface MediaOptions {
   translate?: (messageId: unknown, options?: { force?: boolean }) => unknown;
   /** v1.4：翻译来源连接测试（DeepSeek API）；手机设置页经 47801 调用。 */
   testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
+}
+
+/** Detect only formats whose signatures we can verify; never trust an upload Content-Type. */
+export function detectMediaMime(bytes: Buffer): string {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 6 && ["GIF87a", "GIF89a"].includes(bytes.subarray(0, 6).toString("ascii"))) return "image/gif";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("ascii") === "%PDF-") return "application/pdf";
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = bytes.subarray(8, 12).toString("ascii");
+    if (brand === "avif" || brand === "avis") return "image/avif";
+    return "video/mp4";
+  }
+  if (bytes.length >= 3 && bytes.subarray(0, 3).toString("ascii") === "ID3") return "audio/mpeg";
+  if (bytes.length >= 4 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return "audio/mpeg";
+  if (bytes.length >= 4 && bytes.subarray(0, 4).toString("ascii") === "OggS") return "audio/ogg";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WAVE") return "audio/wav";
+  return "application/octet-stream";
+}
+
+export function sanitizeMediaName(value: string): string {
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, "").replace(/[\/\\]/g, "_").trim().slice(0, 180);
+  return cleaned || "file";
+}
+
+function readMediaMime(file: string): string {
+  const fd = openSync(file, "r");
+  try {
+    const prefix = Buffer.alloc(32);
+    const count = readSync(fd, prefix, 0, prefix.length, 0);
+    return detectMediaMime(prefix.subarray(0, count));
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Media IDs are the lowercase SHA-256 digest of uploaded bytes. */
@@ -96,7 +131,7 @@ export class MediaHttpServer {
     const id = createHash("sha256").update(bytes).digest("hex");
     const file = path.join(this.options.mediaDir, id);
     if (!existsSync(file)) writeFileSync(file, bytes);
-    const record: MediaRecord = { id, name, mime, size: bytes.length };
+    const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
     this.options.store.saveMedia(record);
     return record;
   }
@@ -339,11 +374,18 @@ export class MediaHttpServer {
         return;
       }
       const stat = statSync(file);
+      // Re-detect from disk so legacy database rows cannot reintroduce a
+      // caller-controlled MIME type. Only verified raster images render inline.
+      const mime = readMediaMime(file);
+      const inline = mime === "image/png" || mime === "image/jpeg" ||
+        mime === "image/gif" || mime === "image/webp" || mime === "image/avif";
       response.writeHead(200, {
-        "content-type": record.mime,
+        "content-type": mime,
         "content-length": String(stat.size),
-        // HTTP 头只能是 ASCII，中文名走 RFC 5987 的 filename*
-        "content-disposition": contentDisposition(record.name),
+        "content-disposition": contentDisposition(record.name, inline ? "inline" : "attachment"),
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cache-control": "private, no-store",
       });
       const stream = createReadStream(file);
       stream.on("error", () => response.destroy());
@@ -356,9 +398,10 @@ export class MediaHttpServer {
   }
 }
 
-export function contentDisposition(name: string): string {
-  const ascii = name.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
-  return 'inline; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(name);
+export function contentDisposition(name: string, disposition: "inline" | "attachment" = "attachment"): string {
+  const safeName = sanitizeMediaName(name);
+  const ascii = safeName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+  return disposition + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(safeName);
 }
 
 export class RequestBodyTooLargeError extends Error {
