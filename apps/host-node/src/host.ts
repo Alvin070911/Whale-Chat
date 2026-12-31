@@ -127,7 +127,7 @@ export function conversationFieldsFrom(raw: Record<string, unknown>): Conversati
   return fields;
 }
 import { loadIdentity } from "./identity.js";
-import { MediaHttpServer } from "./media-server.js";
+import { MediaHttpServer, detectMediaMime, sanitizeMediaName } from "./media-server.js";
 import { LocalApiServer } from "./api-server.js";
 
 export type HostState = "stopped" | "starting" | "running" | "failed";
@@ -2404,7 +2404,7 @@ export class HostService extends EventEmitter {
     const id = sha256Hex(bytes);
     const file = path.join(this.paths.mediaDir, id);
     if (!existsSync(file)) writeFileSync(file, bytes);
-    const record: MediaRecord = { id, name, mime, size: bytes.length };
+    const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
     this.store.saveMedia(record);
     return record;
   }
