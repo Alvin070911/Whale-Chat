@@ -128,6 +128,21 @@ describe("API token validation", () => {
   });
 });
 
+describe("API error redaction", () => {
+  it("does not return parser details from malformed chat imports", async () => {
+    const { host, base } = await boot();
+    const response = await fetch(base + "/import", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-whale-token": host.apiToken },
+      body: '{"broken":',
+    });
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body).toEqual({ error: "导入失败，请检查 JSON 格式和文件内容" });
+    expect(JSON.stringify(body)).not.toContain("SyntaxError");
+  });
+});
+
 describe("public media serving safety", () => {
   it("validates content IDs and ignores caller MIME when serving local media", async () => {
     const { host, base } = await boot();
