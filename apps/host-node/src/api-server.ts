@@ -50,7 +50,7 @@ export class LocalApiServer {
           (error as { name?: string }).name === "RequestBodyTooLargeError";
         const malformed = error instanceof SyntaxError;
         this.json(response, tooLarge ? 413 : malformed ? 400 : 500, {
-          error: tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : String(error),
+          error: tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : "服务器内部错误",
         });
       });
     });
