@@ -367,6 +367,7 @@ export class HostService extends EventEmitter {
     super();
     this.paths = paths;
     this.store = MessageStore.open(paths.dbPath);
+    try {
     this.loadApiToken();
     this.identity = loadIdentity(paths);
     this.decoDir = resolveDecoDir();
@@ -407,6 +408,10 @@ export class HostService extends EventEmitter {
       dayInfo: (from, to) => this.holiday.days(from, to),
       festivalNames: (date) => this.holiday.festivalNames(date),
     });
+    } catch (error) {
+      try { this.store.close(); } catch { /* preserve the initialization error */ }
+      throw error;
+    }
   }
 
   /** 数据库自检 + 定期备份：静默丢数据是最难被发现的故障，启动时先兜一层。 */

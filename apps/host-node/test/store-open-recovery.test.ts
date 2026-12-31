@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import { Worker } from "node:worker_threads";
 
 import { MessageStore } from "../src/store.js";
+import { HostService, type HostServiceOptions } from "../src/host.js";
+import { resolvePaths } from "../src/paths.js";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
   DatabaseSync: new (path: string) => {
@@ -99,4 +101,23 @@ describe("MessageStore open and schema recovery", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 10000);
+
+  it("closes the store when HostService construction fails after opening SQLite", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-host-constructor-failure-"));
+    const paths = resolvePaths(dir);
+    const options = Object.defineProperty({}, "linkPreviewFetch", {
+      get() { throw new Error("forced constructor failure"); },
+    }) as HostServiceOptions;
+    try {
+      expect(() => new HostService(paths, options)).toThrow("forced constructor failure");
+      const reopened = MessageStore.open(paths.dbPath);
+      try {
+        expect(reopened.integrityCheck()).toBe("ok");
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
