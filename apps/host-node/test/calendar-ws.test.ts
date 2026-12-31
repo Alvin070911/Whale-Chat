@@ -10,6 +10,7 @@ import {
   WhaleIdentity,
   WireFrame,
   b64,
+  createClientHelloProof,
   deriveSessionSecret,
   unwrapSessionSecret,
   frameFromJson,
@@ -99,7 +100,14 @@ class TestClient {
       const nonce = randomBytes(32);
       this.pendingClientNonce = nonce;
       this.channel = null;
-      this.socket.send(JSON.stringify(frameToJson({ ...frame, clientNonce: b64(nonce) } as WireFrame)));
+      const withNonce = frame.type === "hello"
+        ? {
+            ...frame,
+            clientNonce: b64(nonce),
+            proof: b64(this.master ? createClientHelloProof(this.master, frame.deviceId, nonce) : randomBytes(32)),
+          } as WireFrame
+        : { ...frame, clientNonce: b64(nonce) } as WireFrame;
+      this.socket.send(JSON.stringify(frameToJson(withNonce)));
       return;
     }
     this.socket.send(JSON.stringify(frameToJson(frame)));
