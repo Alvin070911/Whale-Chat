@@ -5,13 +5,15 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   refresh-lock:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -27,6 +29,17 @@ jobs:
       - name: Print npm resolver diagnostics on failure
         if: failure()
         run: cat /home/runner/.npm/_logs/*debug-0.log || true
+      - name: Audit regenerated dependency tree
+        run: npm audit --registry=https://registry.npmjs.org/ --audit-level=high
+      - name: Commit verified lockfile to Codex
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package-lock.json
+          if ! git diff --cached --quiet; then
+            git commit -m "security(deps): refresh audited dependency lockfile"
+            git push origin HEAD:refs/heads/Codex
+          fi
       - name: Export regenerated lockfile
         uses: actions/upload-artifact@v4
         with:
