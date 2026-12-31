@@ -120,6 +120,63 @@ class WhaleClientDeletionSyncInstrumentedTest {
         }
     }
     @Test
+    fun repeatedConnectIsIdempotentAndExplicitReconnectWorksAfterDisconnect() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val helloCount = CountDownLatch(2)
+        val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            repeat(2) {
+                server.enqueue(
+                    MockResponse().withWebSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                                if (type == "hello") {
+                                    val number = requests.incrementAndGet()
+                                    helloCount.countDown()
+                                    if (number == 1) webSocket.close(1001, "simulate-first-network-loss")
+                                }
+                            }
+                        },
+                    ),
+                )
+            }
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "reconnect-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            client.connect()
+            assertFalse("pull refresh must not open another socket while connecting", client.pullRefresh())
+            assertTrue("first WebSocket hello was not received", helloCount.await(20, TimeUnit.SECONDS))
+            Thread.sleep(300)
+            client.disconnect()
+            Thread.sleep(2_500)
+            assertEquals("duplicate connect or canceled retry opened an extra WebSocket", 1, server.requestCount)
+
+            client.connect()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+            while (server.requestCount < 2 && System.nanoTime() < deadline) Thread.sleep(50)
+            assertEquals("explicit reconnect after disconnect should create one fresh socket", 2, server.requestCount)
+        } finally {
+            client.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
     fun disposeCancelsScheduledReconnectAndReleasesSocketResources() {
         context.deleteDatabase("whalechat.db")
         val server = MockWebServer()
