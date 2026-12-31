@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,7 +13,9 @@ import {
   WhaleMessage,
   WireFrame,
   b64,
+  deriveMediaToken,
   deriveSessionSecret,
+  unwrapSessionSecret,
   frameFromJson,
   frameToJson,
   fromB64,
@@ -31,6 +34,7 @@ class TestClient {
   channel: SecureChannel | null = null;
   master: Buffer | null = null;
   received: WireFrame[] = [];
+  private pendingClientNonce: Buffer | null = null;
 
   private constructor(private readonly socket: WebSocket) {}
 
@@ -52,15 +56,44 @@ class TestClient {
       this.received.push(frameFromJson(this.channel.open(json)));
       return;
     }
+    if (json["type"] === "session.init") {
+      const body = json["body"] as Record<string, string>;
+      const nonce = this.pendingClientNonce;
+      if (!this.master || !nonce || body.clientNonce !== b64(nonce)) return;
+      const sessionKey = unwrapSessionSecret(this.master, nonce, {
+        nonce: body.nonce,
+        ciphertext: body.ciphertext,
+        tag: body.tag,
+      });
+      this.channel = SecureChannel.forClient(sessionKey);
+      this.pendingClientNonce = null;
+      return;
+    }
     const frame = frameFromJson(json);
     if (frame.type === "pair.ok") {
+      const nonce = this.pendingClientNonce;
+      if (!nonce || frame.clientNonce !== b64(nonce)) throw new Error("pair handshake nonce mismatch");
       this.master = deriveSessionSecret(this.identity, fromB64(frame.serverPublicKey));
-      this.channel = SecureChannel.forClient(this.master);
+      const sessionKey = unwrapSessionSecret(this.master, nonce, {
+        nonce: frame.nonce,
+        ciphertext: frame.ciphertext,
+        tag: frame.tag,
+      });
+      this.channel = SecureChannel.forClient(sessionKey);
+      this.pendingClientNonce = null;
     }
     this.received.push(frame);
   }
 
   sendPlain(frame: WireFrame): void {
+    if (frame.type === "hello" || frame.type === "pair.request") {
+      const nonce = randomBytes(32);
+      this.pendingClientNonce = nonce;
+      this.channel = null;
+      const withNonce = { ...frame, clientNonce: b64(nonce) } as WireFrame;
+      this.socket.send(JSON.stringify(frameToJson(withNonce)));
+      return;
+    }
     this.socket.send(JSON.stringify(frameToJson(frame)));
   }
 
@@ -343,7 +376,7 @@ describe("host-node 与手机端协议互通", () => {
     await client.pair(host.pairingCode!);
     expect(host.phoneOnline).toBe(true);
     expect(client.master).toBeTruthy();
-    expect(host.mediaToken).toBe(b64(client.master!));
+    expect(host.mediaToken).toBe(b64(deriveMediaToken(client.master!)));
     const conversations = await client.waitFor("conversations");
     expect(conversations.type === "conversations" && conversations.conversations.length).toBeGreaterThanOrEqual(2);
     client.close();
