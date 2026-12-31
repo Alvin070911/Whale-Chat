@@ -15,30 +15,24 @@
 | SSRF | IPv6 IETF special-purpose `2001::/23` 范围加入拦截 | `apps/host-node/test/link-preview.test.ts` |
 | 异常泄漏 | 媒体服务内部异常不再将原始异常字符串返回客户端 | `apps/host-node/src/media-server.ts` |
 | 依赖下载来源 | 锁文件的 280 个 npmmirror tarball URL 已统一替换为官方 `registry.npmjs.org`；integrity 字段保持不变 | `package-lock.json` |
-| WebSocket 依赖 | 将 `ws` 从 8.23.0 更新到修复版 8.23.4，保留现有 `^8.18.0` 兼容范围 | `package-lock.json`；CI 安装/测试待验 |
+| WebSocket 依赖 | 将 `ws` 更新到 8.23.4，保留现有 `^8.18.0` 兼容范围 | `package-lock.json`；依赖安装与 audit 已通过 |
+| 测试工具链 | 三个 workspace 的 Vitest 统一升级至 4.1.12；Vite 升级至 6.4.6；esbuild 升级至 0.25.12；锁文件解析到 Electron 45.8.3 | `package.json`、`package-lock.json`；npm ci 与 npm audit 已通过 |
 
 ## CI 证据
 
-最新审计基线运行：[`52972570607`](https://github.com/Alvin070911/Whale-Chat/actions/runs/52972570607)。
+依赖修复验证运行：[`52974703890`](https://github.com/Alvin070911/Whale-Chat/actions/runs/52974703890)。
 
-- Verify：协议构建、Host TypeScript 构建、工作区测试、DSH 插件测试、桌面 UI 构建、CSS 检查全部通过。
-- 上次完整审计 run `52972570607` 的 Verify 最后一步 `npm audit --audit-level=high` 失败：9 项漏洞（3 Critical、3 High、3 Moderate）。
-- 随后已将 `ws` 更新到 8.23.4，并移除桌面 workspace 对易受影响 Electron 33 的重复依赖，改用根 workspace 已声明的 Electron 45.3.2；这两项尚未获得新的 npm audit 结果确认。
-- Android：单元测试与 Debug 构建通过；API 35 Emulator instrumentation 当时仍在运行，必须以最终 job 结果和测试报告为准。
-- 本轮更换锁文件 registry 后会触发新 CI；旧 run 不代表新锁文件已通过安装验证。
+- 使用 Node 22 + npm 11 重新解析锁文件；`npm ci --ignore-scripts --no-audit --no-fund` 成功。
+- `npm audit --registry=https://registry.npmjs.org/ --audit-level=high` 输出 **found 0 vulnerabilities**。
+- 已将生成的 `package-lock.json` 提交至 `Codex`，提交：`d2d025b`（`security(deps): refresh audited dependency lockfile`）。
+- 该运行验证的是依赖安装和安全审计，不等同于完整 Node/桌面/Android 功能 CI；后续完整 CI 必须针对最新提交再次通过。
+- 历史 Android API 35 Emulator instrumentation 曾通过 12 项测试，但本轮依赖升级后的 Android unit/build/instrumentation 仍需最新 CI 结果确认；真实物理设备验收仍需本地执行。
 
 ## 未解决的发布阻断项
 
 ### P0：依赖安全
 
-当前 npm audit 报告中的主要依赖链：
-
-- `tinypool`：Critical；通过 Vitest 测试工具链引入。
-- `electron` 33.4.11 与 `extract-zip` 2.0.1：旧锁文件中的 High 风险来源；已移除 workspace 内 Electron 33 和对应 extract-zip 锁节点，改由根 Electron 45.3.2 提供运行/打包命令，等待 CI 确认安装树与审计结果。
-- `ws`：旧版本 8.23.0 存在 High advisories；已更新至 8.23.4（上游修复版），等待 CI 确认。
-- `vite` / `esbuild` / `@vitest/mocker`：Moderate，涉及构建和测试工具链。
-
-不能执行 `npm audit fix --force` 后直接视为修复：当前 npm 建议会跨越 Vitest、Electron 等主版本。必须逐项升级、更新 lockfile，再执行完整测试和桌面打包；audit 必须保持阻断，不得降低阈值或忽略失败。
+最新锁文件的 npm audit 已报告 **0 vulnerabilities**。Vitest / Vite / esbuild 已升级到修复版本；Electron 45.8.3 与 ws 8.23.4 已进入锁文件。仍须以最新完整 CI 验证构建、测试与运行时兼容性。不得降低 audit 阈值或忽略失败。
 
 ### P0：媒体 HTTP 明文传输
 
@@ -54,4 +48,4 @@
 
 ## 结论
 
-本轮已完成 API/媒体鉴权、媒体内容类型和路径安全、设备撤销、SSRF IPv6 与异常信息泄漏等代码级工作，并加强依赖下载来源；另已更新 ws 和移除易受影响的 Electron 33 重复依赖。**本审计尚未通过发布门禁**：依赖修复必须由最新 npm audit 确认，Vitest/Vite 工具链漏洞与媒体 HTTP 明文传输仍未解决；Android instrumentation 以最新 CI 结果为准。
+API/媒体鉴权、媒体内容类型和路径安全、设备撤销、SSRF IPv6、异常信息泄漏及依赖漏洞修复已完成代码级处理；最新依赖锁文件的安装与 npm audit 已通过（0 vulnerabilities）。**本审计仍未达到发布验收 100%**：媒体 HTTP 明文传输/TLS、Android Keystore 全链路审计、真实物理设备网络与后台恢复验收，以及最新完整 CI 仍是未关闭项目。
