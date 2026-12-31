@@ -1194,6 +1194,15 @@ describe("host-node 与手机端协议互通", () => {
     const beforeQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token));
     expect(beforeQuery.status).toBe(200);
 
+    // Reject duplicate token keys and unrelated query parameters to avoid
+    // ambiguous parsing and accidental credential forwarding.
+    const duplicateQuery = await fetch(
+      mediaUrl + "?token=" + encodeURIComponent(token) + "&token=" + encodeURIComponent(token),
+    );
+    expect(duplicateQuery.status).toBe(401);
+    const mixedQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token) + "&download=1");
+    expect(mixedQuery.status).toBe(401);
+
     // Query credentials are permitted only for GET /media/:sha256 (video playback).
     // They must not authorize uploads or state-changing/control endpoints.
     const queryUpload = await fetch(
