@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 declare const __dirname: string;
 
@@ -217,7 +218,7 @@ function createWindow(): void {
     try {
       const parsed = new URL(value);
       if (isDev) return parsed.protocol === "http:" && parsed.hostname === "localhost" && parsed.port === "5174";
-      return parsed.protocol === "file:";
+      return parsed.protocol === "file:" && path.resolve(fileURLToPath(parsed)) === path.resolve(path.join(appRoot(), "dist", "index.html"));
     } catch {
       return false;
     }
@@ -436,7 +437,17 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
   compressVideo(payload.path, { maxHeight: payload.maxHeight, crf: payload.crf }),
 );
 
-  ipcMain.handle("shell:openExternal", (_event, url: string) => shell.openExternal(url));
+  ipcMain.handle("shell:openExternal", (_event, value: unknown) => {
+    if (typeof value !== "string" || value.length > 4096) return false;
+    try {
+      const parsed = new URL(value);
+      if ((parsed.protocol !== "https:" && parsed.protocol !== "mailto:") ||
+          parsed.username || parsed.password) return false;
+      return shell.openExternal(parsed.toString());
+    } catch {
+      return false;
+    }
+  });
 
   ipcMain.handle("app:loginItem", (_event, enabled: boolean) => {
     app.setLoginItemSettings({ openAtLogin: enabled, path: process.execPath });
