@@ -124,7 +124,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         context.deleteDatabase("whalechat.db")
         val server = MockWebServer()
         val hello = CountDownLatch(1)
-        val closed = CountDownLatch(1)
+        val closing = CountDownLatch(1)
         val ack = AtomicBoolean(false)
         val closeCode = AtomicReference<Int?>(null)
         val prefs = AppPrefs(context)
@@ -158,9 +158,10 @@ class WhaleClientDeletionSyncInstrumentedTest {
                             }
                         }
 
-                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                             closeCode.set(code)
-                            closed.countDown()
+                            closing.countDown()
+                            webSocket.close(code, reason)
                         }
                     },
                 ),
@@ -174,7 +175,14 @@ class WhaleClientDeletionSyncInstrumentedTest {
 
             client.connect()
             assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
-            assertTrue("client did not close after local SQLite transaction failure", closed.await(20, TimeUnit.SECONDS))
+            val errorDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+            while (!client.error.value.orEmpty().contains("本地数据库写入失败") && System.nanoTime() < errorDeadline) {
+                Thread.sleep(25)
+            }
+            assertTrue("SQLite failure was not surfaced by the client: " + client.error.value,
+                client.error.value.orEmpty().contains("本地数据库写入失败"))
+            assertTrue("client did not send a WebSocket close frame after SQLite failure",
+                closing.await(10, TimeUnit.SECONDS))
             assertEquals(1011, closeCode.get())
             assertFalse("must never ACK a deletion snapshot whose local commit failed", ack.get())
             assertEquals("must-remain-until-commit", store.recent(10).single().id)
@@ -193,7 +201,9 @@ class WhaleClientDeletionSyncInstrumentedTest {
     fun repeatedConnectIsIdempotentAndExplicitReconnectWorksAfterDisconnect() {
         context.deleteDatabase("whalechat.db")
         val server = MockWebServer()
-        val helloCount = CountDownLatch(2)
+        // Only the first hello is expected before this test explicitly disconnects
+        // and cancels the automatic retry; the second hello belongs to the later connect().
+        val helloCount = CountDownLatch(1)
         val requests = java.util.concurrent.atomic.AtomicInteger(0)
         val prefs = AppPrefs(context)
         prefs.clearPairing()
