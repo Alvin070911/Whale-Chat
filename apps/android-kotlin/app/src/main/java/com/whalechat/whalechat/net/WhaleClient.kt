@@ -1116,8 +1116,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             "session.init" -> {
                 val saved = master ?: prefs.master() ?: throw ProtocolException("缺少长期配对密钥")
                 val clientNonce = pendingClientNonce ?: throw ProtocolException("收到过期的会话握手")
-                val echoedNonce = frame.str("clientNonce") ?: throw ProtocolException("会话握手缺少客户端随机数")
-                if (!MessageDigest.isEqual(clientNonce, Base64.decode(echoedNonce))) {
+                val echoedNonce = handshakeBytes(frame, "clientNonce")
+                if (!MessageDigest.isEqual(clientNonce, echoedNonce)) {
                     throw ProtocolException("会话握手随机数不匹配")
                 }
                 val sessionKey = Crypto.unwrapSessionSecret(
