@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   WhaleIdentity, SecureChannel, deriveSessionSecret, deriveMediaToken,
-  wrapSessionSecret, unwrapSessionSecret,
+  wrapSessionSecret, unwrapSessionSecret, createClientHelloProof, verifyClientHelloProof,
 } from "../src/index.js";
 import { VECTOR } from "./vectors.js";
 
@@ -82,6 +82,17 @@ describe("安全通道（与 Dart 端字节兼容）", () => {
       ...wrappedA,
       ciphertext: Buffer.from(randomBytes(64)).toString("base64"),
     })).toThrow();
+  });
+
+  it("paired-device hello proof binds the device ID and fresh client nonce", () => {
+    const master = Buffer.from(Array.from({ length: 64 }, (_, i) => i));
+    const nonce = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 32));
+    const proof = createClientHelloProof(master, "device-test", nonce);
+    expect(proof.toString("base64")).toBe("DfmzJI4wf5OG99/2OYN9adSyxJ4NRQwzlS/Eb9KjAvI=");
+    expect(verifyClientHelloProof(master, "device-test", nonce, proof)).toBe(true);
+    expect(verifyClientHelloProof(master, "other-device", nonce, proof)).toBe(false);
+    expect(verifyClientHelloProof(master, "device-test", randomBytes(32), proof)).toBe(false);
+    expect(verifyClientHelloProof(master, "device-test", nonce, randomBytes(32))).toBe(false);
   });
 
   it("媒体 Bearer Token 与长期共享密钥分离且具有独立用途", () => {
