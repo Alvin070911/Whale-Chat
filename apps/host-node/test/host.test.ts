@@ -90,9 +90,9 @@ class TestClient {
     this.received.push(frame);
   }
 
-  sendPlain(frame: WireFrame): void {
+  sendPlain(frame: WireFrame, nonceOverride?: Buffer): void {
     if (frame.type === "hello" || frame.type === "pair.request") {
-      const nonce = randomBytes(32);
+      const nonce = nonceOverride ?? randomBytes(32);
       this.pendingClientNonce = nonce;
       this.channel = null;
       const withNonce = frame.type === "hello"
@@ -425,6 +425,36 @@ describe("host-node 与手机端协议互通", () => {
     await reconnected.waitForNext("pong", beforePing);
     reconnected.close();
     client.close();
+  });
+
+  it("拒绝重放已成功使用过的客户端握手随机数", async () => {
+    const paired = await pairNew("重放防护手机", "1.5.0");
+    if (!paired.deviceId || !paired.master) throw new Error("paired device credentials missing");
+    const nonce = randomBytes(32);
+    const hello: WireFrame = {
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "重放防护手机",
+      platform: "android",
+      appVersion: "1.5.0",
+      since: 0,
+    };
+    const first = await TestClient.connect(host.wsPort, paired.identity);
+    first.master = paired.master;
+    first.sendPlain(hello, nonce);
+    await first.waitFor("welcome");
+
+    const replay = await TestClient.connect(host.wsPort, paired.identity);
+    replay.master = paired.master;
+    replay.sendPlain(hello, nonce);
+    const denied = await replay.waitFor("error");
+    expect(denied.type).toBe("error");
+    if (denied.type === "error") expect(denied.code).toBe("replay");
+    expect(host.phoneOnline).toBe(true);
+
+    replay.close();
+    first.close();
+    paired.close();
   });
 
   it("拒绝仅伪造已配对设备 ID、但没有长期密钥证明的重连", async () => {
