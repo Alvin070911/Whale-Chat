@@ -110,12 +110,21 @@ function simpleAnswers(meta: any): Record<string, { selected: string[] }> {
 
 describe("API token validation", () => {
   it("rejects missing, duplicate, wrong-length and incorrect tokens", async () => {
-    const { host } = await boot();
+    const { host, base } = await boot();
     expect(host.checkToken({})).toBe(false);
     expect(host.checkToken({ "x-whale-token": [host.apiToken, "attacker"] })).toBe(false);
     expect(host.checkToken({ "x-whale-token": host.apiToken.slice(1) })).toBe(false);
     expect(host.checkToken({ "x-whale-token": host.apiToken + "x" })).toBe(false);
     expect(host.checkToken({ "x-whale-token": host.apiToken })).toBe(true);
+
+    // Query tokens are reserved for native EventSource streams; ordinary API
+    // routes must not accept credentials in URLs where they can leak into logs.
+    const queryOnly = await fetch(base + "/devices?token=" + encodeURIComponent(host.apiToken));
+    expect(queryOnly.status).toBe(401);
+    const headerAuth = await fetch(base + "/devices", {
+      headers: { "x-whale-token": host.apiToken },
+    });
+    expect(headerAuth.status).toBe(200);
   });
 });
 
