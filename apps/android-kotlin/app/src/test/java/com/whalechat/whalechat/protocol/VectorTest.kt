@@ -99,6 +99,36 @@ class VectorTest {
     }
 
     @Test
+    fun wrappedSessionSecretMatchesSharedProtocolVector() {
+        val master = bytes("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==")
+        val clientNonce = bytes("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=")
+        val session = bytes("QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fw==")
+        val unwrapped = Crypto.unwrapSessionSecret(
+            master,
+            clientNonce,
+            bytes("AAECAwQFBgcICQoL"),
+            bytes("/E0KwRgEZGxZhVPZwD4x3hFEqFoTKPWpBcC1M95vtIB+0gvY+xMe3CrdMno7OwxJeplYHNPLKlDiiS7/1YAHng=="),
+            bytes("0tpyqgz3p4JHPcDy99kWOw=="),
+        )
+        assertEquals(Base64.encode(session), Base64.encode(unwrapped))
+        var rejected = false
+        try {
+            Crypto.unwrapSessionSecret(master, ByteArray(32), bytes("AAECAwQFBgcICQoL"),
+                bytes("/E0KwRgEZGxZhVPZwD4x3hFEqFoTKPWpBcC1M95vtIB+0gvY+xMe3CrdMno7OwxJeplYHNPLKlDiiS7/1YAHng=="),
+                bytes("0tpyqgz3p4JHPcDy99kWOw=="))
+        } catch (_: ProtocolException) {
+            rejected = true
+        }
+        assertTrue(rejected)
+    }
+
+    @Test
+    fun mediaTokenMatchesDomainSeparatedVector() {
+        val master = bytes("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==")
+        assertEquals("NNASLfLD8WKaqBt3+62f2yvQxMdIM8MyO1m1rbWsf0E=", Base64.encode(Crypto.deriveMediaToken(master)))
+    }
+
+    @Test
     fun messageRoundTrip() {
         val raw = """
             {"id":"m-vector","chatId":"ai:default","sender":"mobile","ts":1763000000000,"seq":42,
