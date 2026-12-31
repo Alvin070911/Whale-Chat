@@ -58,10 +58,25 @@ class AppPrefs(context: Context) {
         return String(cipher.doFinal(encrypted), Charsets.UTF_8)
     }
 
+    private fun invalidateStoredKeyMaterial() {
+        clearPairingMaterial()
+        synchronized(KEY_LOCK) {
+            val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+        }
+    }
+
     /** Migrate legacy plaintext values once, then keep only authenticated ciphertext. */
     private fun readSecret(name: String): String? {
         val encrypted = prefs.getString("$name.enc", null)
-        if (encrypted != null) return runCatching { decryptSecret(name, encrypted) }.getOrNull()
+        if (encrypted != null) {
+            return runCatching { decryptSecret(name, encrypted) }.getOrElse {
+                // A missing/invalidated Keystore key or modified ciphertext must not silently
+                // create a new device identity while retaining the old pairing.
+                invalidateStoredKeyMaterial()
+                null
+            }
+        }
 
         val legacy = prefs.getString(name, null) ?: return null
         writeSecret(name, legacy)
@@ -288,6 +303,7 @@ class AppPrefs(context: Context) {
     fun clearPairing() {
         paired = false
     }
+
     companion object {
         private const val ANDROID_KEY_STORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "com.whalechat.whalechat.preferences.v1"
