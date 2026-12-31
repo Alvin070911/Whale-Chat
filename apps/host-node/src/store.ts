@@ -829,36 +829,40 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
   /** Record the highest event sequence actually sent to a currently paired device. */
   markDeletionEventsDelivered(deviceId: string, generation: string, through: number): boolean {
-    const state = this.deletionLedgerState();
-    if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
-        through < state.compactedThrough || through > state.currentSequence ||
-        !this.findPeer(deviceId)) return false;
-    const result = this.db.prepare(
-      "UPDATE deletion_devices SET delivered_seq = MAX(delivered_seq, ?) WHERE device_id = ? AND generation = ?",
-    ).run(through, deviceId, generation);
-    if (Number(result.changes) > 0) return true;
-    const existing = this.db.prepare(
-      "SELECT delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
-    ).get(deviceId, generation) as Row | undefined;
-    return !!existing && int(existing, "delivered_seq") >= through;
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
+          through < state.compactedThrough || through > state.currentSequence ||
+          !this.findPeer(deviceId)) return false;
+      const result = this.db.prepare(
+        "UPDATE deletion_devices SET delivered_seq = MAX(delivered_seq, ?) WHERE device_id = ? AND generation = ?",
+      ).run(through, deviceId, generation);
+      if (Number(result.changes) > 0) return true;
+      const existing = this.db.prepare(
+        "SELECT delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+      ).get(deviceId, generation) as Row | undefined;
+      return !!existing && int(existing, "delivered_seq") >= through;
+    });
   }
 
   /** Accept only monotonic ACKs bounded by the sequence the host actually delivered. */
   acknowledgeDeletionCursor(deviceId: string, generation: string, through: number): boolean {
-    const state = this.deletionLedgerState();
-    if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
-        through < state.compactedThrough || through > state.currentSequence) return false;
-    const current = this.db.prepare(
-      "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
-    ).get(deviceId, generation) as Row | undefined;
-    if (!current) return false;
-    const acknowledged = int(current, "acknowledged_seq");
-    const delivered = int(current, "delivered_seq");
-    if (through < acknowledged || through > delivered) return false;
-    this.db.prepare(
-      "UPDATE deletion_devices SET acknowledged_seq = ? WHERE device_id = ? AND generation = ?",
-    ).run(through, deviceId, generation);
-    return true;
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
+          through < state.compactedThrough || through > state.currentSequence) return false;
+      const current = this.db.prepare(
+        "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+      ).get(deviceId, generation) as Row | undefined;
+      if (!current) return false;
+      const acknowledged = int(current, "acknowledged_seq");
+      const delivered = int(current, "delivered_seq");
+      if (through < acknowledged || through > delivered) return false;
+      this.db.prepare(
+        "UPDATE deletion_devices SET acknowledged_seq = ? WHERE device_id = ? AND generation = ?",
+      ).run(through, deviceId, generation);
+      return true;
+    });
   }
 
   /** A reconnect cursor must match this host generation and cannot exceed its durable ACK. */
