@@ -119,6 +119,27 @@ describe("API token validation", () => {
   });
 });
 
+describe("public media serving safety", () => {
+  it("validates content IDs and ignores caller MIME when serving local media", async () => {
+    const { host, base } = await boot();
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const image = await host.saveMedia(png, "../photo.png", "text/html");
+    const imageResponse = await fetch(base + "/media/" + image.id);
+    expect(imageResponse.status).toBe(200);
+    expect(imageResponse.headers.get("content-type")).toBe("image/png");
+    expect(imageResponse.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(imageResponse.headers.get("content-disposition")).toContain("inline;");
+    expect(image.name).toBe(".._photo.png");
+
+    const html = await host.saveMedia(Buffer.from("<script>alert(1)</script>"), "payload.html", "image/png");
+    const htmlResponse = await fetch(base + "/media/" + html.id);
+    expect(htmlResponse.status).toBe(200);
+    expect(htmlResponse.headers.get("content-type")).toBe("application/octet-stream");
+    expect(htmlResponse.headers.get("content-disposition")).toContain("attachment;");
+    expect((await fetch(base + "/media/../../api-token")).status).toBe(404);
+  });
+});
+
 describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
   it("POST/PATCH /conversations 新字段往返，空串清空，非法值归一化", async () => {
     const { call } = await boot();
