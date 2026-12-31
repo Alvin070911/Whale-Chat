@@ -1095,7 +1095,7 @@ describe("host-node 与手机端协议互通", () => {
 
   it("媒体上传下载：Bearer 会话密钥鉴权", async () => {
     const client = await pairNew();
-    const token = b64(client.master!);
+    const token = b64(deriveMediaToken(client.master!));
     const body = Buffer.from("hello media");
     const upload = await fetch(
       "http://127.0.0.1:" + host.mediaPort + "/upload?name=a.txt&mime=text/plain",
@@ -1120,7 +1120,7 @@ describe("host-node 与手机端协议互通", () => {
     const client = await pairNew("请求体限制测试设备");
     const response = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
       method: "POST",
-      headers: { authorization: "Bearer " + b64(client.master!) },
+      headers: { authorization: "Bearer " + b64(deriveMediaToken(client.master!)) },
       body: "x".repeat(128 * 1024 + 1),
     });
     expect(response.status).toBe(413);
@@ -1129,7 +1129,7 @@ describe("host-node 与手机端协议互通", () => {
 
   it("媒体下载：中文文件名不能让响应头崩掉", async () => {
     const client = await pairNew();
-    const token = b64(client.master!);
+    const token = b64(deriveMediaToken(client.master!));
     const name = "月が綺麗ねと言われたいMS PGothic.ttf";
     const upload = await fetch(
       "http://127.0.0.1:" + host.mediaPort + "/upload?name=" + encodeURIComponent(name) + "&mime=font/ttf",
@@ -1158,7 +1158,7 @@ describe("host-node 与手机端协议互通", () => {
 
       const mediaResponse = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
         method: "POST",
-        headers: { authorization: "Bearer " + b64(client.master!) },
+        headers: { authorization: "Bearer " + b64(deriveMediaToken(client.master!)) },
         body: "{invalid",
       });
       expect(mediaResponse.status).toBe(400);
@@ -1170,7 +1170,7 @@ describe("host-node 与手机端协议互通", () => {
 
   it("媒体上传中途断连后服务继续可用且不写入残缺文件", async () => {
     const client = await pairNew("媒体断连测试设备");
-    const token = b64(client.master!);
+    const token = b64(deriveMediaToken(client.master!));
     const socket = connect({ port: host.mediaPort, host: "127.0.0.1" });
     try {
       await new Promise<void>((resolve, reject) => {
