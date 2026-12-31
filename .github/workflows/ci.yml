@@ -48,6 +48,15 @@ jobs:
       - name: Run Android unit tests and debug build
         working-directory: apps/android-kotlin
         run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+      - name: Grant runner access to KVM
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::KVM device /dev/kvm is unavailable on this runner."
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          ls -l /dev/kvm
       - name: Run Android instrumentation tests on emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
