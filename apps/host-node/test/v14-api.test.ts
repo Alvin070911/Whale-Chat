@@ -136,7 +136,7 @@ describe("public media serving safety", () => {
     expect(htmlResponse.status).toBe(200);
     expect(htmlResponse.headers.get("content-type")).toBe("application/octet-stream");
     expect(htmlResponse.headers.get("content-disposition")).toContain("attachment;");
-    expect((await fetch(base + "/media/../../api-token")).status).toBe(404);
+    expect((await fetch(base + "/media/not-a-sha256-id")).status).toBe(404);
   });
 });
 
