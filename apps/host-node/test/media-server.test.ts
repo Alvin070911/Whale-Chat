@@ -12,3 +12,25 @@ describe("media id validation", () => {
     expect(isValidMediaId("")).toBe(false);
   });
 });
+
+import { contentDisposition, detectMediaMime, sanitizeMediaName } from "../src/media-server.js";
+
+describe("media content validation", () => {
+  it("detects content from signatures instead of trusting a caller MIME type", () => {
+    expect(detectMediaMime(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])).toBe("image/png");
+    expect(detectMediaMime(Buffer.from("<html><script>alert(1)</script></html>")).toBe("application/octet-stream");
+    expect(detectMediaMime(Buffer.from("%PDF-1.7")).toBe("application/pdf");
+  });
+
+  it("sanitizes path separators and control characters from uploaded names", () => {
+    expect(sanitizeMediaName("../folder\\\\evil.html")).toBe(".._folder__evil.html");
+    expect(sanitizeMediaName("  ")).toBe("file");
+    expect(sanitizeMediaName("a\\r\\nb")).toBe("ab");
+  });
+
+  it("defaults untrusted downloads to attachment and only allows explicit safe inline disposition", () => {
+    expect(contentDisposition("report.html")).toContain("attachment;");
+    expect(contentDisposition("photo.png", "inline")).toContain("inline;");
+    expect(contentDisposition("..\\\\x.html")).not.toContain("..\\\\");
+  });
+});
