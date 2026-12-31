@@ -378,6 +378,14 @@ export class MessageStore {
         public_key TEXT NOT NULL,
         paired_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS device_hello_nonces (
+        device_id TEXT NOT NULL,
+        nonce_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, nonce_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_hello_nonces_created
+        ON device_hello_nonces(created_at);
     `);
     db.exec(`
       CREATE TABLE IF NOT EXISTS media (
@@ -1676,6 +1684,23 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     });
   }
 
+  /**
+   * Atomically consume a fresh reconnect nonce. The nonce history is persisted
+   * across host restarts so a captured valid hello cannot be replayed later.
+   * Entries older than one year are pruned to keep the table bounded.
+   */
+  consumeDeviceHelloNonce(deviceId: string, nonceHash: string, now = Date.now()): boolean {
+    if (!deviceId || !nonceHash) return false;
+    return this.transaction(() => {
+      this.db.prepare("DELETE FROM device_hello_nonces WHERE created_at < ?")
+        .run(now - 365 * 24 * 60 * 60 * 1000);
+      const result = this.db.prepare(
+        "INSERT OR IGNORE INTO device_hello_nonces(device_id, nonce_hash, created_at) VALUES(?, ?, ?)",
+      ).run(deviceId, nonceHash, now);
+      return result.changes === 1;
+    });
+  }
+
   /** 所有已配对设备（最新在前）。 */
   listPeers(): Peer[] {
     const rows = this.db
@@ -1706,6 +1731,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.transaction(() => {
       this.db.prepare("DELETE FROM peers WHERE device_id = ?").run(deviceId);
       this.db.prepare("DELETE FROM deletion_devices WHERE device_id = ?").run(deviceId);
+      this.db.prepare("DELETE FROM device_hello_nonces WHERE device_id = ?").run(deviceId);
     });
   }
 
@@ -1713,6 +1739,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.transaction(() => {
       this.db.exec("DELETE FROM peers");
       this.db.exec("DELETE FROM deletion_devices");
+      this.db.exec("DELETE FROM device_hello_nonces");
     });
   }
 
