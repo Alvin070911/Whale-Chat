@@ -140,7 +140,7 @@ export interface FrameBase { frameId?: string }
 
 export interface HelloFrame extends FrameBase {
   type: "hello"; deviceId: string; deviceName: string; platform: string;
-  appVersion: string; since: number;
+  appVersion: string; since: number; clientNonce?: string;
   deletionGeneration?: string; deletionCursor?: number; fullSyncPending?: boolean;
 }
 export interface WelcomeFrame extends FrameBase {
@@ -149,10 +149,11 @@ export interface WelcomeFrame extends FrameBase {
   deletionSyncRequired?: boolean; fullSyncRequired?: boolean;
 }
 export interface PairRequestFrame extends FrameBase {
-  type: "pair.request"; token: string; deviceName: string; devicePublicKey: string; appVersion?: string;
+  type: "pair.request"; token: string; deviceName: string; devicePublicKey: string; appVersion?: string; clientNonce?: string;
 }
 export interface PairOkFrame extends FrameBase {
   type: "pair.ok"; deviceId: string; serverPublicKey: string; pairedAt: number;
+  clientNonce: string; nonce: string; ciphertext: string; tag: string;
 }
 export interface MessageFrame extends FrameBase { type: "msg"; message: WhaleMessage }
 export interface AckFrame extends FrameBase {
@@ -254,6 +255,7 @@ function bodyToJson(frame: WireFrame): Json {
       return {
         deviceId: frame.deviceId, deviceName: frame.deviceName, platform: frame.platform,
         appVersion: frame.appVersion, since: frame.since,
+        ...(frame.clientNonce !== undefined ? { clientNonce: frame.clientNonce } : {}),
         ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
         ...(frame.deletionCursor !== undefined ? { deletionCursor: frame.deletionCursor } : {}),
         ...(frame.fullSyncPending !== undefined ? { fullSyncPending: frame.fullSyncPending } : {}),
@@ -271,9 +273,13 @@ function bodyToJson(frame: WireFrame): Json {
       return {
         token: frame.token, deviceName: frame.deviceName, devicePublicKey: frame.devicePublicKey,
         ...(frame.appVersion ? { appVersion: frame.appVersion } : {}),
+        ...(frame.clientNonce !== undefined ? { clientNonce: frame.clientNonce } : {}),
       };
     case "pair.ok":
-      return { deviceId: frame.deviceId, serverPublicKey: frame.serverPublicKey, pairedAt: frame.pairedAt };
+      return {
+        deviceId: frame.deviceId, serverPublicKey: frame.serverPublicKey, pairedAt: frame.pairedAt,
+        clientNonce: frame.clientNonce, nonce: frame.nonce, ciphertext: frame.ciphertext, tag: frame.tag,
+      };
     case "msg":
       return messageToJson(frame.message);
     case "ack":
@@ -358,6 +364,7 @@ export function frameFromJson(json: Json): WireFrame {
         platform: reqString(body, "platform"),
         appVersion: optString(body, "appVersion") ?? "",
         since: optInt(body, "since") ?? 0,
+        clientNonce: reqNonEmptyString(body, "clientNonce"),
         deletionGeneration: optString(body, "deletionGeneration"),
         deletionCursor: optInt(body, "deletionCursor"),
         fullSyncPending: optBool(body, "fullSyncPending"),
@@ -381,6 +388,7 @@ export function frameFromJson(json: Json): WireFrame {
         deviceName: reqString(body, "deviceName"),
         devicePublicKey: reqNonEmptyString(body, "devicePublicKey"),
         appVersion: optString(body, "appVersion") ?? "",
+        clientNonce: reqNonEmptyString(body, "clientNonce"),
       };
     case "pair.ok":
       return {
@@ -388,6 +396,10 @@ export function frameFromJson(json: Json): WireFrame {
         deviceId: reqNonEmptyString(body, "deviceId"),
         serverPublicKey: reqNonEmptyString(body, "serverPublicKey"),
         pairedAt: reqInt(body, "pairedAt"),
+        clientNonce: reqNonEmptyString(body, "clientNonce"),
+        nonce: reqNonEmptyString(body, "nonce"),
+        ciphertext: reqNonEmptyString(body, "ciphertext"),
+        tag: reqNonEmptyString(body, "tag"),
       };
     case "msg":
       return { ...base, type, message: messageFromJson(body) };
