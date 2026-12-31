@@ -19,6 +19,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Use current npm lockfile resolver
+        run: npm install --global npm@11
       - run: npm ci --no-audit --no-fund
       - run: npm run build --workspace @whale/protocol
       - run: npm run build:host
