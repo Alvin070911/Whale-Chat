@@ -1017,6 +1017,11 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 if (socket !== webSocket || closing) return
                 try {
                     handleRaw(text)
+                } catch (error: android.database.sqlite.SQLiteException) {
+                    // Never ACK a deletion/sync frame whose local transaction failed.
+                    // Closing forces a fresh handshake and replay after storage recovers.
+                    _error.value = "本地数据库写入失败，正在重新同步：" + (error.message ?: "SQLite error")
+                    webSocket.close(1011, "local-persistence-failed")
                 } catch (error: Exception) {
                     _error.value = error.message
                 }

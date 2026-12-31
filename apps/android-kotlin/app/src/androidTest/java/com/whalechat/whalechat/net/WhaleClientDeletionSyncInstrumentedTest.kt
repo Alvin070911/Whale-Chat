@@ -120,6 +120,76 @@ class WhaleClientDeletionSyncInstrumentedTest {
         }
     }
     @Test
+    fun sqliteFailureClosesSocketWithoutAcknowledgingUncommittedDeletionSnapshot() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val hello = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val ack = AtomicBoolean(false)
+        val closeCode = AtomicReference<Int?>(null)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        store.upsert(message("must-remain-until-commit", 1L))
+        store.writableDatabase.execSQL(
+            """CREATE TRIGGER fail_snapshot_delete BEFORE DELETE ON messages
+                WHEN OLD.id = 'must-remain-until-commit'
+                BEGIN SELECT RAISE(ABORT, 'simulated storage write failure'); END""".trimIndent(),
+        )
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            if (type == "hello") {
+                                hello.countDown()
+                                webSocket.send(frame("welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
+                                webSocket.send(
+                                    frame(
+                                        "deletion.snapshot",
+                                        """{"snapshotId":"storage-failure","generation":"storage-gen","through":9,"page":0,"pages":1,"ids":["must-remain-until-commit"]}""",
+                                    ),
+                                )
+                            } else if (type == "deletion.snapshot.ack") {
+                                ack.set(true)
+                            }
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            closeCode.set(code)
+                            closed.countDown()
+                        }
+                    },
+                ),
+            )
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "storage-failure-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
+            assertTrue("client did not close after local SQLite transaction failure", closed.await(20, TimeUnit.SECONDS))
+            assertEquals(1011, closeCode.get())
+            assertFalse("must never ACK a deletion snapshot whose local commit failed", ack.get())
+            assertEquals("must-remain-until-commit", store.recent(10).single().id)
+            assertEquals(0L, store.deletionCheckpoint().sequence)
+        } finally {
+            client.disconnect()
+            client.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
     fun repeatedConnectIsIdempotentAndExplicitReconnectWorksAfterDisconnect() {
         context.deleteDatabase("whalechat.db")
         val server = MockWebServer()
