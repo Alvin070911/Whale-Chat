@@ -55,5 +55,6 @@ Limitations: this uses Android Keystore but does not yet require biometric/devic
 
 ## Evidence
 
-- Latest failing dependency audit run before this key-storage change: [Actions run 52973909492](https://github.com/Alvin070911/Whale-Chat/actions/runs/52973909492).
-- Key-storage implementation and instrumented tests are committed to `Codex`; the newest CI run must be checked before declaring them passed.
+- Dependency remediation was subsequently completed and verified on an earlier Codex commit: [Actions run 52975042288](https://github.com/Alvin070911/Whale-Chat/actions/runs/52975042288) completed both `verify` and `android` successfully; the audit step explicitly reported `found 0 vulnerabilities`. This supersedes the older six-finding result in run 52973909492 for that earlier dependency tree.
+- The Keystore implementation and its new instrumentation tests were committed after run 52975042288. Runs for the newer commits were cancelled by later pushes; the latest Codex head must complete a fresh Android CI run before this change is marked verified.
+- The zero-vulnerability result is evidence for the dependency-lock state tested by run 52975042288, not a substitute for re-running CI on the current head.
