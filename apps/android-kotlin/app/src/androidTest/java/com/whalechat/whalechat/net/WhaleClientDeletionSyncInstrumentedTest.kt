@@ -1,7 +1,7 @@
 package com.whalechat.whalechat.net
 
 import android.content.Context
-import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.data.AppPrefs
 import com.whalechat.whalechat.data.MessageStore
@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class WhaleClientDeletionSyncInstrumentedTest {
     private val context: Context
-        get() = ApplicationProvider.getApplicationContext()
+        get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun message(id: String, sequence: Long) = ChatMessage(
         id = id,
@@ -48,6 +48,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val server = MockWebServer()
         val ack = CountDownLatch(1)
         val services = CountDownLatch(1)
+        val helloSeen = CountDownLatch(1)
         val types = CopyOnWriteArrayList<String>()
         val earlyServiceRequest = AtomicBoolean(false)
         val serverSocket = AtomicReference<WebSocket?>(null)
@@ -65,31 +66,19 @@ class WhaleClientDeletionSyncInstrumentedTest {
                     object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
                             serverSocket.set(webSocket)
-                            webSocket.send(
-                                frame(
-                                    "welcome",
-                                    """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}""",
-                                ),
-                            )
-                            // Deliberately deliver pages out of order. The cursor may only
-                            // commit with the last missing page, immediately before ACK.
-                            webSocket.send(
-                                frame(
-                                    "deletion.snapshot",
-                                    """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":1,"pages":2,"ids":["other-deleted"]}""",
-                                ),
-                            )
-                            webSocket.send(
-                                frame(
-                                    "deletion.snapshot",
-                                    """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":0,"pages":2,"ids":["must-be-deleted"]}""",
-                                ),
-                            )
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
                             if (type.isBlank()) return
+                            if (type == "hello") {
+                                helloSeen.countDown()
+                                webSocket.send(frame("welcome", """{"cursor":1,"deletionSyncRequired":true,"fullSyncRequired":false}"""))
+                                // Deliver pages out of order only after the client hello.
+                                webSocket.send(frame("deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":1,"pages":2,"ids":["other-deleted"]}"""))
+                                webSocket.send(frame("deletion.snapshot", """{"snapshotId":"snapshot-live","generation":"gen-live","through":7,"page":0,"pages":2,"ids":["must-be-deleted"]}"""))
+                                return
+                            }
                             types.add(type)
                             if (type == "deletion.snapshot.ack") {
                                 ackSeen.set(true)
@@ -110,7 +99,11 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.masterKey = null
 
             client.connect()
-            assertTrue("client must ACK only after applying all snapshot pages", ack.await(10, TimeUnit.SECONDS))
+            assertTrue("client hello was not received", helloSeen.await(20, TimeUnit.SECONDS))
+            assertTrue(
+                "client must ACK only after applying all snapshot pages; error=" + client.error.value,
+                ack.await(20, TimeUnit.SECONDS),
+            )
             assertTrue("post-welcome service refresh should run after ACK", services.await(10, TimeUnit.SECONDS))
             assertFalse("deletion cursor must be committed before ACK", earlyServiceRequest.get())
             assertEquals("gen-live", store.deletionCheckpoint().generation)

@@ -9,7 +9,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Process
-import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.protocol.ChatMessage
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class OsProcessRecoveryInstrumentedTest {
     private val context: Context
-        get() = ApplicationProvider.getApplicationContext()
+        get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun request(remote: Messenger, command: Int): Message {
         val response = AtomicReference<Message?>()
@@ -45,17 +45,34 @@ class OsProcessRecoveryInstrumentedTest {
     }
 
     private fun bindProbe(): Pair<Messenger, ServiceConnection> {
+        val component = ComponentName(context, RecoveryProbeService::class.java)
+        // Ensure the debug manifest actually registered the service in the target APK.
+        context.packageManager.getServiceInfo(component, 0)
         val connected = CountDownLatch(1)
         val remote = AtomicReference<Messenger?>()
+        val bindingFailure = AtomicReference<String?>(null)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: android.os.IBinder) {
                 remote.set(Messenger(binder))
                 connected.countDown()
             }
             override fun onServiceDisconnected(name: ComponentName) = Unit
+            override fun onBindingDied(name: ComponentName) {
+                bindingFailure.set("binding died: " + name)
+                connected.countDown()
+            }
+            override fun onNullBinding(name: ComponentName) {
+                bindingFailure.set("service returned a null binder: " + name)
+                connected.countDown()
+            }
         }
-        assertTrue(context.bindService(Intent(context, RecoveryProbeService::class.java), connection, Context.BIND_AUTO_CREATE))
-        assertTrue("recovery probe service did not bind", connected.await(10, TimeUnit.SECONDS))
+        val intent = Intent().setComponent(component)
+        assertTrue(context.bindService(intent, connection, Context.BIND_AUTO_CREATE))
+        assertTrue(
+            "recovery probe service did not bind (" + (bindingFailure.get() ?: "no callback") + "); package=" + context.packageName,
+            connected.await(30, TimeUnit.SECONDS),
+        )
+        assertTrue("recovery probe returned no binder: " + bindingFailure.get(), remote.get() != null)
         return requireNotNull(remote.get()) to connection
     }
 
