@@ -3107,11 +3107,18 @@ export class HostService extends EventEmitter {
     const url = new URL(request.url ?? "/", "http://localhost");
     // Query credentials are unavoidable for native video playback, but must
     // never authorize uploads or control endpoints. Keep them read-only and
-    // scoped to a single content-addressed media resource.
-    const queryToken =
-      request.method === "GET" && url.pathname.startsWith("/media/") && /^[a-f0-9]{64}$/.test(url.pathname.slice(7))
-        ? url.searchParams.get("token") ?? undefined
-        : undefined;
+    // scoped to one content-addressed media resource. Reject duplicate or
+    // unrelated query parameters so credentials cannot be smuggled ambiguously.
+    const isMediaRead =
+      request.method === "GET" &&
+      /^\/media\/[a-f0-9]{64}$/.test(url.pathname);
+    const queryEntries = [...url.searchParams.entries()];
+    const hasSingleTokenOnly =
+      queryEntries.length === 1 &&
+      queryEntries[0]?.[0] === "token" &&
+      queryEntries[0][1].length > 0;
+    const queryToken = isMediaRead && hasSingleTokenOnly ? queryEntries[0][1] : undefined;
+    if (url.search && (!isMediaRead || !hasSingleTokenOnly)) return false;
     return this.authorizeMedia(request.headers, queryToken);
   }
 
