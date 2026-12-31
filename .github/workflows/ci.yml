@@ -79,5 +79,6 @@ jobs:
             android-instrumentation-logcat.txt
             android-device-props.txt
             android-device-info.txt
+            android-instrumentation-diagnostics/
             apps/android-kotlin/app/build/reports/androidTests/connected/debug/
             apps/android-kotlin/app/build/outputs/androidTest-results/connected/debug/

@@ -6,16 +6,30 @@ cd apps/android-kotlin
 leave_installed="-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true"
 result=0
 
+capture_test_artifacts() {
+  local phase="$1"
+  local destination="../../android-instrumentation-diagnostics/$phase"
+  mkdir -p "$destination/reports" "$destination/results"
+  if [ -d app/build/reports/androidTests/connected/debug ]; then
+    cp -a app/build/reports/androidTests/connected/debug/. "$destination/reports/" || true
+  fi
+  if [ -d app/build/outputs/androidTest-results/connected/debug ]; then
+    cp -a app/build/outputs/androidTest-results/connected/debug/. "$destination/results/" || true
+  fi
+}
+
 timeout 25m ./gradlew connectedDebugAndroidTest "$leave_installed" \
   -Pandroid.testInstrumentationRunnerArguments.notClass=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest \
   --no-daemon
 result=$?
+capture_test_artifacts "full-suite"
 
 if [ "$result" -eq 0 ]; then
   timeout 10m ./gradlew connectedDebugAndroidTest "$leave_installed" \
     -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#seedPersistentStateBeforeForceStop \
     --no-daemon
   result=$?
+  capture_test_artifacts "force-stop-seed"
 fi
 
 if [ "$result" -eq 0 ]; then
@@ -71,6 +85,7 @@ if [ "$result" -eq 0 ]; then
     -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#verifyPersistentStateAfterForceStop \
     --no-daemon
   result=$?
+  capture_test_artifacts "force-stop-verify"
 fi
 
 {
