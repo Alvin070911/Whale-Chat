@@ -2080,6 +2080,12 @@ export class HostService extends EventEmitter {
       socket.close(1008, "invalid-device-proof");
       return;
     }
+    const nonceHash = createHash("sha256").update(clientNonce).digest("base64");
+    if (!this.store.consumeDeviceHelloNonce(known.deviceId, nonceHash)) {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "replay", message: "检测到重复的设备握手，请重新连接" } });
+      socket.close(1008, "replayed-client-nonce");
+      return;
+    }
     const sessionKey = randomBytes(64);
     const wrapped = wrapSessionSecret(check.secret, sessionKey, clientNonce);
     const channel = SecureChannel.forHost(sessionKey);
