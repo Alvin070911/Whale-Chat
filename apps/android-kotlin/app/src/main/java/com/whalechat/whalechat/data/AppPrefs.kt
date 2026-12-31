@@ -14,28 +14,37 @@ import javax.crypto.spec.GCMParameterSpec
 /** 本机设置：服务器地址、设备身份、配对状态。 */
 class AppPrefs(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("whalechat", Context.MODE_PRIVATE)
+    private var injectedTestKey: SecretKey? = null
+
+    /** Robolectric unit tests inject a software AES key; device tests use the real Keystore. */
+    internal constructor(context: Context, testKey: SecretKey) : this(context) {
+        injectedTestKey = testKey
+    }
 
     /**
      * Device-bound AES-GCM wrapping key. Long-term X25519 private material and the
      * paired session secret must never be stored as plaintext SharedPreferences values.
      * Android Keystore keeps this key outside the app's preference file.
      */
-    private fun keystoreKey(): SecretKey = synchronized(KEY_LOCK) {
-        val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
-            generator.init(
-                KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+    private fun keystoreKey(): SecretKey {
+        injectedTestKey?.let { return it }
+        return synchronized(KEY_LOCK) {
+            val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+            (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+                val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
+                generator.init(
+                    KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .setRandomizedEncryptionRequired(true)
+                        .build(),
                 )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .setRandomizedEncryptionRequired(true)
-                    .build(),
-            )
-            generator.generateKey()
+                generator.generateKey()
+            }
         }
     }
 
