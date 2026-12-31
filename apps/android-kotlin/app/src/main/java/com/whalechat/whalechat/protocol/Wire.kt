@@ -60,6 +60,7 @@ object Wire {
         appVersion: String,
         since: Long,
         clientNonceBase64: String,
+        proofBase64: String,
         deletionGeneration: String? = null,
         deletionCursor: Long = 0L,
         fullSyncPending: Boolean = false,
@@ -73,6 +74,7 @@ object Wire {
                 put("appVersion", JsonPrimitive(appVersion))
                 put("since", JsonPrimitive(since))
                 put("clientNonce", JsonPrimitive(clientNonceBase64))
+                put("proof", JsonPrimitive(proofBase64))
                 if (deletionGeneration != null) put("deletionGeneration", JsonPrimitive(deletionGeneration))
                 put("deletionCursor", JsonPrimitive(deletionCursor))
                 if (fullSyncPending) put("fullSyncPending", JsonPrimitive(true))
