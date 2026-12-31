@@ -290,6 +290,12 @@ export class MessageStore {
   static open(dbPath: string): MessageStore {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
+    try {
+      // Migrations are serialized across processes and committed as one unit. If any
+      // migration fails, rollback the schema/data changes and close this connection.
+      db.exec("PRAGMA busy_timeout = 10000;");
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("BEGIN IMMEDIATE;");
     // Wait for other host processes/workers holding SQLite write locks instead of failing immediately.
     db.exec("PRAGMA busy_timeout = 10000;");
     db.exec("PRAGMA journal_mode = WAL;");
@@ -640,7 +646,13 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         PRIMARY KEY (series_id, date)
       );
     `);
-    return new MessageStore(db, dbPath);
+      db.exec("COMMIT;");
+      return new MessageStore(db, dbPath);
+    } catch (error) {
+      try { db.exec("ROLLBACK;"); } catch { /* transaction may not have started or may already be rolled back */ }
+      try { db.close(); } catch { /* preserve the original migration error */ }
+      throw error;
+    }
   }
 
   /** 完整性自检：返回 "ok" 或 SQLite 给出的原因。 */
