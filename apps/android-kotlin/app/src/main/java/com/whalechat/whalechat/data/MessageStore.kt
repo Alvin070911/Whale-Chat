@@ -138,6 +138,16 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         writableDatabase.update("messages", values, "id = ?", arrayOf(id))
     }
 
+    /** A process can die after persisting an outgoing message but before its ACK arrives. */
+    fun recoverPendingOutgoing(): Int = withWriteLock {
+        val values = ContentValues().apply { put("status", "failed") }
+        writableDatabase.update(
+            "messages", values,
+            "sender = ? AND status = ?",
+            arrayOf("mobile", "sending"),
+        )
+    }
+
     fun delete(id: String) {
         deleteMany(listOf(id))
     }

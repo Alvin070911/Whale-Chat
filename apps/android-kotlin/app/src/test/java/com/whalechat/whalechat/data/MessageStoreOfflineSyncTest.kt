@@ -397,6 +397,23 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun pendingOutgoingMessagesBecomeRetryableAfterProcessRestart() {
+        val first = MessageStore(context)
+        first.upsert(message("pending-before-kill", 1).copy(sender = "mobile", status = "sending"))
+        first.close()
+
+        val reopened = MessageStore(context)
+        try {
+            assertEquals(1, reopened.recoverPendingOutgoing())
+            assertEquals("failed", reopened.recent(10).single().status)
+            assertEquals(0, reopened.recoverPendingOutgoing())
+            assertEquals(1L, reopened.maxSeq())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
     fun emptyOrDuplicateDeletionIdsAreSafeAndIdempotent() {
         val store = MessageStore(context)
         try {

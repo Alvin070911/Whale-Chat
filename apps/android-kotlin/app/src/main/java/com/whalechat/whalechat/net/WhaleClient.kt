@@ -69,12 +69,15 @@ import java.io.File
 import java.security.MessageDigest
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ClientStatus { Idle, Connecting, Pairing, Connected, Error }
 
 /** 手机端连接：配对、加密收发、断线重连、媒体上传下载。 */
 class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageStore) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val rootJob = SupervisorJob()
+    private val scope = CoroutineScope(rootJob + Dispatchers.IO)
+    private val disposed = AtomicBoolean(false)
     private val http = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -868,6 +871,10 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     val paired: Boolean get() = prefs.paired
 
     fun init() {
+        if (disposed.get()) return
+        runCatching { store.recoverPendingOutgoing() }.onFailure { error ->
+            _error.value = "恢复本地待发送消息失败：" + (error.message ?: "存储错误")
+        }
         val stored = store.recent(500)
         _messages.value = stored
         maxSeq = store.maxSeq()
@@ -877,12 +884,17 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         _conversations.value = conversations
         loadCalendarCache()
         scope.launch {
-            runCatching {
-                val saved = prefs.master()
-                if (saved != null) {
-                    master = saved
-                    channel = SecureChannel(saved, hostSide = false)
-                }
+            val wasPaired = prefs.paired
+            val saved = prefs.master()
+            if (saved != null) {
+                master = saved
+                channel = SecureChannel(saved, hostSide = false)
+            } else if (wasPaired) {
+                // A missing/corrupt session key cannot authenticate encrypted host frames.
+                prefs.clearPairing()
+                _status.value = ClientStatus.Error
+                _error.value = "本机会话密钥无效，请重新扫描电脑二维码配对"
+                return@launch
             }
             // 已经配对过就直接连，不用用户再点一次
             if (prefs.paired) connect()
@@ -900,6 +912,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     // ---------------- 配对 ----------------
 
     fun pair(payload: PairingPayload) {
+        if (disposed.get()) return
         prefs.host = payload.host
         prefs.port = payload.port
         prefs.hostPublicKey = payload.publicKeyBase64
@@ -923,7 +936,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     // ---------------- 连接 ----------------
 
     fun connect() {
-        if (!prefs.paired) return
+        if (disposed.get() || !prefs.paired) return
         if (_status.value == ClientStatus.Pairing) return
         if (_status.value == ClientStatus.Connecting || _status.value == ClientStatus.Connected) return
         pendingPairToken = null
@@ -950,6 +963,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     private fun openSocket() {
+        if (disposed.get()) return
         val host = prefs.host
         if (host.isEmpty()) {
             _error.value = "还没填电脑地址"
@@ -1023,7 +1037,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     private fun scheduleReconnect() {
-        if (closing || !prefs.paired) return
+        if (disposed.get() || closing || !prefs.paired) return
         reconnectJob?.cancel()
         val wait = minOf(15000L, 2000L + retry * 2000L)
         retry += 1
@@ -1446,6 +1460,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     /** 发帧，返回是否真的发出去了（断线时返回 false）。 */
     private fun sendOrFalse(text: String): Boolean {
+        if (disposed.get()) return false
         val ws = socket ?: return false
         return try {
             val current = channel
@@ -1481,11 +1496,29 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     private fun persistOutgoing(message: ChatMessage) {
-        val ok = sendOrFalse(Wire.message(message).toString())
-        val stored = if (ok) message else message.copy(status = "failed")
-        store.upsert(stored)
-        _messages.value = _messages.value + stored
-        if (ok) watchAck(message.id, ackTimeoutMs(message))
+        val pending = message.copy(status = "sending")
+        try {
+            // Persist first: a process death or lost socket after this point must not
+            // erase the outgoing message. The host deduplicates retries by message ID.
+            store.upsert(pending)
+        } catch (error: Exception) {
+            val reason = "本地存储失败，消息未发送：" + (error.message ?: error.javaClass.simpleName)
+            _error.value = reason
+            onSendError?.invoke(reason)
+            return
+        }
+        _messages.value = _messages.value.filterNot { it.id == pending.id } + pending
+        if (!sendOrFalse(Wire.message(pending).toString())) {
+            val failed = pending.copy(status = "failed")
+            _messages.value = _messages.value.map { if (it.id == failed.id) failed else it }
+            runCatching { store.upsert(failed) }.onFailure { error ->
+                val reason = "消息已保存在本机，但发送状态写入失败：" + (error.message ?: error.javaClass.simpleName)
+                _error.value = reason
+                onSendError?.invoke(reason)
+            }
+        } else {
+            watchAck(pending.id, ackTimeoutMs(pending))
+        }
     }
 
     /**
@@ -1714,7 +1747,23 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         _error.value = null
     }
 
+    /** Final release for owners that discard this client; disconnect() remains reusable. */
     fun dispose() {
-        disconnect()
+        if (!disposed.compareAndSet(false, true)) return
+        closing = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        socket?.cancel()
+        socket = null
+        channel = null
+        master?.fill(0)
+        master = null
+        pendingPairToken = null
+        _status.value = ClientStatus.Idle
+        onCalendarDisconnected()
+        rootJob.cancel()
+        http.dispatcher.cancelAll()
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
     }
 }

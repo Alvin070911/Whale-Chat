@@ -119,4 +119,51 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.clearPairing()
         }
     }
+    @Test
+    fun disposeCancelsScheduledReconnectAndReleasesSocketResources() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val hello = CountDownLatch(1)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        val client = WhaleClient(context, prefs, store)
+
+        try {
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                            if (type == "hello") {
+                                hello.countDown()
+                                webSocket.close(1001, "simulate-network-loss")
+                            }
+                        }
+                    },
+                ),
+            )
+            server.start()
+            prefs.host = server.hostName
+            prefs.port = server.port
+            prefs.deviceId = "dispose-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.masterKey = null
+
+            client.connect()
+            assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
+            // Let the close callback schedule its normal 2-second retry, then dispose.
+            Thread.sleep(300)
+            client.dispose()
+            Thread.sleep(2_500)
+            assertEquals("disposed client must not open another WebSocket", 1, server.requestCount)
+        } finally {
+            client.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
 }

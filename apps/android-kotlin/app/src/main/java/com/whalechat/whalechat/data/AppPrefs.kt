@@ -22,11 +22,12 @@ class AppPrefs(context: Context) {
 
     var deviceId: String?
         get() = prefs.getString("deviceId", null)
-        set(value) = prefs.edit().putString("deviceId", value).apply()
+        // Identity is required to reconnect to the paired host; persist synchronously.
+        set(value) { prefs.edit().putString("deviceId", value).commit() }
 
     var hostPublicKey: String?
         get() = prefs.getString("hostPublicKey", null)
-        set(value) = prefs.edit().putString("hostPublicKey", value).apply()
+        set(value) { prefs.edit().putString("hostPublicKey", value).commit() }
 
     /** 任意键值：给公告已读这类小状态用。 */
     fun getString(key: String, fallback: String): String = prefs.getString(key, fallback) ?: fallback
@@ -38,7 +39,8 @@ class AppPrefs(context: Context) {
     /** 64 字节会话密钥（base64），配对后保存，重连时直接用。 */
     var masterKey: String?
         get() = prefs.getString("masterKey", null)
-        set(value) = prefs.edit().putString("masterKey", value).apply()
+        // The session key must survive abrupt process death after pairing.
+        set(value) { prefs.edit().putString("masterKey", value).commit() }
 
     /** 置顶的会话 id（逗号分隔）。 */
     var pinnedIds: Set<String>
@@ -61,7 +63,7 @@ class AppPrefs(context: Context) {
             if (stored.isNotEmpty()) return stored
             val seed = (deviceId + "whale").hashCode().toLong() and 0x7FFFFFFF
             val value = (seed % 9000000 + 1000000).toString()
-            prefs.edit().putString("whaleId", value).apply()
+            prefs.edit().putString("whaleId", value).commit()
             return value
         }
 
@@ -162,7 +164,7 @@ class AppPrefs(context: Context) {
                     .remove("deviceId")
                     .remove("hostPublicKey")
                     .remove("masterKey")
-                    .apply()
+                    .commit()
             }
         }
 
@@ -177,7 +179,7 @@ class AppPrefs(context: Context) {
         // Repair invalid/corrupt stored keys and persist the replacement. Returning an
         // unpersisted fallback would generate a different identity on the next call.
         val created = Crypto.generatePrivateKey()
-        prefs.edit().putString("identity", Base64.encode(created)).apply()
+        prefs.edit().putString("identity", Base64.encode(created)).commit()
         return created
     }
 
@@ -189,12 +191,16 @@ class AppPrefs(context: Context) {
         masterKey = Base64.encode(master)
     }
 
-    fun master(): ByteArray? = masterKey?.let {
-        try {
-            Base64.decode(it)
-        } catch (error: Exception) {
-            null
+    fun master(): ByteArray? {
+        val encoded = masterKey ?: return null
+        val decoded = runCatching { Base64.decode(encoded) }.getOrNull()
+        if (decoded == null || decoded.size != 64) {
+            // A malformed/partial session key cannot decrypt welcome or any later frame.
+            // Clear it durably so startup can require a fresh, authenticated pairing.
+            masterKey = null
+            return null
         }
+        return decoded
     }
 
     fun clearPairing() {
