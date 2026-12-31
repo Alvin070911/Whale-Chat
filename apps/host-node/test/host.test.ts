@@ -1185,16 +1185,23 @@ describe("host-node 与手机端协议互通", () => {
     });
     expect(uploaded.status).toBe(200);
     const record = (await uploaded.json()) as { id: string };
-    const before = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
+    const mediaUrl = "http://127.0.0.1:" + host.mediaPort + "/media/" + record.id;
+    const before = await fetch(mediaUrl, {
       headers: { authorization: "Bearer " + token },
     });
     expect(before.status).toBe(200);
+    // Video playback uses query credentials when the platform cannot attach headers.
+    const beforeQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token));
+    expect(beforeQuery.status).toBe(200);
 
     await host.unpair(client.deviceId!);
-    const after = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
+    const after = await fetch(mediaUrl, {
       headers: { authorization: "Bearer " + token },
     });
     expect(after.status).toBe(401);
+    // Revocation must cover both supported credential transports immediately.
+    const afterQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token));
+    expect(afterQuery.status).toBe(401);
     client.close();
   });
 
