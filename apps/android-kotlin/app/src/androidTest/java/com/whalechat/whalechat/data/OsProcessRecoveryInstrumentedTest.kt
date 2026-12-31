@@ -119,22 +119,22 @@ class OsProcessRecoveryInstrumentedTest {
             // simulated network ACK. The instrumentation process remains alive.
             Process.killProcess(killedPid)
 
-            // Wait for Binder death notification, proving Android observed the actual
-            // process termination. START_STICKY auto-restart uses an OS backoff (the
-            // emulator has scheduled >120s in CI), so explicitly launch/bind the probe
-            // again as the app's recovery path instead of mistaking that backoff for a
-            // data durability failure.
+            // Keep the original binding alive. After Binder death, Android must
+            // recreate the START_STICKY service itself; do not call startService(),
+            // bindService() again, or otherwise mask a failed OS restart.
             assertTrue(
                 "Android did not report the killed service process through Binder death",
                 disconnected.await(30, TimeUnit.SECONDS),
             )
-            context.unbindService(connection)
-            probeConnection = null
-
-            val (restartedRemotes, restartedConnection, _) = bindProbe()
-            probeConnection = restartedConnection
-            val restartedRemote = restartedRemotes.poll(30, TimeUnit.SECONDS)
-            assertNotNull("recovery probe did not start in a fresh process after OS kill", restartedRemote)
+            Log.i("WhaleRecovery", "observed SIGKILL for pid=$killedPid; waiting for START_STICKY OS restart")
+            // CI evidence showed ActivityManager applying a restart backoff above 120s.
+            // Allow 180s for that system-managed restart while retaining a hard bound.
+            val restartedRemote = remotes.poll(180, TimeUnit.SECONDS)
+            assertNotNull(
+                "Android did not automatically restart the START_STICKY service within 180s; " +
+                    "see CI android-instrumentation-logcat artifact",
+                restartedRemote,
+            )
             val restored = request(requireNotNull(restartedRemote), RecoveryProbeService.VERIFY_RECOVERY)
             assertEquals("os-kill-generation", restored.data.getString("generation"))
             assertEquals(123L, restored.data.getLong("sequence"))
