@@ -22,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
@@ -51,19 +52,21 @@ class OsProcessRecoveryInstrumentedTest {
         ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText().takeLast(8_000) }
     }.getOrElse { "unable to read logcat: " + (it.message ?: it.javaClass.simpleName) }
 
-    private fun bindProbe(): Pair<Messenger, ServiceConnection> {
+    private fun bindProbe(): Pair<LinkedBlockingQueue<Messenger>, ServiceConnection> {
         val component = ComponentName(context, RecoveryProbeService::class.java)
         // Ensure the debug manifest actually registered the service in the target APK.
         context.packageManager.getServiceInfo(component, 0)
         val connected = CountDownLatch(1)
-        val remote = AtomicReference<Messenger?>()
+        val remotes = LinkedBlockingQueue<Messenger>()
         val bindingFailure = AtomicReference<String?>(null)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: android.os.IBinder) {
-                remote.set(Messenger(binder))
+                remotes.offer(Messenger(binder))
                 connected.countDown()
             }
-            override fun onServiceDisconnected(name: ComponentName) = Unit
+            override fun onServiceDisconnected(name: ComponentName) {
+                Log.i("WhaleRecovery", "probe disconnected: " + name)
+            }
             override fun onBindingDied(name: ComponentName) {
                 bindingFailure.set("binding died: " + name)
                 connected.countDown()
@@ -80,8 +83,8 @@ class OsProcessRecoveryInstrumentedTest {
                 "; process=" + Process.myPid() + "; recovery logs:\\n" + recentRecoveryLogs(),
             connected.await(30, TimeUnit.SECONDS),
         )
-        assertTrue("recovery probe returned no binder: " + bindingFailure.get(), remote.get() != null)
-        return requireNotNull(remote.get()) to connection
+        assertTrue("recovery probe returned no binder: " + bindingFailure.get(), remotes.peek() != null)
+        return remotes to connection
     }
 
     @Test
@@ -101,11 +104,11 @@ class OsProcessRecoveryInstrumentedTest {
         )
         seed.close()
 
-        var firstConnection: ServiceConnection? = null
-        var secondConnection: ServiceConnection? = null
+        var probeConnection: ServiceConnection? = null
         try {
-            val (firstRemote, connection) = bindProbe()
-            firstConnection = connection
+            val (remotes, connection) = bindProbe()
+            probeConnection = connection
+            val firstRemote = requireNotNull(remotes.poll(1, TimeUnit.SECONDS))
             val committed = request(firstRemote, RecoveryProbeService.APPLY_DELETION)
             assertTrue(committed.data.getBoolean("committed"))
             val killedPid = committed.arg1
@@ -114,19 +117,21 @@ class OsProcessRecoveryInstrumentedTest {
             // Kill the real :recovery_probe process after SQLite commit and before any
             // simulated network ACK. The instrumentation process remains alive.
             Process.killProcess(killedPid)
-            context.unbindService(connection)
-            firstConnection = null
-
-            val (restartedRemote, restartedConnection) = bindProbe()
-            secondConnection = restartedConnection
-            val restored = request(restartedRemote, RecoveryProbeService.VERIFY_RECOVERY)
+            // Keep the BIND_AUTO_CREATE connection alive. Android must deliver a second
+            // onServiceConnected callback when it recreates the killed service process.
+            // This avoids racing an immediate unbind against ActivityManager death handling.
+            val restartedRemote = remotes.poll(30, TimeUnit.SECONDS)
+            assertNotNull(
+                "Android did not restart the bound recovery service after Process.killProcess; logs:\\n" + recentRecoveryLogs(),
+                restartedRemote,
+            )
+            val restored = request(requireNotNull(restartedRemote), RecoveryProbeService.VERIFY_RECOVERY)
             assertEquals("os-kill-generation", restored.data.getString("generation"))
             assertEquals(123L, restored.data.getLong("sequence"))
             assertFalse("committed deletion must survive OS process death", restored.data.getBoolean("messagePresent"))
             assertTrue("service must have restarted in a new process", restored.arg1 != killedPid)
         } finally {
-            firstConnection?.let { runCatching { context.unbindService(it) } }
-            secondConnection?.let { runCatching { context.unbindService(it) } }
+            probeConnection?.let { runCatching { context.unbindService(it) } }
             context.deleteDatabase("whalechat.db")
         }
     }
