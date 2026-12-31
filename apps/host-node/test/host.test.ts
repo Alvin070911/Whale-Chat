@@ -1175,6 +1175,29 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("解除配对后立即撤销该设备的媒体 Bearer token", async () => {
+    const client = await pairNew("媒体撤销测试设备");
+    const token = b64(deriveMediaToken(client.master!));
+    const uploaded = await fetch("http://127.0.0.1:" + host.mediaPort + "/upload?name=revocation.txt", {
+      method: "POST",
+      headers: { authorization: "Bearer " + token },
+      body: Buffer.from("private media"),
+    });
+    expect(uploaded.status).toBe(200);
+    const record = (await uploaded.json()) as { id: string };
+    const before = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
+      headers: { authorization: "Bearer " + token },
+    });
+    expect(before.status).toBe(200);
+
+    await host.unpair(client.deviceId!);
+    const after = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
+      headers: { authorization: "Bearer " + token },
+    });
+    expect(after.status).toBe(401);
+    client.close();
+  });
+
   it("媒体服务的 JSON 控制接口限制请求体大小并返回 413", async () => {
     const client = await pairNew("请求体限制测试设备");
     const response = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
