@@ -18,10 +18,15 @@ jobs:
           cache: npm
       - name: Regenerate lockfile from declared patched toolchain
         run: rm -f package-lock.json
+      - name: Use current npm lockfile resolver
+        run: npm install --global npm@11
       - name: Resolve patched dependency graph
         run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
       - name: Verify the regenerated dependency tree
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Print npm resolver diagnostics on failure
+        if: failure()
+        run: cat /home/runner/.npm/_logs/*debug-0.log || true
       - name: Export regenerated lockfile
         uses: actions/upload-artifact@v4
         with:
