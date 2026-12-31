@@ -6,6 +6,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.protocol.Base64
 import com.whalechat.whalechat.protocol.Crypto
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Before
@@ -80,7 +81,7 @@ class AppPrefsKeyMaterialInstrumentedTest {
         assertNull(recovered.deviceId)
         assertNull(recovered.hostPublicKey)
         assertNull(recovered.masterKey)
-        assertArrayEquals(false, originalIdentity.contentEquals(replacementIdentity))
+        assertFalse(originalIdentity.contentEquals(replacementIdentity))
     }
 
     @Test
