@@ -89,6 +89,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private var channel: SecureChannel? = null
     private var master: ByteArray? = null
     private var pendingPairToken: String? = null
+    private var pendingClientNonce: ByteArray? = null
     private var reconnectJob: Job? = null
     private var retry = 0
     private var closing = false
@@ -891,7 +892,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             val saved = prefs.master()
             if (saved != null) {
                 master = saved
-                channel = SecureChannel(saved, hostSide = false)
+                // A fresh authenticated channel key is negotiated on every socket.
+                channel = null
             } else if (wasPaired) {
                 // A missing/corrupt session key cannot authenticate encrypted host frames.
                 prefs.clearPairing()
@@ -981,10 +983,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     webSocket.close(1000, "stale-connection")
                     return
                 }
+                channel = null
+                val clientNonce = Crypto.randomBytes(32)
+                pendingClientNonce = clientNonce
                 val token = pendingPairToken
                 if (token != null) {
                     webSocket.send(
-                        Wire.pairRequest(token, prefs.deviceName, prefs.publicKeyBase64()),
+                        Wire.pairRequest(
+                            token, prefs.deviceName, prefs.publicKeyBase64(),
+                            clientNonceBase64 = Base64.encode(clientNonce),
+                        ),
                     )
                     return
                 }
@@ -994,18 +1002,15 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         deviceId = prefs.deviceId ?: "",
                         name = prefs.deviceName,
                         platform = "android",
-                        appVersion = "0.4.0",
+                        appVersion = "0.5.0",
                         since = maxSeq,
+                        clientNonceBase64 = Base64.encode(clientNonce),
                         deletionGeneration = deletionCheckpoint.generation,
                         deletionCursor = deletionCheckpoint.sequence,
                         fullSyncPending = store.fullSyncPending(),
                     ),
                 )
-                val saved = master ?: prefs.master()
-                if (saved != null) {
-                    master = saved
-                    channel = SecureChannel(saved, hostSide = false)
-                }
+                master = master ?: prefs.master()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -1022,6 +1027,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     // Closing forces a fresh handshake and replay after storage recovers.
                     _error.value = "本地数据库写入失败，正在重新同步：" + (error.message ?: "SQLite error")
                     webSocket.close(1011, "local-persistence-failed")
+                } catch (error: ProtocolException) {
+                    _error.value = error.message
+                    webSocket.close(1008, "handshake-or-protocol-failed")
                 } catch (error: Exception) {
                     _error.value = error.message
                 }
@@ -1096,6 +1104,25 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     private fun handleFrame(frame: Frame) {
         when (frame.type) {
+            "session.init" -> {
+                val saved = master ?: prefs.master() ?: throw ProtocolException("缺少长期配对密钥")
+                val clientNonce = pendingClientNonce ?: throw ProtocolException("收到过期的会话握手")
+                val echoedNonce = frame.str("clientNonce") ?: throw ProtocolException("会话握手缺少客户端随机数")
+                if (!MessageDigest.isEqual(clientNonce, Base64.decode(echoedNonce))) {
+                    throw ProtocolException("会话握手随机数不匹配")
+                }
+                val sessionKey = Crypto.unwrapSessionSecret(
+                    saved,
+                    clientNonce,
+                    Base64.decode(frame.str("nonce") ?: throw ProtocolException("握手缺少 nonce")),
+                    Base64.decode(frame.str("ciphertext") ?: throw ProtocolException("握手缺少密文")),
+                    Base64.decode(frame.str("tag") ?: throw ProtocolException("握手缺少认证标签")),
+                )
+                master = saved
+                channel = SecureChannel(sessionKey, hostSide = false)
+                pendingClientNonce = null
+            }
+
             "pair.ok" -> {
                 val serverKey = frame.str("serverPublicKey") ?: return
                 val deviceId = frame.str("deviceId") ?: return
@@ -1116,8 +1143,21 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     prefs.privateKey(),
                     Base64.decode(serverKey),
                 )
+                val clientNonce = pendingClientNonce ?: throw ProtocolException("配对握手缺少客户端随机数")
+                val echoedNonce = frame.str("clientNonce") ?: throw ProtocolException("配对响应缺少客户端随机数")
+                if (!MessageDigest.isEqual(clientNonce, Base64.decode(echoedNonce))) {
+                    throw ProtocolException("配对握手随机数不匹配")
+                }
+                val sessionKey = Crypto.unwrapSessionSecret(
+                    derived,
+                    clientNonce,
+                    Base64.decode(frame.str("nonce") ?: throw ProtocolException("配对响应缺少 nonce")),
+                    Base64.decode(frame.str("ciphertext") ?: throw ProtocolException("配对响应缺少密文")),
+                    Base64.decode(frame.str("tag") ?: throw ProtocolException("配对响应缺少认证标签")),
+                )
                 master = derived
-                channel = SecureChannel(derived, hostSide = false)
+                channel = SecureChannel(sessionKey, hostSide = false)
+                pendingClientNonce = null
                 prefs.saveMaster(derived)
                 prefs.deviceId = deviceId
                 prefs.hostPublicKey = serverKey
@@ -1625,7 +1665,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun authHeader(): String? {
         val current = master ?: prefs.master() ?: return null
-        return "Bearer " + Base64.encode(current)
+        return "Bearer " + Base64.encode(Crypto.deriveMediaToken(current))
     }
 
     fun mediaUrl(mediaId: String): String = "http://" + prefs.host + ":" + prefs.mediaPort + "/media/" + mediaId
