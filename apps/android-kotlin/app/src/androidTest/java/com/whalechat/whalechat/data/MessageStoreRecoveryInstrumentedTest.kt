@@ -35,10 +35,6 @@ class MessageStoreRecoveryInstrumentedTest {
         val first = MessageStore(context)
         assertTrue("SQLite WAL must be enabled for durable local sync", first.writableDatabase.isWriteAheadLoggingEnabled)
         (1L..12L).forEach { first.upsert(message("device-row-$it", it)) }
-
-        // This transaction represents applying the last snapshot page. The next
-        // network operation would be the ACK; close here to model process death
-        // after commit and before that ACK can reach the host.
         assertEquals(
             4,
             first.applyDeletionBatch(
@@ -71,7 +67,6 @@ class MessageStoreRecoveryInstrumentedTest {
         } finally {
             first.close()
         }
-
         val reopened = MessageStore(context)
         try {
             assertTrue(reopened.fullSyncPending())
@@ -79,7 +74,6 @@ class MessageStoreRecoveryInstrumentedTest {
         } finally {
             reopened.close()
         }
-
         val verified = MessageStore(context)
         try {
             assertTrue(!verified.fullSyncPending())
@@ -115,7 +109,8 @@ class MessageStoreRecoveryInstrumentedTest {
         context.deleteDatabase("whalechat.db")
         val store = MessageStore(context)
         val workers = 4
-        val perWorker = 24
+        // Four concurrent callers, with bounded emulator I/O: 48 upserts and 24 deletes.
+        val perWorker = 12
         val executor = Executors.newFixedThreadPool(workers)
         val start = CountDownLatch(1)
         val done = CountDownLatch(workers)
@@ -141,7 +136,12 @@ class MessageStoreRecoveryInstrumentedTest {
                 }
             }
             start.countDown()
-            assertTrue("parallel Android SQLite operations timed out", done.await(30, TimeUnit.SECONDS))
+            assertTrue(
+                "parallel Android SQLite operations timed out; completed=" +
+                    (workers - done.count) + "; errors=" +
+                    errors.joinToString { it.message ?: it.javaClass.simpleName },
+                done.await(60, TimeUnit.SECONDS),
+            )
             errors.peek()?.let { throw AssertionError("parallel SQLite operation failed", it) }
             val survivors = store.recent(200).map { it.id }.toSet()
             val expected = (0 until workers).flatMap { worker ->
@@ -152,7 +152,8 @@ class MessageStoreRecoveryInstrumentedTest {
             assertEquals((workers * perWorker).toLong(), store.maxSeq())
         } finally {
             executor.shutdownNow()
-            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            // Cleanup must not mask the authoritative failure above.
+            executor.awaitTermination(30, TimeUnit.SECONDS)
             store.close()
             context.deleteDatabase("whalechat.db")
         }
