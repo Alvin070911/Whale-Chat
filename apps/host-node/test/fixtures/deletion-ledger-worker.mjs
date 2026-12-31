@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { MessageStore } from "../../src/store.ts";
+import { MessageStore } from "../../dist/store.js";
 
 const store = MessageStore.open(workerData.dbPath);
 try {

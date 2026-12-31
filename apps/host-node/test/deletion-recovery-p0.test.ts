@@ -283,33 +283,35 @@ describe("P0 deletion generation and sequence fence", () => {
         store.savePeer(peer(deviceId));
         const worker = new Worker(new URL("./fixtures/deletion-ledger-worker.mjs", import.meta.url), {
           workerData: { dbPath, deviceId, workerId, iterations, shared: shared.buffer },
-          execArgv: ["--experimental-strip-types"],
         });
         let readyResolve!: () => void;
         let doneResolve!: () => void;
-        let rejectBoth!: (error: Error) => void;
-        const ready = new Promise<void>((resolve, reject) => {
+        let fail!: (error: Error) => void;
+        const ready = new Promise<void>((resolve) => {
           readyResolve = resolve;
-          rejectBoth = reject;
         });
-        const done = new Promise<void>((resolve, reject) => {
+        const done = new Promise<void>((resolve) => {
           doneResolve = resolve;
-          rejectBoth = reject;
+        });
+        const failure = new Promise<never>((_, reject) => {
+          fail = reject;
         });
         const exit = new Promise<number>((resolve) => worker.once("exit", resolve));
         worker.on("message", (message: { ready?: boolean; done?: boolean; error?: string }) => {
           if (message.ready) readyResolve();
           if (message.done) doneResolve();
-          if (message.error) rejectBoth(new Error(message.error));
+          if (message.error) fail(new Error(message.error));
         });
-        worker.once("error", rejectBoth);
+        worker.once("error", fail);
         workers.push({ worker, ready, done, exit });
-        await ready;
+        await Promise.race([ready, failure]);
       }
 
       Atomics.store(shared, 1, 1);
       Atomics.notify(shared, 1, workerCount);
-      await Promise.all(workers.map(({ done }) => done));
+      await Promise.all(workers.map(({ done }, index) => Promise.race([done, new Promise<never>((_, reject) => {
+        workers[index].worker.once("error", reject);
+      })])));
       const exitCodes = await Promise.all(workers.map(({ exit }) => exit));
       expect(exitCodes).toEqual(Array(workerCount).fill(0));
 
