@@ -20,8 +20,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - name: Audit npm dependency advisories
-        run: npm audit --registry=https://registry.npmjs.org/ --audit-level=high
       - run: npm run build --workspace @whale/protocol
       - run: npm run build:host
       - run: npm run test
@@ -29,6 +27,8 @@ jobs:
       - run: npm run build:ui
       # check-css 在 desktop-ui 的 scripts 里，不在仓库根目录
       - run: node apps/desktop-ui/scripts/check-css.mjs
+      - name: Audit npm dependency advisories
+        run: npm audit --registry=https://registry.npmjs.org/ --audit-level=high
 
   android:
     # Use the hosted runner's KVM acceleration. Forcing the emulator into TCG
