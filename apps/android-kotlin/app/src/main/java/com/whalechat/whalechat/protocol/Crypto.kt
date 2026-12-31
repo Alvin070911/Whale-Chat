@@ -153,6 +153,20 @@ object Crypto {
     private const val SESSION_WRAP_INFO = "whalechat/session-wrap/v2"
     private const val MEDIA_TOKEN_INFO = "whalechat/media/v1"
 
+    /** Prove possession of the paired-device secret before the host accepts a reconnect. */
+    fun createClientHelloProof(masterKey: ByteArray, deviceId: String, clientNonce: ByteArray): ByteArray {
+        if (masterKey.size != 64 || deviceId.isBlank() || clientNonce.size != 32) {
+            throw ProtocolException("客户端身份验证参数无效")
+        }
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(masterKey, "HmacSHA256"))
+        mac.update("whalechat/client-hello/v2\u0000".toByteArray(Charsets.UTF_8))
+        mac.update(deviceId.toByteArray(Charsets.UTF_8))
+        mac.update(0.toByte())
+        mac.update(clientNonce)
+        return mac.doFinal()
+    }
+
     /** A distinct credential for the HTTP media API; never expose the WS master key as Bearer. */
     fun deriveMediaToken(masterKey: ByteArray): ByteArray {
         if (masterKey.size != 64) throw ProtocolException("会话密钥应为 64 字节")
