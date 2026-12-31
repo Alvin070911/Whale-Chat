@@ -871,29 +871,33 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     generation: string | null | undefined,
     cursor: number,
   ): { valid: boolean; reason: "ok" | "unknown-device" | "generation-mismatch" | "invalid-cursor" | "below-fence" | "ahead-of-ack" | "stale-cursor" } {
-    const state = this.deletionLedgerState();
-    if (!this.findPeer(deviceId)) return { valid: false, reason: "unknown-device" };
-    if (!generation || generation !== state.generation) return { valid: false, reason: "generation-mismatch" };
-    if (!Number.isSafeInteger(cursor) || cursor < 0) return { valid: false, reason: "invalid-cursor" };
-    if (cursor < state.compactedThrough) return { valid: false, reason: "below-fence" };
-    const row = this.db.prepare(
-      "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
-    ).get(deviceId, generation) as Row | undefined;
-    if (!row || cursor < int(row, "acknowledged_seq")) return { valid: false, reason: "stale-cursor" };
-    if (cursor > int(row, "delivered_seq")) return { valid: false, reason: "ahead-of-ack" };
-    return { valid: true, reason: "ok" };
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      if (!this.findPeer(deviceId)) return { valid: false, reason: "unknown-device" };
+      if (!generation || generation !== state.generation) return { valid: false, reason: "generation-mismatch" };
+      if (!Number.isSafeInteger(cursor) || cursor < 0) return { valid: false, reason: "invalid-cursor" };
+      if (cursor < state.compactedThrough) return { valid: false, reason: "below-fence" };
+      const row = this.db.prepare(
+        "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+      ).get(deviceId, generation) as Row | undefined;
+      if (!row || cursor < int(row, "acknowledged_seq")) return { valid: false, reason: "stale-cursor" };
+      if (cursor > int(row, "delivered_seq")) return { valid: false, reason: "ahead-of-ack" };
+      return { valid: true, reason: "ok" };
+    });
   }
 
   /** Safe checkpoint candidate: the minimum contiguous ACK among every still-authorized device. */
   deletionCompactionCandidate(): number {
-    const state = this.deletionLedgerState();
-    const peers = this.listPeers();
-    if (peers.length === 0) return state.currentSequence;
-    const cursors = this.db.prepare(
-      "SELECT device_id, acknowledged_seq FROM deletion_devices WHERE generation = ?",
-    ).all(state.generation) as Row[];
-    const byDevice = new Map(cursors.map((row) => [text(row, "device_id"), int(row, "acknowledged_seq")]));
-    return peers.reduce((minimum, peer) => Math.min(minimum, byDevice.get(peer.deviceId) ?? 0), state.currentSequence);
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      const peers = this.listPeers();
+      if (peers.length === 0) return state.currentSequence;
+      const cursors = this.db.prepare(
+        "SELECT device_id, acknowledged_seq FROM deletion_devices WHERE generation = ?",
+      ).all(state.generation) as Row[];
+      const byDevice = new Map(cursors.map((row) => [text(row, "device_id"), int(row, "acknowledged_seq")]));
+      return peers.reduce((minimum, peer) => Math.min(minimum, byDevice.get(peer.deviceId) ?? 0), state.currentSequence);
+    });
   }
 
   /** ACKs are scoped to the authenticated socket's device; retain a tombstone until every paired device applies it. */
