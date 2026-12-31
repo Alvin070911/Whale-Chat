@@ -47,13 +47,14 @@ class OsProcessRecoveryInstrumentedTest {
         }
     }
 
-    private fun bindProbe(): Pair<LinkedBlockingQueue<Messenger>, ServiceConnection> {
+    private fun bindProbe(): Triple<LinkedBlockingQueue<Messenger>, ServiceConnection, CountDownLatch> {
         val component = ComponentName(context, RecoveryProbeService::class.java)
         // Ensure the debug manifest actually registered the service in the target APK.
         context.packageManager.getServiceInfo(component, 0)
         val connected = CountDownLatch(1)
         val remotes = LinkedBlockingQueue<Messenger>()
         val bindingFailure = AtomicReference<String?>(null)
+        val disconnected = CountDownLatch(1)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: android.os.IBinder) {
                 remotes.offer(Messenger(binder))
@@ -61,6 +62,7 @@ class OsProcessRecoveryInstrumentedTest {
             }
             override fun onServiceDisconnected(name: ComponentName) {
                 Log.i("WhaleRecovery", "probe disconnected: " + name)
+                disconnected.countDown()
             }
             override fun onBindingDied(name: ComponentName) {
                 bindingFailure.set("binding died: " + name)
@@ -83,7 +85,7 @@ class OsProcessRecoveryInstrumentedTest {
             connected.await(30, TimeUnit.SECONDS),
         )
         assertTrue("recovery probe returned no binder: " + bindingFailure.get(), remotes.peek() != null)
-        return remotes to connection
+        return Triple(remotes, connection, disconnected)
     }
 
     @Test
@@ -105,7 +107,7 @@ class OsProcessRecoveryInstrumentedTest {
 
         var probeConnection: ServiceConnection? = null
         try {
-            val (remotes, connection) = bindProbe()
+            val (remotes, connection, disconnected) = bindProbe()
             probeConnection = connection
             val firstRemote = requireNotNull(remotes.poll(1, TimeUnit.SECONDS))
             val committed = request(firstRemote, RecoveryProbeService.APPLY_DELETION)
@@ -116,14 +118,23 @@ class OsProcessRecoveryInstrumentedTest {
             // Kill the real :recovery_probe process after SQLite commit and before any
             // simulated network ACK. The instrumentation process remains alive.
             Process.killProcess(killedPid)
-            // Keep the BIND_AUTO_CREATE connection alive. Android must deliver a second
-            // onServiceConnected callback when it recreates the killed service process.
-            // This avoids racing an immediate unbind against ActivityManager death handling.
-            val restartedRemote = remotes.poll(30, TimeUnit.SECONDS)
-            assertNotNull(
-                "Android did not restart the bound recovery service after Process.killProcess; see CI android-instrumentation-logcat artifact",
-                restartedRemote,
+
+            // Wait for Binder death notification, proving Android observed the actual
+            // process termination. START_STICKY auto-restart uses an OS backoff (the
+            // emulator has scheduled >120s in CI), so explicitly launch/bind the probe
+            // again as the app's recovery path instead of mistaking that backoff for a
+            // data durability failure.
+            assertTrue(
+                "Android did not report the killed service process through Binder death",
+                disconnected.await(30, TimeUnit.SECONDS),
             )
+            context.unbindService(connection)
+            probeConnection = null
+
+            val (restartedRemotes, restartedConnection, _) = bindProbe()
+            probeConnection = restartedConnection
+            val restartedRemote = restartedRemotes.poll(30, TimeUnit.SECONDS)
+            assertNotNull("recovery probe did not start in a fresh process after OS kill", restartedRemote)
             val restored = request(requireNotNull(restartedRemote), RecoveryProbeService.VERIFY_RECOVERY)
             assertEquals("os-kill-generation", restored.data.getString("generation"))
             assertEquals(123L, restored.data.getLong("sequence"))
