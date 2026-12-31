@@ -3109,7 +3109,7 @@ export class HostService extends EventEmitter {
     // never authorize uploads or control endpoints. Keep them read-only and
     // scoped to a single content-addressed media resource.
     const queryToken =
-      request.method === "GET" && /^\\/media\\/[a-f0-9]{64}$/.test(url.pathname)
+      request.method === "GET" && url.pathname.startsWith("/media/") && /^[a-f0-9]{64}$/.test(url.pathname.slice(7))
         ? url.searchParams.get("token") ?? undefined
         : undefined;
     return this.authorizeMedia(request.headers, queryToken);
