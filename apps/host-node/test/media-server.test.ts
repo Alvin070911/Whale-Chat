@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { matchesMediaToken } from "../src/host.js";
 import {
   contentDisposition,
   detectMediaMime,
   isValidMediaId,
+  matchesMediaToken,
   sanitizeMediaName,
 } from "../src/media-server.js";
 
