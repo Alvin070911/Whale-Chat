@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   MessageStatus, WhaleMessage, messageFromJson, messageToJson, toMessageStatus,
 } from "@whale/protocol";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { CalendarAuthor, CalendarKind, CalendarRepeat, CalendarRow } from "./calendar.js";
 
@@ -680,8 +680,6 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       const existing = this.listBackups(dir);
       if (existing[0] && Date.now() - existing[0].at < minGapMs) return null;
       mkdirSync(dir, { recursive: true });
-      // 先合并 WAL，保证复制出来的文件是完整的
-      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
       const now = new Date();
       const stamp =
         now.getFullYear().toString() +
@@ -690,9 +688,13 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         "-" +
         String(now.getHours()).padStart(2, "0") +
         String(now.getMinutes()).padStart(2, "0") +
-        String(now.getSeconds()).padStart(2, "0");
+        String(now.getSeconds()).padStart(2, "0") +
+        "-" +
+        String(now.getMilliseconds()).padStart(3, "0");
       const target = path.join(dir, "whalechat-" + stamp + ".db");
-      copyFileSync(this.dbPath, target);
+      // VACUUM INTO creates a consistent SQLite snapshot, including committed WAL pages.
+      // Copying only the main file after a best-effort checkpoint can silently omit concurrent WAL writes.
+      this.db.prepare("VACUUM INTO ?").run(target);
       const bytes = statSync(target).size;
       for (const old of this.listBackups(dir).slice(keep)) rmSync(old.file, { force: true });
       return { file: target, bytes };

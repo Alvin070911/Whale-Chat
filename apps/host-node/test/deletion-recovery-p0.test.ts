@@ -338,4 +338,57 @@ describe("P0 deletion generation and sequence fence", () => {
     }
   });
 
+  it("creates a consistent backup while another SQLite connection writes to WAL", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-concurrent-backup-"));
+    const dbPath = path.join(dir, "host.sqlite");
+    const backupDir = path.join(dir, "backups");
+    const store = MessageStore.open(dbPath);
+    store.savePeer(peer("backup-worker"));
+    const shared = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
+    const worker = new Worker(new URL("./fixtures/deletion-ledger-worker.mjs", import.meta.url), {
+      workerData: { dbPath, deviceId: "backup-worker", workerId: "backup", iterations: 40, shared: shared.buffer },
+    });
+    let readyResolve!: () => void;
+    let doneResolve!: () => void;
+    let fail!: (error: Error) => void;
+    const ready = new Promise<void>((resolve) => { readyResolve = resolve; });
+    const done = new Promise<void>((resolve) => { doneResolve = resolve; });
+    const failure = new Promise<never>((_, reject) => { fail = reject; });
+    const exit = new Promise<number>((resolve) => worker.once("exit", resolve));
+    let snapshot: MessageStore | null = null;
+    worker.on("message", (message: { ready?: boolean; done?: boolean; error?: string }) => {
+      if (message.ready) readyResolve();
+      if (message.done) doneResolve();
+      if (message.error) fail(new Error(message.error));
+    });
+    worker.once("error", fail);
+    try {
+      await Promise.race([ready, failure]);
+      Atomics.store(shared, 1, 1);
+      Atomics.notify(shared, 1, 1);
+      const backup = store.backupTo(backupDir, 7, 0);
+      expect(backup).not.toBeNull();
+      await Promise.race([done, failure]);
+      expect(await exit).toBe(0);
+
+      snapshot = MessageStore.open(backup!.file);
+      expect(snapshot.integrityCheck()).toBe("ok");
+      const state = snapshot.deletionLedgerState();
+      const events = snapshot.deletionEventsAfter(0, 1000);
+      expect(events.map((event) => event.sequence)).toEqual(
+        Array.from({ length: state.currentSequence }, (_, index) => index + 1),
+      );
+      const latestAction = new Map<string, string>();
+      for (const event of events) latestAction.set(event.messageId, event.action);
+      for (const [id, action] of latestAction) {
+        expect(snapshot.hasDeletion(id)).toBe(action === "deleted");
+      }
+    } finally {
+      await worker.terminate().catch(() => 0);
+      snapshot?.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 });
