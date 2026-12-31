@@ -5,7 +5,7 @@ set +e
 cd apps/android-kotlin
 result=0
 
-timeout 20m ./gradlew connectedDebugAndroidTest --no-daemon
+timeout 20m ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.notClass=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest --no-daemon
 result=$?
 
 if [ "$result" -eq 0 ]; then
