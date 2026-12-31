@@ -33,6 +33,7 @@ class TestClient {
   identity = WhaleIdentity.generate();
   channel: SecureChannel | null = null;
   master: Buffer | null = null;
+  deviceId: string | null = null;
   received: WireFrame[] = [];
   private pendingClientNonce: Buffer | null = null;
 
@@ -73,6 +74,7 @@ class TestClient {
     if (frame.type === "pair.ok") {
       const nonce = this.pendingClientNonce;
       if (!nonce || frame.clientNonce !== b64(nonce)) throw new Error("pair handshake nonce mismatch");
+      this.deviceId = frame.deviceId;
       this.master = deriveSessionSecret(this.identity, fromB64(frame.serverPublicKey));
       const sessionKey = unwrapSessionSecret(this.master, nonce, {
         nonce: frame.nonce,
@@ -379,6 +381,37 @@ describe("host-node 与手机端协议互通", () => {
     expect(host.mediaToken).toBe(b64(deriveMediaToken(client.master!)));
     const conversations = await client.waitFor("conversations");
     expect(conversations.type === "conversations" && conversations.conversations.length).toBeGreaterThanOrEqual(2);
+    client.close();
+  });
+
+  it("每次已配对 WebSocket 重连都会换新 AES-GCM 会话密钥", async () => {
+    const client = await pairNew("会话密钥轮换手机", "1.5.0");
+    const previousChannel = client.channel;
+    if (!previousChannel || !client.deviceId) throw new Error("pairing did not establish a secure channel");
+    const previousFirstFrame = previousChannel.seal(frameToJson({ type: "ping" }));
+    const beforeReconnect = client.received.length;
+
+    client.sendPlain({
+      type: "hello",
+      deviceId: client.deviceId,
+      deviceName: "会话密钥轮换手机",
+      platform: "android",
+      appVersion: "1.5.0",
+      since: 0,
+    });
+    await client.waitForNext("welcome", beforeReconnect);
+
+    const nextChannel = client.channel;
+    if (!nextChannel) throw new Error("reconnect did not establish a secure channel");
+    const nextFirstFrame = nextChannel.seal(frameToJson({ type: "ping" }));
+    expect(nextChannel).not.toBe(previousChannel);
+    expect(nextFirstFrame.c).toBe(previousFirstFrame.c);
+    expect(nextFirstFrame.e).not.toBe(previousFirstFrame.e);
+    expect(nextFirstFrame.m).not.toBe(previousFirstFrame.m);
+
+    const beforePing = client.received.length;
+    client.send({ type: "ping" });
+    await client.waitForNext("pong", beforePing);
     client.close();
   });
 
