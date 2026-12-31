@@ -30,22 +30,24 @@ process.env.WHALE_NO_BRIDGE = "1";
 
 /** 模拟手机端的最小客户端（和 Flutter APK 走同一套字节协议）。 */
 class TestClient {
-  identity = WhaleIdentity.generate();
+  identity: WhaleIdentity;
   channel: SecureChannel | null = null;
   master: Buffer | null = null;
   deviceId: string | null = null;
   received: WireFrame[] = [];
   private pendingClientNonce: Buffer | null = null;
 
-  private constructor(private readonly socket: WebSocket) {}
+  private constructor(private readonly socket: WebSocket, identity: WhaleIdentity) {
+    this.identity = identity;
+  }
 
-  static async connect(port: number): Promise<TestClient> {
+  static async connect(port: number, identity = WhaleIdentity.generate()): Promise<TestClient> {
     const socket = new WebSocket("ws://127.0.0.1:" + port);
     await new Promise<void>((resolve, reject) => {
       socket.once("open", () => resolve());
       socket.once("error", reject);
     });
-    const client = new TestClient(socket);
+    const client = new TestClient(socket, identity);
     socket.on("message", (data: Buffer) => void client.onData(data.toString()));
     return client;
   }
@@ -389,9 +391,10 @@ describe("host-node 与手机端协议互通", () => {
     const previousChannel = client.channel;
     if (!previousChannel || !client.deviceId) throw new Error("pairing did not establish a secure channel");
     const previousFirstFrame = previousChannel.seal(frameToJson({ type: "ping" }));
-    const beforeReconnect = client.received.length;
-
-    client.sendPlain({
+    const reconnected = await TestClient.connect(host.wsPort);
+    reconnected.identity = client.identity;
+    reconnected.master = client.master;
+    reconnected.sendPlain({
       type: "hello",
       deviceId: client.deviceId,
       deviceName: "会话密钥轮换手机",
@@ -399,9 +402,9 @@ describe("host-node 与手机端协议互通", () => {
       appVersion: "1.5.0",
       since: 0,
     });
-    await client.waitForNext("welcome", beforeReconnect);
+    await reconnected.waitFor("welcome");
 
-    const nextChannel = client.channel;
+    const nextChannel = reconnected.channel;
     if (!nextChannel) throw new Error("reconnect did not establish a secure channel");
     const nextFirstFrame = nextChannel.seal(frameToJson({ type: "ping" }));
     expect(nextChannel).not.toBe(previousChannel);
@@ -409,9 +412,10 @@ describe("host-node 与手机端协议互通", () => {
     expect(nextFirstFrame.e).not.toBe(previousFirstFrame.e);
     expect(nextFirstFrame.m).not.toBe(previousFirstFrame.m);
 
-    const beforePing = client.received.length;
-    client.send({ type: "ping" });
-    await client.waitForNext("pong", beforePing);
+    const beforePing = reconnected.received.length;
+    reconnected.send({ type: "ping" });
+    await reconnected.waitForNext("pong", beforePing);
+    reconnected.close();
     client.close();
   });
 
