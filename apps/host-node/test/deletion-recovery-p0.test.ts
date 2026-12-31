@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { Worker } from "node:worker_threads";
 
 import { MessageStore } from "../src/store.js";
 
@@ -243,4 +244,98 @@ describe("P0 deletion generation and sequence fence", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("rolls back a failed nested transaction without discarding the outer transaction", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-nested-transactions-"));
+    const store = MessageStore.open(path.join(dir, "host.sqlite"));
+    try {
+      store.transaction(() => {
+        store.setMeta("outer_before", "kept");
+        try {
+          store.transaction(() => {
+            store.setMeta("inner_only", "rolled-back");
+            throw new Error("nested failure");
+          });
+        } catch (error) {
+          expect((error as Error).message).toBe("nested failure");
+        }
+        store.setMeta("outer_after", "kept");
+      });
+      expect(store.getMeta("outer_before")).toBe("kept");
+      expect(store.getMeta("inner_only")).toBeNull();
+      expect(store.getMeta("outer_after")).toBe("kept");
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent deletion writers across independent SQLite connections", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-multi-connection-ledger-"));
+    const dbPath = path.join(dir, "host.sqlite");
+    const store = MessageStore.open(dbPath);
+    const workerCount = 4;
+    const iterations = 40;
+    const shared = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
+    const workers: { worker: Worker; ready: Promise<void>; done: Promise<void>; exit: Promise<number> }[] = [];
+    try {
+      for (let workerId = 0; workerId < workerCount; workerId += 1) {
+        const deviceId = "worker-device-" + workerId;
+        store.savePeer(peer(deviceId));
+        const worker = new Worker(new URL("./fixtures/deletion-ledger-worker.mjs", import.meta.url), {
+          workerData: { dbPath, deviceId, workerId, iterations, shared: shared.buffer },
+          execArgv: ["--experimental-strip-types"],
+        });
+        let readyResolve!: () => void;
+        let doneResolve!: () => void;
+        let rejectBoth!: (error: Error) => void;
+        const ready = new Promise<void>((resolve, reject) => {
+          readyResolve = resolve;
+          rejectBoth = reject;
+        });
+        const done = new Promise<void>((resolve, reject) => {
+          doneResolve = resolve;
+          rejectBoth = reject;
+        });
+        const exit = new Promise<number>((resolve) => worker.once("exit", resolve));
+        worker.on("message", (message: { ready?: boolean; done?: boolean; error?: string }) => {
+          if (message.ready) readyResolve();
+          if (message.done) doneResolve();
+          if (message.error) rejectBoth(new Error(message.error));
+        });
+        worker.once("error", rejectBoth);
+        workers.push({ worker, ready, done, exit });
+        await ready;
+      }
+
+      Atomics.store(shared, 1, 1);
+      Atomics.notify(shared, 1, workerCount);
+      await Promise.all(workers.map(({ done }) => done));
+      const exitCodes = await Promise.all(workers.map(({ exit }) => exit));
+      expect(exitCodes).toEqual(Array(workerCount).fill(0));
+
+      const state = store.deletionLedgerState();
+      const events = store.deletionEventsAfter(0, workerCount * iterations * 2);
+      expect(state.currentSequence).toBe(workerCount * iterations * 3 / 2);
+      expect(events).toHaveLength(state.currentSequence);
+      expect(events.map((event) => event.sequence)).toEqual(
+        Array.from({ length: state.currentSequence }, (_, index) => index + 1),
+      );
+      for (let workerId = 0; workerId < workerCount; workerId += 1) {
+        const deviceId = "worker-device-" + workerId;
+        expect(store.markDeletionEventsDelivered(deviceId, state.generation, state.currentSequence)).toBe(true);
+        expect(store.acknowledgeDeletionCursor(deviceId, state.generation, state.currentSequence)).toBe(true);
+      }
+      expect(store.deletionCompactionCandidate()).toBe(state.currentSequence);
+      for (let workerId = 0; workerId < workerCount; workerId += 1) {
+        for (let index = 0; index < iterations; index += 1) {
+          expect(store.hasDeletion("worker-" + workerId + "-" + index)).toBe(index % 2 === 1);
+        }
+      }
+    } finally {
+      await Promise.all(workers.map(({ worker }) => worker.terminate().catch(() => 0)));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 });

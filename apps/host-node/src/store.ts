@@ -290,6 +290,8 @@ export class MessageStore {
   static open(dbPath: string): MessageStore {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
+    // Wait for other host processes/workers holding SQLite write locks instead of failing immediately.
+    db.exec("PRAGMA busy_timeout = 10000;");
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec(`
       CREATE TABLE IF NOT EXISTS messages (
@@ -1089,22 +1091,30 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
   /** 事务包装：要么全成要么全不成（SQLite 同步 API，失败会抛出）。 */
   transaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) return fn();
-    this.db.exec("BEGIN IMMEDIATE");
-    this.txDepth += 1;
+    const depth = this.txDepth;
+    const savepoint = "whale_tx_" + depth;
+    if (depth === 0) this.db.exec("BEGIN IMMEDIATE");
+    else this.db.exec("SAVEPOINT " + savepoint);
+    this.txDepth = depth + 1;
     try {
       const result = fn();
-      this.db.exec("COMMIT");
+      if (depth === 0) this.db.exec("COMMIT");
+      else this.db.exec("RELEASE SAVEPOINT " + savepoint);
       return result;
     } catch (error) {
       try {
-        this.db.exec("ROLLBACK");
+        if (depth === 0) {
+          this.db.exec("ROLLBACK");
+        } else {
+          this.db.exec("ROLLBACK TO SAVEPOINT " + savepoint);
+          this.db.exec("RELEASE SAVEPOINT " + savepoint);
+        }
       } catch {
         // 回滚失败就别掩盖原始错误
       }
       throw error;
     } finally {
-      this.txDepth -= 1;
+      this.txDepth = depth;
     }
   }
 
