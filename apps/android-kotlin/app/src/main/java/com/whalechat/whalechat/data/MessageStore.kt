@@ -10,6 +10,9 @@ import com.whalechat.whalechat.protocol.Wire
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
+// A process-wide writer gate covers every MessageStore instance and SQLite connection.
+private val MESSAGE_STORE_WRITE_LOCK = Any()
+
 /** 本地删除同步检查点。 */
 data class DeletionCheckpoint(val generation: String?, val sequence: Long)
 
@@ -22,9 +25,7 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
 
     // SQLite permits concurrent readers but only one writer. Serialize writes made through
     // this helper so callers cannot contend for the same pooled connection indefinitely.
-    private val writeLock = Any()
-
-    private inline fun <T> withWriteLock(block: () -> T): T = synchronized(writeLock, block)
+    private inline fun <T> withWriteLock(block: () -> T): T = synchronized(MESSAGE_STORE_WRITE_LOCK, block)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(

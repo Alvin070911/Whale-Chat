@@ -105,56 +105,74 @@ class MessageStoreRecoveryInstrumentedTest {
     }
 
     @Test
-    fun concurrentSqliteUpsertsAndDeletionBatchesRemainConsistentOnDevice() {
+    fun concurrentSqliteUpsertsAndDeletionBatchesRemainConsistentAcrossConnections() {
         context.deleteDatabase("whalechat.db")
-        val store = MessageStore(context)
-        val workers = 4
-        // Four concurrent callers, with bounded emulator I/O: 48 upserts and 24 deletes.
-        val perWorker = 12
-        val executor = Executors.newFixedThreadPool(workers)
+        val writers = 4
+        val perWriter = 12
+        // Every worker owns a distinct SQLiteOpenHelper/SQLiteDatabase connection.
+        // A fifth independent connection performs concurrent WAL reads.
+        val stores = (0..writers).map { MessageStore(context) }
+        stores.forEach { it.writableDatabase }
+        val executor = Executors.newFixedThreadPool(writers + 1)
         val start = CountDownLatch(1)
-        val done = CountDownLatch(workers)
+        val writersDone = CountDownLatch(writers)
+        val done = CountDownLatch(writers + 1)
         val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
         try {
-            repeat(workers) { worker ->
+            repeat(writers) { worker ->
                 executor.execute {
                     try {
                         check(start.await(10, TimeUnit.SECONDS))
-                        (1..perWorker).forEach { offset ->
-                            val sequence = worker * perWorker + offset
-                            store.upsert(message("device-concurrent-$sequence", sequence.toLong()))
+                        val writerStore = stores[worker]
+                        (1..perWriter).forEach { offset ->
+                            val sequence = worker * perWriter + offset
+                            writerStore.upsert(message("device-concurrent-$sequence", sequence.toLong()))
                         }
-                        val first = worker * perWorker + 1
-                        val toDelete = (first until first + perWorker / 2)
+                        val first = worker * perWriter + 1
+                        val toDelete = (first until first + perWriter / 2)
                             .map { "device-concurrent-$it" }
-                        assertEquals(perWorker / 2, store.deleteMany(toDelete))
+                        assertEquals(perWriter / 2, writerStore.deleteMany(toDelete))
                     } catch (error: Throwable) {
                         errors.add(error)
                     } finally {
+                        writersDone.countDown()
                         done.countDown()
                     }
                 }
             }
+            executor.execute {
+                try {
+                    check(start.await(10, TimeUnit.SECONDS))
+                    val readerStore = stores[writers]
+                    while (writersDone.count > 0) {
+                        readerStore.recent(100)
+                        Thread.yield()
+                    }
+                } catch (error: Throwable) {
+                    errors.add(error)
+                } finally {
+                    done.countDown()
+                }
+            }
             start.countDown()
             assertTrue(
-                "parallel Android SQLite operations timed out; completed=" +
-                    (workers - done.count) + "; errors=" +
+                "parallel multi-connection SQLite operations timed out; completed=" +
+                    (writers + 1 - done.count) + "; errors=" +
                     errors.joinToString { it.message ?: it.javaClass.simpleName },
                 done.await(60, TimeUnit.SECONDS),
             )
-            errors.peek()?.let { throw AssertionError("parallel SQLite operation failed", it) }
-            val survivors = store.recent(200).map { it.id }.toSet()
-            val expected = (0 until workers).flatMap { worker ->
-                val firstKept = worker * perWorker + perWorker / 2 + 1
-                (firstKept..(worker + 1) * perWorker).map { "device-concurrent-$it" }
+            errors.peek()?.let { throw AssertionError("parallel multi-connection SQLite operation failed", it) }
+            val survivors = stores[0].recent(200).map { it.id }.toSet()
+            val expected = (0 until writers).flatMap { worker ->
+                val firstKept = worker * perWriter + perWriter / 2 + 1
+                (firstKept..(worker + 1) * perWriter).map { "device-concurrent-$it" }
             }.toSet()
             assertEquals(expected, survivors)
-            assertEquals((workers * perWorker).toLong(), store.maxSeq())
+            assertEquals((writers * perWriter).toLong(), stores[0].maxSeq())
         } finally {
             executor.shutdownNow()
-            // Cleanup must not mask the authoritative failure above.
             executor.awaitTermination(30, TimeUnit.SECONDS)
-            store.close()
+            stores.forEach { it.close() }
             context.deleteDatabase("whalechat.db")
         }
     }
