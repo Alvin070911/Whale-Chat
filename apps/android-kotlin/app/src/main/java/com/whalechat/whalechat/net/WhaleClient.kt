@@ -1002,7 +1002,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         deviceId = prefs.deviceId ?: "",
                         name = prefs.deviceName,
                         platform = "android",
-                        appVersion = "0.5.0",
+                        appVersion = "1.5.0",
                         since = maxSeq,
                         clientNonceBase64 = Base64.encode(clientNonce),
                         deletionGeneration = deletionCheckpoint.generation,
@@ -1087,7 +1087,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private fun handleRaw(text: String) {
         val element = Wire.json.parseToJsonElement(text) as? JsonObject ?: return
         if (SecureChannel.isEncrypted(element)) {
-            val current = channel ?: return
+            val current = channel ?: throw ProtocolException("尚未完成安全握手")
             val clear = try {
                 current.open(element)
             } catch (error: ProtocolException) {
@@ -1102,6 +1102,15 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         handleFrame(Wire.parse(text))
     }
 
+    private fun handshakeBytes(frame: Frame, field: String): ByteArray {
+        val encoded = frame.str(field) ?: throw ProtocolException("会话握手缺少 " + field)
+        return try {
+            Base64.decode(encoded)
+        } catch (_: Exception) {
+            throw ProtocolException("会话握手字段无效：" + field)
+        }
+    }
+
     private fun handleFrame(frame: Frame) {
         when (frame.type) {
             "session.init" -> {
@@ -1114,9 +1123,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 val sessionKey = Crypto.unwrapSessionSecret(
                     saved,
                     clientNonce,
-                    Base64.decode(frame.str("nonce") ?: throw ProtocolException("握手缺少 nonce")),
-                    Base64.decode(frame.str("ciphertext") ?: throw ProtocolException("握手缺少密文")),
-                    Base64.decode(frame.str("tag") ?: throw ProtocolException("握手缺少认证标签")),
+                    handshakeBytes(frame, "nonce"),
+                    handshakeBytes(frame, "ciphertext"),
+                    handshakeBytes(frame, "tag"),
                 )
                 master = saved
                 channel = SecureChannel(sessionKey, hostSide = false)
@@ -1144,16 +1153,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     Base64.decode(serverKey),
                 )
                 val clientNonce = pendingClientNonce ?: throw ProtocolException("配对握手缺少客户端随机数")
-                val echoedNonce = frame.str("clientNonce") ?: throw ProtocolException("配对响应缺少客户端随机数")
-                if (!MessageDigest.isEqual(clientNonce, Base64.decode(echoedNonce))) {
+                val echoedNonce = handshakeBytes(frame, "clientNonce")
+                if (!MessageDigest.isEqual(clientNonce, echoedNonce)) {
                     throw ProtocolException("配对握手随机数不匹配")
                 }
                 val sessionKey = Crypto.unwrapSessionSecret(
                     derived,
                     clientNonce,
-                    Base64.decode(frame.str("nonce") ?: throw ProtocolException("配对响应缺少 nonce")),
-                    Base64.decode(frame.str("ciphertext") ?: throw ProtocolException("配对响应缺少密文")),
-                    Base64.decode(frame.str("tag") ?: throw ProtocolException("配对响应缺少认证标签")),
+                    handshakeBytes(frame, "nonce"),
+                    handshakeBytes(frame, "ciphertext"),
+                    handshakeBytes(frame, "tag"),
                 )
                 master = derived
                 channel = SecureChannel(sessionKey, hostSide = false)
