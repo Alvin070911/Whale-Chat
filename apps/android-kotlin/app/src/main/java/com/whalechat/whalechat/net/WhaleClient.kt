@@ -996,21 +996,31 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     )
                     return
                 }
+                val deviceId = prefs.deviceId?.takeIf { it.isNotBlank() }
+                val savedMaster = master ?: prefs.master()
+                if (deviceId == null || savedMaster == null) {
+                    _error.value = "配对身份或密钥缺失，请重新扫码配对"
+                    _status.value = ClientStatus.Error
+                    webSocket.close(1008, "missing-pairing-identity")
+                    return
+                }
+                master = savedMaster
+                val proof = Crypto.createClientHelloProof(savedMaster, deviceId, clientNonce)
                 val deletionCheckpoint = store.deletionCheckpoint()
                 webSocket.send(
                     Wire.hello(
-                        deviceId = prefs.deviceId ?: "",
+                        deviceId = deviceId,
                         name = prefs.deviceName,
                         platform = "android",
                         appVersion = "1.5.0",
                         since = maxSeq,
                         clientNonceBase64 = Base64.encode(clientNonce),
+                        proofBase64 = Base64.encode(proof),
                         deletionGeneration = deletionCheckpoint.generation,
                         deletionCursor = deletionCheckpoint.sequence,
                         fullSyncPending = store.fullSyncPending(),
                     ),
                 )
-                master = master ?: prefs.master()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
