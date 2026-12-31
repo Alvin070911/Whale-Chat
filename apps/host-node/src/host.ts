@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import { randomBytes, createHash, randomUUID } from "node:crypto";
+import { randomBytes, createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
@@ -516,8 +516,11 @@ export class HostService extends EventEmitter {
   /** 校验请求头里的令牌；只对会改状态的请求要求。 */
   checkToken(headers: Record<string, string | string[] | undefined>): boolean {
     const raw = headers["x-whale-token"];
-    const token = Array.isArray(raw) ? raw[0] : raw;
-    return !!token && token === this.apiToken;
+    // Reject duplicate header values instead of silently accepting the first.
+    if (typeof raw !== "string" || !raw || !this.apiToken) return false;
+    const supplied = Buffer.from(raw, "utf8");
+    const expected = Buffer.from(this.apiToken, "utf8");
+    return supplied.length === expected.length && timingSafeEqual(supplied, expected);
   }
 
   /** 表情包：AI 按名字发。 */
