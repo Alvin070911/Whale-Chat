@@ -28,7 +28,7 @@ describe("media content validation", () => {
   it("sanitizes path separators and control characters from uploaded names", () => {
     expect(sanitizeMediaName("../folder\\\\evil.html")).toBe(".._folder__evil.html");
     expect(sanitizeMediaName("  ")).toBe("file");
-    expect(sanitizeMediaName("a\\r\\nb")).toBe("ab");
+    expect(sanitizeMediaName("a\r\nb")).toBe("ab");
   });
 
   it("defaults untrusted downloads to attachment and only allows explicit safe inline disposition", () => {
