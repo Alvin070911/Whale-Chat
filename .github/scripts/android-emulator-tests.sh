@@ -49,7 +49,7 @@ if [ "$result" -eq 0 ]; then
 fi
 
 if [ "$result" -eq 0 ]; then
-  adb shell monkey -p com.whalechat.whalechat 1
+  adb shell am start -W -n com.whalechat.whalechat/.ui.MainActivity
   launch_result=$?
   if [ "$launch_result" -ne 0 ]; then
     echo "monkey launch after force-stop failed with exit code $launch_result"
