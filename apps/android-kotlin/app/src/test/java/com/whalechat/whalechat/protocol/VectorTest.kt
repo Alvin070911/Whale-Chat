@@ -123,6 +123,16 @@ class VectorTest {
     }
 
     @Test
+    fun clientHelloProofMatchesSharedProtocolVector() {
+        val master = bytes("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==")
+        val clientNonce = bytes("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=")
+        assertEquals(
+            "DfmzJI4wf5OG99/2OYN9adSyxJ4NRQwzlS/Eb9KjAvI=",
+            Base64.encode(Crypto.createClientHelloProof(master, "device-test", clientNonce)),
+        )
+    }
+
+    @Test
     fun mediaTokenMatchesDomainSeparatedVector() {
         val master = bytes("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==")
         assertEquals("NNASLfLD8WKaqBt3+62f2yvQxMdIM8MyO1m1rbWsf0E=", Base64.encode(Crypto.deriveMediaToken(master)))
