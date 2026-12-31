@@ -427,6 +427,26 @@ describe("host-node 与手机端协议互通", () => {
     client.close();
   });
 
+  it("拒绝仅伪造已配对设备 ID、但没有长期密钥证明的重连", async () => {
+    const paired = await pairNew("已配对设备");
+    if (!paired.deviceId) throw new Error("paired device ID missing");
+    const attacker = await newClient();
+    attacker.sendPlain({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "伪造设备",
+      platform: "android",
+      appVersion: "1.5.0",
+      since: 0,
+    });
+    const denied = await attacker.waitFor("error");
+    expect(denied.type).toBe("error");
+    if (denied.type === "error") expect(denied.code).toBe("unauthorized");
+    expect(host.phoneOnline).toBe(true);
+    attacker.close();
+    paired.close();
+  });
+
   it("按每台设备的 App 版本发送实时删除帧", async () => {
     const modern = await pairNew("新版本手机", "0.3.0");
     const legacy = await pairNew("旧版本手机", "0.2.0");
