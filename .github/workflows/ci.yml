@@ -27,6 +27,7 @@ jobs:
     # Use a stable runner image; hosted Linux runners do not expose KVM in every region,
     # so the emulator is explicitly configured to use the supported TCG fallback.
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       ANDROID_I_WANT_MY_TCG: "yes"
     steps:
@@ -57,10 +58,10 @@ jobs:
           script: |
             cd apps/android-kotlin
             set +e
-            ./gradlew connectedDebugAndroidTest --no-daemon
+            timeout 20m ./gradlew connectedDebugAndroidTest --no-daemon
             result=$?
             if [ "$result" -eq 0 ]; then
-              ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#seedPersistentStateBeforeForceStop --no-daemon
+              timeout 20m ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#seedPersistentStateBeforeForceStop --no-daemon
               result=$?
             fi
             if [ "$result" -eq 0 ]; then
@@ -73,6 +74,11 @@ jobs:
             if [ "$result" -eq 0 ]; then
               echo "App PID before force-stop: $before_pid"
               adb shell am force-stop com.whalechat.whalechat
+              force_stop_result=$?
+              if [ "$force_stop_result" -ne 0 ]; then
+                echo "adb am force-stop failed with exit code $force_stop_result"
+                result=$force_stop_result
+              fi
               sleep 1
               stopped_pid="$(adb shell pidof com.whalechat.whalechat 2>/dev/null | tr -d '\r')"
               if [ -n "$stopped_pid" ]; then
@@ -83,7 +89,7 @@ jobs:
               fi
             fi
             if [ "$result" -eq 0 ]; then
-              ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#verifyPersistentStateAfterForceStop --no-daemon
+              timeout 20m ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.whalechat.whalechat.data.ForceStopRecoveryInstrumentedTest#verifyPersistentStateAfterForceStop --no-daemon
               result=$?
             fi
             if [ "$result" -eq 0 ]; then
