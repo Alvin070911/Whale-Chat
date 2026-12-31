@@ -8,10 +8,10 @@ try {
   parentPort.postMessage({ locked: true });
   await new Promise((resolve) => setTimeout(resolve, workerData.holdMs));
   db.exec("COMMIT");
+  db.close();
   parentPort.postMessage({ released: true });
 } catch (error) {
   parentPort.postMessage({ error: error instanceof Error ? error.stack ?? error.message : String(error) });
   process.exitCode = 1;
-} finally {
-  db.close();
+  try { db.close(); } catch { /* preserve worker error */ }
 }
