@@ -149,7 +149,7 @@ export function isPrivateIp(address: string): boolean {
     if (a >= 0xfc00 && a <= 0xfdff) return true; // unique-local
     if (a === 0xfe80 || (a >= 0xfe80 && a <= 0xfebf)) return true; // link-local
     if (a >= 0xff00) return true; // multicast
-    if (a === 0x2001 && (b === 0x0002 || (b >= 0x0010 && b <= 0x002f) || b === 0x0db8)) return true;
+    if (a === 0x2001 && (b <= 0x01ff || b === 0x0db8)) return true; // IETF special-purpose 2001::/23 and documentation
     if (a === 0x2002) return true; // 6to4 embeds an IPv4 address
     if (a === 0x0064 && b === 0xff9b && (c === 0 || c === 1)) return true; // NAT64 well-known/local-use
     // Only global-unicast 2000::/3 is accepted. This rejects unspecified,
