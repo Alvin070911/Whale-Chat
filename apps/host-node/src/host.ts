@@ -3105,7 +3105,14 @@ export class HostService extends EventEmitter {
 
   authorizeMediaRequest(request: IncomingMessage): boolean {
     const url = new URL(request.url ?? "/", "http://localhost");
-    return this.authorizeMedia(request.headers, url.searchParams.get("token") ?? undefined);
+    // Query credentials are unavoidable for native video playback, but must
+    // never authorize uploads or control endpoints. Keep them read-only and
+    // scoped to a single content-addressed media resource.
+    const queryToken =
+      request.method === "GET" && /^\\/media\\/[a-f0-9]{64}$/.test(url.pathname)
+        ? url.searchParams.get("token") ?? undefined
+        : undefined;
+    return this.authorizeMedia(request.headers, queryToken);
   }
 
   // ---------------- 状态快照 ----------------
