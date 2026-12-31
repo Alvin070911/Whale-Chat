@@ -57,7 +57,7 @@ export function sanitizeMediaName(value: string): string {
   return cleaned || "file";
 }
 
-function readMediaMime(file: string): string {
+export function readMediaMime(file: string): string {
   const fd = openSync(file, "r");
   try {
     const prefix = Buffer.alloc(32);
