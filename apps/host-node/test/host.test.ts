@@ -391,8 +391,7 @@ describe("host-node 与手机端协议互通", () => {
     const previousChannel = client.channel;
     if (!previousChannel || !client.deviceId) throw new Error("pairing did not establish a secure channel");
     const previousFirstFrame = previousChannel.seal(frameToJson({ type: "ping" }));
-    const reconnected = await TestClient.connect(host.wsPort);
-    reconnected.identity = client.identity;
+    const reconnected = await TestClient.connect(host.wsPort, client.identity);
     reconnected.master = client.master;
     reconnected.sendPlain({
       type: "hello",
