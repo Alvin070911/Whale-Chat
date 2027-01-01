@@ -24,7 +24,18 @@ data class PairingPayload(
             val port = uri.getQueryParameter("p")?.toIntOrNull()
             val token = uri.getQueryParameter("t")
             val key = uri.getQueryParameter("k")
-            val fingerprints = uri.getQueryParameters("f")
+            // Parse the encoded query directly so duplicate key occurrences are
+            // counted consistently across Android API levels and URI implementations.
+            val fingerprints = uri.encodedQuery.orEmpty().split("&").mapNotNull { component ->
+                val separator = component.indexOf('=')
+                val encodedName = if (separator >= 0) component.substring(0, separator) else component
+                if (Uri.decode(encodedName) != "f") {
+                    null
+                } else {
+                    val encodedValue = if (separator >= 0) component.substring(separator + 1) else ""
+                    Uri.decode(encodedValue)
+                }
+            }
             val fingerprint = fingerprints.singleOrNull()?.lowercase(java.util.Locale.ROOT)
             if (host.isNullOrEmpty() || port == null || port <= 0 || port > 65535) {
                 throw ProtocolException("配对二维码缺少主机信息")
