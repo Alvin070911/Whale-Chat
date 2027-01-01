@@ -122,7 +122,23 @@ async function pairedHost() {
   const payload = parsePairing(host.pairingCode!);
   client.send({ type: "pair.request", token: payload.token, deviceName: "测试手机", devicePublicKey: client.identity.publicKeyBase64 });
   await client.waitFor((f) => f.type === "pair.ok", "pair.ok");
-  await client.waitFor((f) => f.type === "welcome", "welcome");
+  const welcome = await client.waitFor((f) => f.type === "welcome", "welcome");
+  if (welcome.type === "welcome" && welcome.fullSyncRequired) {
+    const snapshot = await client.waitFor((f) => f.type === "deletion.snapshot", "deletion.snapshot");
+    if (snapshot.type !== "deletion.snapshot") throw new Error("initial deletion snapshot missing");
+    client.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: snapshot.snapshotId,
+      generation: snapshot.generation,
+      through: snapshot.through,
+    });
+    client.send({ type: "sync.req", after: 0, limit: 500 });
+    const sync = await client.waitFor((f) => f.type === "sync.res", "initial sync.res");
+    if (sync.type !== "sync.res") throw new Error("initial history sync missing");
+    client.send({ type: "sync.complete", generation: snapshot.generation, cursor: sync.cursor });
+    const ack = await client.waitFor((f) => f.type === "sync.complete.ack", "initial sync.complete.ack");
+    if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
+  }
   cleanups.push({ host, dir, client });
   return { host, client };
 }

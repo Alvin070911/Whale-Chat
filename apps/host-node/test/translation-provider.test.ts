@@ -327,7 +327,7 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     let err2: unknown;
     try { await bare.host.testDeepSeekConnection({ apiKey: KEY, baseUrl: "ftp://x" }); } catch (cause) { err2 = cause; }
     expect(err2).toBeInstanceOf(TranslationError);
-    expect((err2 as TranslationError).message).toContain("http");
+    expect((err2 as TranslationError).message).toContain("HTTPS");
     // 401（已有保存密钥）
     mode = "bad";
     let err3: unknown;

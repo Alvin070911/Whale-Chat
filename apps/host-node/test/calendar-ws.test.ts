@@ -129,7 +129,23 @@ class TestClient {
       deviceName: name,
       devicePublicKey: this.identity.publicKeyBase64,
     });
-    await this.waitFor("welcome");
+    const welcome = await this.waitFor("welcome");
+    if (welcome.type === "welcome" && welcome.fullSyncRequired) {
+      const snapshot = await this.waitFor("deletion.snapshot");
+      if (snapshot.type !== "deletion.snapshot") throw new Error("initial deletion snapshot missing");
+      this.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: snapshot.snapshotId,
+        generation: snapshot.generation,
+        through: snapshot.through,
+      });
+      this.send({ type: "sync.req", after: 0, limit: 500 });
+      const sync = await this.waitFor("sync.res");
+      if (sync.type !== "sync.res") throw new Error("initial history sync missing");
+      this.send({ type: "sync.complete", generation: snapshot.generation, cursor: sync.cursor });
+      const ack = await this.waitFor("sync.complete.ack");
+      if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
+    }
   }
 
   async waitFor(type: string, timeoutMs = 4000): Promise<WireFrame> {

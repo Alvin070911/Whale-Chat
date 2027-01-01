@@ -2359,6 +2359,7 @@ export class HostService extends EventEmitter {
     this.channel = channel;
     const appVersion = request.appVersion ?? "";
     const usesDeletionBarrier = true;
+    await this.addOutgoing({ type: "system", text: nextPeer.name + " 已和这台电脑配对", code: "paired" }, { chatId: "chat" });
     this.connections.set(socket, {
       peer: nextPeer,
       channel,

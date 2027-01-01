@@ -129,7 +129,12 @@ class TestClient {
     this.socket.send(JSON.stringify(this.channel.seal(frameToJson(frame))));
   }
 
-  async pair(code: string, name = "测试手机", appVersion = "0.3.0"): Promise<void> {
+  async pair(
+    code: string,
+    name = "测试手机",
+    appVersion = "0.3.0",
+    completeInitialSync = true,
+  ): Promise<void> {
     const payload = parsePairing(code);
     this.sendPlain({
       type: "pair.request",
@@ -138,7 +143,31 @@ class TestClient {
       devicePublicKey: this.identity.publicKeyBase64,
       appVersion,
     });
-    await this.waitFor("welcome");
+    const welcome = await this.waitFor("welcome");
+    if (completeInitialSync && welcome.type === "welcome" && welcome.fullSyncRequired) {
+      const pages = await this.waitForSnapshotPages();
+      const snapshot = pages[pages.length - 1]!;
+      this.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: snapshot.snapshotId,
+        generation: snapshot.generation,
+        through: snapshot.through,
+      });
+      let cursor = 0;
+      while (true) {
+        const start = this.received.length;
+        this.send({ type: "sync.req", after: cursor, limit: 500 });
+        const page = await this.waitForNext("sync.res", start);
+        if (page.type !== "sync.res") throw new Error("initial full sync page missing");
+        cursor = page.cursor;
+        if (!page.hasMore) break;
+      }
+      const ackStart = this.received.length;
+      this.send({ type: "sync.complete", generation: snapshot.generation, cursor });
+      const ack = await this.waitForNext("sync.complete.ack", ackStart);
+      if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
+      if (cursor < welcome.cursor) throw new Error("initial full sync cursor is behind welcome cursor");
+    }
   }
 
   async waitFor(type: string, timeoutMs = 4000): Promise<WireFrame> {
@@ -370,10 +399,14 @@ describe("host-node 与手机端协议互通", () => {
 
   const newClient = (): Promise<TestClient> => TestClient.connect(host.wsPort);
 
-  const pairNew = async (name = "测试手机", appVersion = "0.3.0"): Promise<TestClient> => {
+  const pairNew = async (
+    name = "测试手机",
+    appVersion = "0.3.0",
+    completeInitialSync = true,
+  ): Promise<TestClient> => {
     host.beginPairing();
     const client = await newClient();
-    await client.pair(host.pairingCode!, name, appVersion);
+    await client.pair(host.pairingCode!, name, appVersion, completeInitialSync);
     return client;
   };
 
@@ -511,18 +544,35 @@ describe("host-node 与手机端协议互通", () => {
     paired.close();
   });
 
-  it("按每台设备的 App 版本发送实时删除帧", async () => {
-    const modern = await pairNew("新版本手机", "0.3.0");
-    const legacy = await pairNew("旧版本手机", "0.2.0");
-    const message = await host.sendText("用于验证删除帧版本兼容");
-    host.deleteMessage(message.id);
+  it("authenticated handshakes require the deletion barrier regardless of peer appVersion", async () => {
+    const lowReported = await pairNew("伪报旧版本手机", "0.2.0", false);
+    const welcome = lowReported.take("welcome").find((frame) => frame.type === "welcome");
+    const snapshot = lowReported.take("deletion.snapshot").find((frame) => frame.type === "deletion.snapshot");
+    expect(welcome?.type === "welcome" && welcome.fullSyncRequired).toBe(true);
+    expect(snapshot?.type).toBe("deletion.snapshot");
+    const blocked: WhaleMessage = {
+      id: "p0-blocked-low-version-claim", chatId: "chat", sender: "mobile", ts: Date.now(), seq: 0,
+      status: "sending", payload: { type: "text", text: "低版本号不能跳过屏障" },
+    };
+    const start = lowReported.received.length;
+    lowReported.send({ type: "msg", message: blocked });
+    const denied = await lowReported.waitForNext("error", start);
+    expect(denied.type === "error" && denied.code).toBe("deletion_sync_required");
+    expect(host.store.messageById(blocked.id)).toBeNull();
+    lowReported.close();
+  });
 
-    const deletion = await modern.waitFor("delete");
-    expect(deletion.type === "delete" && deletion.messageId).toBe(message.id);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(legacy.take("delete")).toHaveLength(0);
+  it("all authenticated new-handshake devices receive realtime deletion frames regardless of appVersion", async () => {
+    const modern = await pairNew("新版本手机", "1.5.0");
+    const lowReported = await pairNew("伪报旧版本手机", "0.2.0");
+    const message = await host.sendText("用于验证删除帧不受自报版本影响");
+    host.deleteMessage(message.id);
+    const first = await modern.waitFor("delete");
+    const second = await lowReported.waitFor("delete");
+    expect(first.type === "delete" && first.messageId).toBe(message.id);
+    expect(second.type === "delete" && second.messageId).toBe(message.id);
     modern.close();
-    legacy.close();
+    lowReported.close();
   });
 
   it("手机发消息：主机加密回显 + ack，并落库", async () => {
@@ -904,7 +954,7 @@ describe("host-node 与手机端协议互通", () => {
   it("0.4 客户端必须提交完整的多页删除快照后才能发送普通消息", async () => {
     // Force a two-page snapshot and ensure the ACK is only accepted after both pages.
     for (let index = 0; index < 501; index += 1) host.store.recordDeletion("snapshot-page-" + index);
-    const client = await pairNew("删除同步屏障设备", "0.4.0");
+    const client = await pairNew("删除同步屏障设备", "0.4.0", false);
     try {
       const snapshotPages = await client.waitForSnapshotPages();
       expect(snapshotPages.length).toBeGreaterThan(1);
@@ -973,7 +1023,7 @@ describe("host-node 与手机端协议互通", () => {
     await host.addOutgoing({ type: "text", text: "full-sync-page-a" }, { chatId: "chat" });
     await host.addOutgoing({ type: "text", text: "full-sync-page-b" }, { chatId: "chat" });
     await host.addOutgoing({ type: "text", text: "full-sync-page-c" }, { chatId: "chat" });
-    const first = await pairNew("全量同步中断恢复设备", "0.4.0");
+    const first = await pairNew("全量同步中断恢复设备", "0.4.0", false);
     const firstPages = await first.waitForSnapshotPages();
     const firstSnapshot = firstPages[firstPages.length - 1]!;
     const firstWelcome = first.take("welcome").find((frame) => frame.type === "welcome");
@@ -1087,7 +1137,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("超前伪造删除游标会轮换 generation 并触发完整历史重同步", async () => {
-    const original = await pairNew("游标校验设备", "0.4.0");
+    const original = await pairNew("游标校验设备", "0.4.0", false);
     const initialPages = await original.waitForSnapshotPages();
     const initialSnapshot = initialPages[initialPages.length - 1]!;
     original.send({
@@ -1135,7 +1185,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("检测到主机数据库回滚时轮换 deletion generation 并要求客户端全量历史同步", async () => {
-    const original = await pairNew("备份恢复检测设备", "0.4.0");
+    const original = await pairNew("备份恢复检测设备", "0.4.0", false);
     const initialPages = await original.waitForSnapshotPages();
     const initial = initialPages[initialPages.length - 1]!;
     original.send({
@@ -1182,7 +1232,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("主机恢复到旧备份后，客户端消息游标超前会触发 generation 轮换和全量同步", async () => {
-    const original = await pairNew("数据库回滚恢复设备", "0.4.0");
+    const original = await pairNew("数据库回滚恢复设备", "0.4.0", false);
     const initialPages = await original.waitForSnapshotPages();
     const initial = initialPages[initialPages.length - 1]!;
     original.send({
