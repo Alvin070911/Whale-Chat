@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { WebSocket, WebSocketServer } from "ws";
 import { randomBytes, createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 
@@ -533,6 +533,27 @@ export class HostService extends EventEmitter {
     const supplied = Buffer.from(raw, "utf8");
     const expected = Buffer.from(this.apiToken, "utf8");
     return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+  }
+
+  /**
+   * Rotate the loopback API credential after suspected disclosure. The new
+   * token is persisted by atomic replacement and returned only to the caller
+   * that authenticated with the previous token; tokens are never logged.
+   */
+  rotateApiToken(): string {
+    const file = path.join(this.paths.root, "api-token");
+    const temporary = path.join(this.paths.root, ".api-token-" + randomBytes(12).toString("hex") + ".tmp");
+    const token = randomBytes(24).toString("hex");
+    try {
+      writeFileSync(temporary, token, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(temporary, 0o600);
+      renameSync(temporary, file);
+      this.apiToken = token;
+      return token;
+    } catch (error) {
+      try { unlinkSync(temporary); } catch { /* preserve the rotation error */ }
+      throw error;
+    }
   }
 
   /** 表情包：AI 按名字发。 */
