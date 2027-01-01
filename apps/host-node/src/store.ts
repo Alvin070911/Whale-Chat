@@ -851,6 +851,17 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       this.db.prepare(
         "UPDATE deletion_devices SET acknowledged_seq = ? WHERE device_id = ? AND generation = ?",
       ).run(through, deviceId, generation);
+      // A generation-bound snapshot contains every currently deleted ID through this
+      // sequence. Persist the equivalent per-message ACKs as well, so the legacy
+      // pending-tombstone query cannot resend IDs already covered by the snapshot.
+      this.db.prepare(
+        "INSERT OR IGNORE INTO deletion_acks(message_id, device_id) " +
+          "SELECT d.id, ? FROM deleted_messages d " +
+          "JOIN (SELECT message_id, MAX(seq) AS latest_seq FROM deletion_events GROUP BY message_id) latest " +
+          "ON latest.message_id = d.id " +
+          "JOIN deletion_events event ON event.message_id = latest.message_id AND event.seq = latest.latest_seq " +
+          "WHERE latest.latest_seq <= ? AND event.action = 'deleted'",
+      ).run(deviceId, through);
       return true;
     });
   }

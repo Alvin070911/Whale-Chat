@@ -1770,8 +1770,15 @@ export class HostService extends EventEmitter {
 
   private async onFrame(socket: WebSocket, frame: WireFrame): Promise<void> {
     const connection = this.connections.get(socket);
+    const deletionSyncPending = Boolean(
+      connection && (
+        connection.fullSyncRequired ||
+        (connection.deletionSyncRequired &&
+          (!connection.deletionSnapshotAcked || connection.deletionSnapshotId !== null))
+      ),
+    );
     if (
-      connection?.deletionSyncRequired &&
+      deletionSyncPending &&
       frame.type !== "deletion.snapshot.ack" &&
       frame.type !== "deletions.ack" &&
       frame.type !== "ack" &&
@@ -1811,9 +1818,11 @@ export class HostService extends EventEmitter {
           this.sendToSocket(socket, { type: "error", code: "message_delete_denied", message: "只能删除当前设备发送的消息" });
           return;
         }
-        // A repeated delete is idempotent only when a durable tombstone already exists.
+        // A repeated delete is already fully represented by the durable tombstone.
+        // Do not reopen the snapshot barrier or create a second delivery cycle.
+        if (!target && this.store.hasDeletion(messageId)) return;
         // Unknown IDs must not let one paired device create deletion tombstones for another.
-        if (!target && !this.store.hasDeletion(messageId)) {
+        if (!target) {
           this.sendToSocket(socket, { type: "error", code: "message_delete_not_found", message: "消息不存在或不属于当前设备" });
           return;
         }

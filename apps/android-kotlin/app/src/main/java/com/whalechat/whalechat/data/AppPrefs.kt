@@ -74,9 +74,13 @@ class AppPrefs(context: Context) {
         check(prefs.edit().remove("identity").remove("identity.enc").commit()) {
             "无法清除失效的本机身份密钥"
         }
-        synchronized(KEY_LOCK) {
-            val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
-            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+        // Robolectric tests inject a software key and must not access the platform
+        // AndroidKeyStore provider. Production always removes the invalidated alias.
+        if (injectedTestKey == null) {
+            synchronized(KEY_LOCK) {
+                val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+                if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+            }
         }
     }
 

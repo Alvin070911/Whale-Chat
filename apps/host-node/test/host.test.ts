@@ -748,6 +748,9 @@ describe("host-node 与手机端协议互通", () => {
 
   it("sync.res 只返回给发起同步请求的设备，welcome 也不串发给已连接设备", async () => {
     const first = await pairNew("设备一");
+    // Discard the sync response from this client's own initial full sync; only
+    // responses emitted by the subsequent request are relevant to isolation.
+    first.take("sync.res");
     const firstWelcomeCount = first.take("welcome").length;
     const second = await pairNew("设备二");
     expect(first.take("welcome")).toHaveLength(firstWelcomeCount);
