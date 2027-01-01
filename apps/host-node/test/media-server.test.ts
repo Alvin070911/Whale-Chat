@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpsRequest } from "node:https";
+import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { MessageStore } from "../src/store.js";
@@ -22,6 +24,8 @@ import {
   isValidMediaId,
   matchesMediaToken,
   sanitizeMediaName,
+  readBody,
+  RequestBodyTooLargeError,
 } from "../src/media-server.js";
 
 describe("media id validation", () => {
@@ -68,6 +72,60 @@ describe("media bearer authorization", () => {
   });
 });
 
+
+
+describe("media request resource limits", () => {
+  it("rejects an oversized declared Content-Length before buffering any body", async () => {
+    const request = { headers: { "content-length": "11" } } as IncomingMessage;
+    await expect(readBody(request, 10)).rejects.toBeInstanceOf(RequestBodyTooLargeError);
+  });
+
+  it("serializes large uploads and returns a retryable response while one upload is active", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "whale-media-upload-limit-"));
+    temporaryDirectories.push(root);
+    const mediaDir = path.join(root, "media");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(mediaDir, { recursive: true });
+    const tls = await loadOrCreateHostTlsIdentity(root);
+    const store = { saveMedia: vi.fn(), getMedia: vi.fn() } as unknown as MessageStore;
+    const server = new MediaHttpServer({
+      tls,
+      store,
+      mediaDir,
+      authorize: (request) => request.headers.authorization === "Bearer device-token",
+    });
+    runningMediaServers.push(server);
+    await server.start(0);
+    const base = `https://127.0.0.1:${server.port}`;
+
+    const firstUpload = new Promise<number>((resolve, reject) => {
+      const request = httpsRequest(base + "/upload", {
+        method: "POST",
+        headers: { Authorization: "Bearer device-token" },
+        rejectUnauthorized: false,
+        servername: "whalechat.local",
+      }, (response) => {
+        response.resume();
+        response.once("end", () => resolve(response.statusCode ?? 500));
+      });
+      request.once("error", reject);
+      request.write(Buffer.from("first-"));
+      setTimeout(() => request.end(Buffer.from("upload")), 40);
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const busy = await fetchTls(
+      base + "/upload",
+      { method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("second") },
+      tls.fingerprint,
+    );
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get("retry-after")).toBe("2");
+    expect(await busy.json()).toEqual({ error: "upload_busy" });
+    await expect(firstUpload).resolves.toBe(200);
+    expect(store.saveMedia).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("media HTTPS transport and authorization", () => {
   it("serves media only over the shared pinned TLS identity and requires a device token", async () => {
