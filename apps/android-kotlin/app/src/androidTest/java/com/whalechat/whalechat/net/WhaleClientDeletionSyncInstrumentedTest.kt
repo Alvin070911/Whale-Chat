@@ -126,7 +126,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
 
         val store = MessageStore(context)
         store.upsert(message("must-be-deleted", 1L))
-        val client = WhaleClient(context, prefs, store)
+        var clientToDispose: WhaleClient? = null
 
         try {
             server.enqueue(
@@ -163,6 +163,14 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 ),
             )
             startPinnedTlsServer(server, prefs)
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
             prefs.deviceId = "instrumented-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -180,7 +188,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             assertFalse(store.recent(20).any { it.id == "must-be-deleted" })
             assertTrue(types.indexOf("deletion.snapshot.ack") in 0 until types.indexOf("calendar"))
         } finally {
-            client.dispose()
+            clientToDispose?.dispose()
             serverSocket.get()?.close(1000, "test-complete")
             store.close()
             runCatching { server.shutdown() }
@@ -207,7 +215,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 WHEN OLD.id = 'must-remain-until-commit'
                 BEGIN SELECT RAISE(ABORT, 'simulated storage write failure'); END""".trimIndent(),
         )
-        val client = WhaleClient(context, prefs, store)
+        var clientToDispose: WhaleClient? = null
 
         try {
             server.enqueue(
@@ -262,7 +270,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             assertEquals(0L, store.deletionCheckpoint().sequence)
         } finally {
             client.disconnect()
-            client.dispose()
+            clientToDispose?.dispose()
             store.close()
             runCatching { server.shutdown() }
             prefs.clearPairing()
@@ -282,7 +290,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val prefs = AppPrefs(context)
         prefs.clearPairing()
         val store = MessageStore(context)
-        val client = WhaleClient(context, prefs, store)
+        var clientToDispose: WhaleClient? = null
 
         try {
             repeat(2) {
@@ -320,7 +328,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             while (server.requestCount < 2 && System.nanoTime() < deadline) Thread.sleep(50)
             assertEquals("explicit reconnect after disconnect should create one fresh socket", 2, server.requestCount)
         } finally {
-            client.dispose()
+            clientToDispose?.dispose()
             store.close()
             runCatching { server.shutdown() }
             prefs.clearPairing()
@@ -337,7 +345,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val prefs = AppPrefs(context)
         prefs.clearPairing()
         val store = MessageStore(context)
-        val client = WhaleClient(context, prefs, store)
+        var clientToDispose: WhaleClient? = null
 
         try {
             server.enqueue(
@@ -362,7 +370,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
             // Let the close callback schedule its normal 2-second retry, then dispose.
             Thread.sleep(300)
-            client.dispose()
+            clientToDispose?.dispose()
             Thread.sleep(2_500)
             assertEquals("disposed client must not open another WebSocket", 1, server.requestCount)
         } finally {
