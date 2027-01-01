@@ -474,6 +474,42 @@ class WhaleClientDeletionSyncInstrumentedTest {
 
 
     @Test
+    fun stickerMediaDownloadUsesTheSameQrPinnedHttpClient() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val payload = "signed-sticker-media".toByteArray(Charsets.UTF_8)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        var client: WhaleClient? = null
+
+        try {
+            server.enqueue(MockResponse().setBody(okio.Buffer().write(payload)))
+            startPinnedTlsServer(server, prefs)
+            // The Host exposes its media service one port after the WSS listener.
+            prefs.port = server.port - 1
+            prefs.deviceId = "sticker-download-device"
+            prefs.saveMaster(ByteArray(64) { (it + 7).toByte() })
+            client = WhaleClient(context, prefs, store)
+
+            val downloaded = client.downloadMediaBytes("sticker_media-1")
+            assertArrayEquals(payload, downloaded)
+            val request = server.takeRequest(10, TimeUnit.SECONDS)
+            assertEquals("/media/sticker_media-1", request?.path)
+            assertTrue(
+                "sticker media download must carry the scoped media Bearer token",
+                request?.getHeader("Authorization")?.startsWith("Bearer ") == true,
+            )
+        } finally {
+            client?.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
     fun coilLoadsPinnedHostMediaThroughTheSharedImageLoader() {
         context.deleteDatabase("whalechat.db")
         val server = MockWebServer()
