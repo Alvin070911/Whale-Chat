@@ -88,10 +88,17 @@ jobs:
               if ($ownerSid -ne $allowedSids[0]) {
                 throw "Host data tree entry is not owned by the current user: $target"
               }
-              if (-not $acl.AreAccessRulesProtected) {
-                throw "ACL inheritance is still enabled for $target"
-              }
               $entries = @($acl.Access)
+              if (-not $acl.AreAccessRulesProtected) {
+                $explicitEntries = @($entries | Where-Object { -not $_.IsInherited })
+                if ($explicitEntries.Count -gt 0) {
+                  throw "Untrusted explicit ACL entries remain on inherited file $target"
+                }
+                $parentAcl = Get-Acl -LiteralPath (Split-Path -Parent $target)
+                if (-not $parentAcl.AreAccessRulesProtected) {
+                  throw "Inherited file ACL does not originate from a protected parent: $target"
+                }
+              }
               if ($entries.Count -ne 3) {
                 throw "Expected exactly three trusted principals on $target; found $($entries.Count)"
               }
