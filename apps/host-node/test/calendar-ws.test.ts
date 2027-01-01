@@ -142,7 +142,7 @@ class TestClient {
       this.send({ type: "sync.req", after: 0, limit: 500 });
       const sync = await this.waitFor("sync.res");
       if (sync.type !== "sync.res") throw new Error("initial history sync missing");
-      this.send({ type: "sync.complete", generation: snapshot.generation, cursor: sync.cursor });
+      this.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
       const ack = await this.waitFor("sync.complete.ack");
       if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
     }

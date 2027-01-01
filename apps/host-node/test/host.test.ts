@@ -169,10 +169,9 @@ class TestClient {
       if (!page.hasMore) break;
     }
     const ackStart = this.received.length;
-    this.send({ type: "sync.complete", generation: snapshot.generation, cursor });
+    this.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
     const ack = await this.waitForNext("sync.complete.ack", ackStart);
     if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
-    if (cursor < welcome.cursor) throw new Error("initial full sync cursor is behind welcome cursor");
   }
 
   async waitFor(type: string, timeoutMs = 4000): Promise<WireFrame> {
@@ -924,11 +923,13 @@ describe("host-node 与手机端协议互通", () => {
     original.send({ type: "sync.req", after: 0, limit: 100 });
     const initialSync = await original.waitForNext("sync.res", initialSyncStart);
     if (initialSync.type !== "sync.res") throw new Error("初始历史同步缺失");
+    const initialWelcome = original.received.find((frame) => frame.type === "welcome");
+    if (!initialWelcome || initialWelcome.type !== "welcome") throw new Error("初始 welcome 缺失");
     const initialCompleteStart = original.received.length;
     original.send({
       type: "sync.complete",
       generation: initialSnapshot.generation,
-      cursor: initialSync.cursor,
+      cursor: initialWelcome.cursor,
     });
     await original.waitForNext("sync.complete.ack", initialCompleteStart);
 

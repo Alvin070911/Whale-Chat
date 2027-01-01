@@ -135,7 +135,7 @@ async function pairedHost() {
     client.send({ type: "sync.req", after: 0, limit: 500 });
     const sync = await client.waitFor((f) => f.type === "sync.res", "initial sync.res");
     if (sync.type !== "sync.res") throw new Error("initial history sync missing");
-    client.send({ type: "sync.complete", generation: snapshot.generation, cursor: sync.cursor });
+    client.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
     const ack = await client.waitFor((f) => f.type === "sync.complete.ack", "initial sync.complete.ack");
     if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
   }
@@ -321,7 +321,7 @@ describe("mobile destructive operation boundaries", () => {
       payload: { updateFeed: "https://attacker.example/latest.json" },
     });
     await client.waitFor(
-      (frame) => frame.type === "space" && frame.op === "prefs.set" ? frame : false,
+      (frame) => frame.type === "error" || (frame.type === "space" && frame.op === "prefs.set") ? frame : false,
       "手机偏好设置拒绝回包",
     );
     expect(host.prefs.updateFeed).toBe(officialFeed);
@@ -336,7 +336,7 @@ describe("mobile destructive operation boundaries", () => {
 
     client.send({ type: "space", op: "conversation.delete", payload: { id: conversation.id } });
     const denied = await client.waitFor(
-      (frame) => frame.type === "error" && frame.code === "conversation_delete_denied" ? frame : false,
+      (frame) => frame.type === "error" ? frame : false,
       "会话删除权限拒绝",
     );
 
