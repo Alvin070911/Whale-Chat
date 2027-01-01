@@ -265,7 +265,6 @@ class WhaleClientDeletionSyncInstrumentedTest {
             assertEquals("must-remain-until-commit", store.recent(10).single().id)
             assertEquals(0L, store.deletionCheckpoint().sequence)
         } finally {
-            client.disconnect()
             clientToDispose?.dispose()
             store.close()
             runCatching { server.shutdown() }
@@ -374,7 +373,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             Thread.sleep(2_500)
             assertEquals("disposed client must not open another WebSocket", 1, server.requestCount)
         } finally {
-            client.dispose()
+            clientToDispose?.dispose()
             store.close()
             runCatching { server.shutdown() }
             prefs.clearPairing()
@@ -408,11 +407,13 @@ class WhaleClientDeletionSyncInstrumentedTest {
                     .setBody(Buffer().write(png)),
             )
 
-            val result = Coil.imageLoader(context).execute(
-                ImageRequest.Builder(context)
-                    .data(server.url("/private-media").toString())
-                    .build(),
-            )
+            val result = kotlinx.coroutines.runBlocking {
+                Coil.imageLoader(context).execute(
+                    ImageRequest.Builder(context)
+                        .data(server.url("/private-media").toString())
+                        .build(),
+                )
+            }
 
             assertTrue("Coil must use the QR-pinned HTTP client", result is SuccessResult)
             assertEquals("/private-media", server.takeRequest(10, TimeUnit.SECONDS)?.path)
