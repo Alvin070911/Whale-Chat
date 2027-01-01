@@ -180,6 +180,18 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
 
+    private var secretMigrationReady = true
+
+    init {
+        try {
+            prefs.migrateLegacySecrets()
+        } catch (error: Exception) {
+            secretMigrationReady = false
+            _error.value = "本机密钥迁移失败，已停止连接以保护配对身份：" + (error.message ?: "存储错误")
+            _status.value = ClientStatus.Error
+        }
+    }
+
     private val _hostTyping = MutableStateFlow(false)
     val hostTyping: StateFlow<Boolean> = _hostTyping
 
@@ -970,6 +982,22 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun pair(payload: PairingPayload) {
         if (disposed.get()) return
+        // A prior unpair or host-key mismatch must not leave the next socket disabled.
+        closing = false
+        retry = 0
+        reconnectJob?.cancel()
+        reconnectJob = null
+        socket?.cancel()
+        socket = null
+        try {
+            // Resolve any lost Keystore alias before storing the new QR's host identity and pin.
+            prefs.privateKey()
+            secretMigrationReady = true
+        } catch (error: Exception) {
+            _error.value = "无法恢复本机配对密钥：" + (error.message ?: "密钥存储错误")
+            _status.value = ClientStatus.Error
+            return
+        }
         if (!HostCertificatePinning.isValidFingerprint(payload.tlsCertSha256Fingerprint)) {
             _error.value = "配对二维码中的 TLS 证书指纹无效，请重新扫描"
             _status.value = ClientStatus.Error
@@ -1008,7 +1036,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     // ---------------- 连接 ----------------
 
     fun connect() {
-        if (disposed.get() || !prefs.paired) return
+        if (disposed.get() || !secretMigrationReady || !prefs.paired) return
         if (_status.value == ClientStatus.Pairing) return
         if (_status.value == ClientStatus.Connecting || _status.value == ClientStatus.Connected) return
         pendingPairToken = null
@@ -1780,6 +1808,25 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     fun mediaUrl(mediaId: String): String = mediaBaseUrl() + "/media/" + mediaId
+
+    /** Download media via the same QR-pinned OkHttp client used by other app media paths. */
+    fun downloadMediaBytes(mediaId: String): ByteArray? {
+        if (!mediaId.matches(Regex("^[A-Za-z0-9_-]{1,128}$"))) return null
+        val token = authHeader() ?: return null
+        val request = Request.Builder()
+            .url(mediaUrl(mediaId))
+            .header("Authorization", token)
+            .get()
+            .build()
+        return runCatching {
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body ?: return@use null
+                if (body.contentLength() > 15L * 1024L * 1024L) return@use null
+                body.bytes()
+            }
+        }.getOrNull()
+    }
 
     suspend fun upload(bytes: ByteArray, name: String, mime: String): String = withContext(Dispatchers.IO) {
         val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")

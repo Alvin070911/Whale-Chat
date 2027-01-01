@@ -68,7 +68,12 @@ class AppPrefs(context: Context) {
     }
 
     private fun invalidateStoredKeyMaterial() {
+        // A lost wrapping key makes both encrypted identities and paired secrets unrecoverable.
+        // Remove every stale representation before creating a new identity.
         clearPairingMaterial()
+        check(prefs.edit().remove("identity").remove("identity.enc").commit()) {
+            "无法清除失效的本机身份密钥"
+        }
         synchronized(KEY_LOCK) {
             val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
@@ -280,6 +285,23 @@ class AppPrefs(context: Context) {
         }
 
     val mediaPort: Int get() = port + 1
+
+    /**
+     * Validate and migrate persisted keys at client startup, before a new QR writes fresh
+     * host credentials. This closes the legacy plaintext identity migration window.
+     */
+    fun migrateLegacySecrets() {
+        val identity = readSecret("identity")
+        if (identity != null && Crypto.decodePrivateKeyOrNull(identity) == null) {
+            clearPairingMaterial()
+            writeSecret("identity", null)
+        }
+        val storedMaster = readSecret("masterKey")
+        if (storedMaster != null) {
+            val decoded = runCatching { Base64.decode(storedMaster) }.getOrNull()
+            if (decoded == null || decoded.size != 64) clearPairingMaterial()
+        }
+    }
 
     /** 本机长期私钥，第一次用就生成。 */
     fun privateKey(): ByteArray {
