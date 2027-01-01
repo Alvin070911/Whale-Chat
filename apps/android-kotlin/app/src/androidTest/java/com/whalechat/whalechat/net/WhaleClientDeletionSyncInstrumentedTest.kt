@@ -56,7 +56,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         val fingerprint = MessageDigest.getInstance("SHA-256")
             .digest(certificate.certificate.encoded)
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
-        prefs.host = server.hostName
+        prefs.host = "127.0.0.1"
         prefs.port = server.port
         prefs.tlsCertSha256Fingerprint = fingerprint
     }
@@ -170,7 +170,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.saveMaster(master)
 
             client.connect()
-            assertTrue("client hello was not received; clientError=${client.error.value}; status=${client.status.value}", helloSeen.await(20, TimeUnit.SECONDS))
+            assertTrue("client hello was not received; clientError=${client.error.value}; status=${client.status.value}; requests=${server.requestCount}", helloSeen.await(20, TimeUnit.SECONDS))
             assertTrue(
                 "client must ACK only after applying all snapshot pages; error=" + client.error.value,
                 ack.await(20, TimeUnit.SECONDS),
@@ -251,7 +251,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.saveMaster(master)
 
             client.connect()
-            assertTrue("client hello was not received; clientError=${client.error.value}; status=${client.status.value}", hello.await(20, TimeUnit.SECONDS))
+            assertTrue("client hello was not received; clientError=${client.error.value}; status=${client.status.value}; requests=${server.requestCount}", hello.await(20, TimeUnit.SECONDS))
             val errorDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             while (!client.error.value.orEmpty().contains("本地数据库写入失败") && System.nanoTime() < errorDeadline) {
                 Thread.sleep(25)
@@ -314,7 +314,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             client.connect()
             client.connect()
             assertFalse("pull refresh must not open another socket while connecting", client.pullRefresh())
-            assertTrue("first WebSocket hello was not received; clientError=${client.error.value}; status=${client.status.value}", helloCount.await(20, TimeUnit.SECONDS))
+            assertTrue("first WebSocket hello was not received; clientError=${client.error.value}; status=${client.status.value}; requests=${server.requestCount}", helloCount.await(20, TimeUnit.SECONDS))
             Thread.sleep(300)
             client.disconnect()
             Thread.sleep(2_500)
@@ -413,12 +413,12 @@ class WhaleClientDeletionSyncInstrumentedTest {
             val result = kotlinx.coroutines.runBlocking {
                 Coil.imageLoader(context).execute(
                     ImageRequest.Builder(context)
-                        .data(server.url("/private-media").toString())
+                        .data(server.url("/private-media").newBuilder().scheme("https").host(prefs.host).build().toString())
                         .build(),
                 )
             }
 
-            assertTrue("Coil must use the QR-pinned HTTP client", result is SuccessResult)
+            assertTrue("Coil must use the QR-pinned HTTPS client; result=$result; requests=${server.requestCount}", result is SuccessResult)
             assertEquals("/private-media", server.takeRequest(10, TimeUnit.SECONDS)?.path)
         } finally {
             client?.dispose()
