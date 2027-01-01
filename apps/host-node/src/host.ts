@@ -1256,7 +1256,7 @@ export class HostService extends EventEmitter {
         this.deepseekKeyBaseUrl = configuredBase;
         return;
       }
-      const [expectedHash = "", boundBase = ""] = readFileSync(bindingPath, "utf8").trimEnd().split("\\n");
+      const [expectedHash = "", boundBase = ""] = readFileSync(bindingPath, "utf8").trimEnd().split("\n");
       const actualHash = createHash("sha256").update(this.deepseekApiKey, "utf8").digest("hex");
       const validHash = /^[a-f0-9]{64}$/.test(expectedHash) &&
         timingSafeEqual(Buffer.from(expectedHash, "hex"), Buffer.from(actualHash, "hex"));
@@ -1295,6 +1295,9 @@ export class HostService extends EventEmitter {
     const key = raw.trim();
     const bindingPath = this.deepseekKeyBindingPath();
     if (!key) {
+      // Revoke in-memory use immediately, even if removing a file fails.
+      this.deepseekApiKey = "";
+      this.deepseekKeyBaseUrl = "";
       try {
         for (const file of [this.paths.deepseekKeyPath, bindingPath]) {
           if (existsSync(file)) unlinkSync(file);
