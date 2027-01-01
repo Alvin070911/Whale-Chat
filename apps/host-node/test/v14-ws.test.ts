@@ -364,7 +364,9 @@ describe("host restore cursor identity", () => {
       deviceId: paired.deviceId,
       deviceName: "测试手机",
       platform: "android",
-      appVersion: "1.5.0",
+      // This is a deliberately falsified version: capability must come from the
+      // authenticated new handshake, not peer-controlled metadata.
+      appVersion: "0.3.0",
       since: anchor.seq,
       lastMessageId: "message-from-the-pre-restore-backup",
       deletionGeneration: welcome.deletionGeneration,

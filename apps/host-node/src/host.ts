@@ -1827,8 +1827,7 @@ export class HostService extends EventEmitter {
       }
       case "deletion.snapshot.ack": {
         const entry = this.connections.get(socket);
-        if (!entry || !this.supportsDeletionBarrier(entry.appVersion) ||
-            entry.deletionSnapshotId !== frame.snapshotId) return;
+        if (!entry || entry.deletionSnapshotId !== frame.snapshotId) return;
         const accepted = this.store.acknowledgeDeletionCursor(
           entry.peer.deviceId,
           frame.generation,
@@ -2128,7 +2127,6 @@ export class HostService extends EventEmitter {
   private rotateDeletionGenerationForRecovery(): void {
     this.store.rotateDeletionGenerationForRestore();
     for (const [socket, connection] of this.connections) {
-      if (!this.supportsDeletionBarrier(connection.appVersion)) continue;
       connection.deletionSyncRequired = true;
       connection.deletionSnapshotAcked = false;
       connection.fullSyncRequired = true;
@@ -2202,7 +2200,10 @@ export class HostService extends EventEmitter {
     const wrapped = wrapSessionSecret(check.secret, sessionKey, clientNonce);
     const channel = SecureChannel.forHost(sessionKey);
     const appVersion = hello.appVersion ?? "";
-    const usesDeletionBarrier = this.supportsDeletionBarrier(appVersion);
+    // Every accepted v1.5 handshake proves possession of the paired secret and includes
+    // the nonce/proof fields required by the deletion snapshot protocol. Never downgrade
+    // this security capability based on the peer-controlled appVersion string.
+    const usesDeletionBarrier = true;
     let ledger = this.store.deletionLedgerState();
     let validation = usesDeletionBarrier
       ? this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0)
@@ -2290,7 +2291,7 @@ export class HostService extends EventEmitter {
   /** Send a generation-bound, paged snapshot; no per-ID compaction is enabled. */
   private pushDeletionSnapshot(socket: WebSocket): void {
     const entry = this.connections.get(socket);
-    if (!entry || !this.supportsDeletionBarrier(entry.appVersion)) return;
+    if (!entry) return;
     const state = this.store.deletionLedgerState();
     const ids = this.store.allDeletedMessageIds();
     const pages = Math.max(1, Math.ceil(ids.length / 500));
@@ -2356,7 +2357,7 @@ export class HostService extends EventEmitter {
     this.sessionSecret = check.secret;
     this.channel = channel;
     const appVersion = request.appVersion ?? "";
-    const usesDeletionBarrier = this.supportsDeletionBarrier(appVersion);
+    const usesDeletionBarrier = true;
     this.connections.set(socket, {
       peer: nextPeer,
       channel,
@@ -2733,7 +2734,6 @@ export class HostService extends EventEmitter {
       // Require a fresh deletion snapshot first; it carries the restoration fence
       // and prevents a peer with a stale checkpoint from sending through the gap.
       for (const [socket, connection] of this.connections) {
-        if (!this.supportsDeletionBarrier(connection.appVersion)) continue;
         connection.deletionSyncRequired = true;
         this.pushDeletionSnapshot(socket);
       }
@@ -2756,31 +2756,12 @@ export class HostService extends EventEmitter {
     // 就算本机已经没有这条（比如手机上还留着上次的副本），也要把 delete 帧发过去，
     // 不然手机端会一直挂着一条主机早就删掉的消息。
     for (const [socket, entry] of this.connections) {
-      if (this.supportsDeleteFrame(entry.appVersion)) {
-        this.sendToSocket(socket, { type: "delete", messageId: id, chatId: target?.chatId ?? "" });
-      }
-      if (this.supportsDeletionBarrier(entry.appVersion)) {
-        entry.deletionSyncRequired = true;
-        this.pushDeletionSnapshot(socket);
-      }
+      this.sendToSocket(socket, { type: "delete", messageId: id, chatId: target?.chatId ?? "" });
+      entry.deletionSyncRequired = true;
+      this.pushDeletionSnapshot(socket);
     }
     // 删完最后一条，会话列表里的预览也要跟着回退
     void this.pushConversations();
-  }
-
-  /** 0.4.0 起客户端支持 generation + sequence fence 的全量删除同步屏障。 */
-  private supportsDeletionBarrier(appVersion: string): boolean {
-    const parts = appVersion.trim().split(".").map((part) => Number.parseInt(part, 10) || 0);
-    const [major = 0, minor = 0] = parts;
-    return major > 0 || minor >= 4;
-  }
-
-  /** 0.3.0 起的客户端才处理 delete 帧，老 Flutter 端发了会报协议错。 */
-  private supportsDeleteFrame(appVersion: string): boolean {
-    const version = appVersion.trim();
-    if (!version) return false;
-    const [major = 0, minor = 0] = version.split(".").map((part) => Number.parseInt(part, 10) || 0);
-    return major > 0 || minor >= 3;
   }
 
   // ---------------- 对话翻译（#5） ----------------
