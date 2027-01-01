@@ -170,7 +170,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.saveMaster(master)
 
             client.connect()
-            assertTrue("client hello was not received", helloSeen.await(20, TimeUnit.SECONDS))
+            assertTrue("client hello was not received; clientError=${client.error.value}; status=${client.status.value}", helloSeen.await(20, TimeUnit.SECONDS))
             assertTrue(
                 "client must ACK only after applying all snapshot pages; error=" + client.error.value,
                 ack.await(20, TimeUnit.SECONDS),
@@ -251,7 +251,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             prefs.saveMaster(master)
 
             client.connect()
-            assertTrue("client hello was not received", hello.await(20, TimeUnit.SECONDS))
+            assertTrue("client hello was not received; clientError=${client.error.value}; status=${client.status.value}", hello.await(20, TimeUnit.SECONDS))
             val errorDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             while (!client.error.value.orEmpty().contains("本地数据库写入失败") && System.nanoTime() < errorDeadline) {
                 Thread.sleep(25)
@@ -314,7 +314,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             client.connect()
             client.connect()
             assertFalse("pull refresh must not open another socket while connecting", client.pullRefresh())
-            assertTrue("first WebSocket hello was not received", helloCount.await(20, TimeUnit.SECONDS))
+            assertTrue("first WebSocket hello was not received; clientError=${client.error.value}; status=${client.status.value}", helloCount.await(20, TimeUnit.SECONDS))
             Thread.sleep(300)
             client.disconnect()
             Thread.sleep(2_500)
@@ -393,6 +393,9 @@ class WhaleClientDeletionSyncInstrumentedTest {
 
         try {
             startPinnedTlsServer(server, prefs)
+            // Media is served on the paired media port (WebSocket port + 1).
+            // Bind the mock server to that exact port for this HTTP media request.
+            prefs.port = server.port - 1
             client = WhaleClient(context, prefs, store)
 
             val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
