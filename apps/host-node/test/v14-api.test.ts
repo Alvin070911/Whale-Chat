@@ -204,6 +204,7 @@ describe("local log redaction", () => {
       "x-whale-token: local-api-token-secret",
       'apiKey: "sk-deepseek-secret-material-12345"',
       "https://host.example/events?token=query-secret-value&view=compact",
+      "opaque-key sk-orphaned-secret-material-12345",
       "first line\nforged log entry",
     ].join(" "));
 
@@ -212,11 +213,12 @@ describe("local log redaction", () => {
     expect(last).toContain("[REDACTED]");
     expect(last).toContain("[REDACTED_API_KEY]");
     expect(last).toContain("view=compact");
+    expect(last).toContain("first line forged log entry");
     expect(last).not.toContain("bearer-secret-material-12345");
     expect(last).not.toContain("local-api-token-secret");
     expect(last).not.toContain("sk-deepseek-secret-material-12345");
     expect(last).not.toContain("query-secret-value");
-    expect(lines.slice(-1)).toHaveLength(1);
+    expect(lines).toHaveLength(lines.filter((line) => line !== "").length);
   });
 });
 
