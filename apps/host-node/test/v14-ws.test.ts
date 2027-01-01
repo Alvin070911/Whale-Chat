@@ -10,6 +10,7 @@ import {
 } from "@whale/protocol";
 import { HostService } from "../src/host.js";
 import { resolvePaths } from "../src/paths.js";
+import { fetchTls } from "./tls-test-utils.js";
 
 process.env.WHALE_NO_BRIDGE = "1";
 process.env.WHALE_WS_PORT = "0";
@@ -26,7 +27,7 @@ class TestClient {
   private pendingClientNonce: Buffer | null = null;
   private constructor(private readonly socket: WebSocket) {}
   static async connect(port: number): Promise<TestClient> {
-    const socket = new WebSocket("ws://127.0.0.1:" + port);
+    const socket = new WebSocket("wss://127.0.0.1:" + port, { rejectUnauthorized: false, servername: "whalechat.local" });
     await new Promise<void>((resolve, reject) => { socket.once("open", () => resolve()); socket.once("error", reject); });
     const client = new TestClient(socket);
     socket.on("message", (data: Buffer) => {
@@ -194,17 +195,17 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
     const { host, client } = await pairedHost();
     expect(client.master).toBeTruthy();
     const token = b64(deriveMediaToken(client.master!));
-    const media = "http://127.0.0.1:" + host.mediaPort;
+    const media = "https://127.0.0.1:" + host.mediaPort;
     const auth = { authorization: "Bearer " + token };
-    const unauth = await fetch(media + "/persona/quiz");
+    const unauth = await fetchTls(media + "/persona/quiz");
     expect(unauth.status).toBe(401);
-    const metaRes = await fetch(media + "/persona/quiz", { headers: auth });
+    const metaRes = await fetchTls(media + "/persona/quiz", { headers: auth });
     expect(metaRes.status).toBe(200);
     const meta = (await metaRes.json()) as any;
     expect(meta.modes.map((m: any) => m.count)).toEqual([6, 12]);
     const answers: Record<string, { selected: string[] }> = {};
     for (const q of meta.questions) if (q.mode === "both") answers[q.id] = { selected: [q.options[0].id] };
-    const gen = await fetch(media + "/persona/quiz", {
+    const gen = await fetchTls(media + "/persona/quiz", {
       method: "POST",
       headers: { ...auth, "content-type": "application/json" },
       body: JSON.stringify({ mode: "simple", name: "小满", answers }),
@@ -212,7 +213,7 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
     expect(gen.status).toBe(200);
     const made = (await gen.json()) as any;
     expect(made.markdown).toContain("小满");
-    const tpl = await fetch(media + "/persona/template", { headers: auth });
+    const tpl = await fetchTls(media + "/persona/template", { headers: auth });
     expect(tpl.status).toBe(200);
     expect(await tpl.text()).toContain("# 人格卡");
     const conv = await host.createConversation("日语朋友", "", { language: "ja", autoTranslate: false });
@@ -220,7 +221,7 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
     const events: Array<{ type: string; data?: any }> = [];
     host.on("event", (event: { type: string; data?: any }) => events.push(event));
     const sent = await host.sendText("今天好累", { chatId: conv.id });
-    const asked = await fetch(media + "/translate", {
+    const asked = await fetchTls(media + "/translate", {
       method: "POST",
       headers: { ...auth, "content-type": "application/json" },
       body: JSON.stringify({ messageId: sent.id }),
@@ -237,12 +238,12 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
       throw new Error("没收到 translate 任务");
     })();
     host.handleTranslationResult({ jobId: job.jobId, ok: true, text: "今日はとても疲れた" });
-    const list = await fetch(media + "/translations?chatId=" + encodeURIComponent(conv.id), { headers: auth });
+    const list = await fetchTls(media + "/translations?chatId=" + encodeURIComponent(conv.id), { headers: auth });
     expect(list.status).toBe(200);
     const data = (await list.json()) as any;
     expect(data.translations).toHaveLength(1);
     expect(data.translations[0]).toMatchObject({ messageId: sent.id, lang: "ja", text: "今日はとても疲れた" });
-    const cached = await fetch(media + "/translate", {
+    const cached = await fetchTls(media + "/translate", {
       method: "POST",
       headers: { ...auth, "content-type": "application/json" },
       body: JSON.stringify({ messageId: sent.id }),

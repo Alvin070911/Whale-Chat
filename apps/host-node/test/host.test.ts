@@ -6,7 +6,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { connect, type Socket } from "node:net";
 import { createServer } from "node:http";
-import { request as httpsRequest } from "node:https";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 
 import {
@@ -28,56 +27,9 @@ import {
 import { HostService } from "../src/host.js";
 import { MessageStore } from "../src/store.js";
 import { resolvePaths } from "../src/paths.js";
+import { fetchTls } from "./tls-test-utils.js";
 
 process.env.WHALE_NO_BRIDGE = "1";
-
-/** TLS test client; an optional expected fingerprint verifies the actual peer leaf certificate. */
-function fetchTls(input: string, init: RequestInit = {}, expectedFingerprint?: string | null): Promise<Response> {
-  const url = new URL(input);
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = {};
-    new Headers(init.headers).forEach((value, name) => { headers[name] = value; });
-    const request = httpsRequest(url, {
-      method: init.method ?? "GET",
-      headers,
-      rejectUnauthorized: false,
-      servername: "whalechat.local",
-    }, (response) => {
-      const peer = (response.socket as TLSSocket).getPeerCertificate();
-      if (expectedFingerprint) {
-        if (!peer.raw || createHash("sha256").update(peer.raw).digest("hex") !== expectedFingerprint.toLowerCase()) {
-          response.destroy(new Error("TLS peer certificate fingerprint mismatch"));
-          reject(new Error("TLS peer certificate fingerprint mismatch"));
-          return;
-        }
-      }
-      const chunks: Buffer[] = [];
-      response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.from(chunk)));
-      response.on("error", reject);
-      response.on("end", () => {
-        const responseHeaders = new Headers();
-        for (const [name, value] of Object.entries(response.headers)) {
-          if (value !== undefined) responseHeaders.set(name, Array.isArray(value) ? value.join(", ") : value);
-        }
-        const status = response.statusCode ?? 500;
-        resolve(new Response([204, 205, 304].includes(status) ? null : Buffer.concat(chunks), {
-          status,
-          headers: responseHeaders,
-        }));
-      });
-    });
-    request.on("error", reject);
-    if (init.signal) {
-      const abort = () => request.destroy(new Error("request aborted"));
-      if (init.signal.aborted) abort();
-      else init.signal.addEventListener("abort", abort, { once: true });
-    }
-    const body = init.body;
-    if (typeof body === "string" || Buffer.isBuffer(body) || body instanceof Uint8Array) request.end(body);
-    else request.end();
-  });
-}
-
 
 /** 模拟手机端的最小客户端（和 Flutter APK 走同一套字节协议）。 */
 class TestClient {
@@ -1267,21 +1219,21 @@ describe("host-node 与手机端协议互通", () => {
     expect(uploaded.status).toBe(200);
     const record = (await uploaded.json()) as { id: string };
     const mediaUrl = "https://127.0.0.1:" + host.mediaPort + "/media/" + record.id;
-    const before = await fetch(mediaUrl, {
+    const before = await fetchTls(mediaUrl, {
       headers: { authorization: "Bearer " + token },
     });
     expect(before.status).toBe(200);
     // Video playback uses query credentials when the platform cannot attach headers.
-    const beforeQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token));
+    const beforeQuery = await fetchTls(mediaUrl + "?token=" + encodeURIComponent(token));
     expect(beforeQuery.status).toBe(200);
 
     // Reject duplicate token keys and unrelated query parameters to avoid
     // ambiguous parsing and accidental credential forwarding.
-    const duplicateQuery = await fetch(
+    const duplicateQuery = await fetchTls(
       mediaUrl + "?token=" + encodeURIComponent(token) + "&token=" + encodeURIComponent(token),
     );
     expect(duplicateQuery.status).toBe(401);
-    const mixedQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token) + "&download=1");
+    const mixedQuery = await fetchTls(mediaUrl + "?token=" + encodeURIComponent(token) + "&download=1");
     expect(mixedQuery.status).toBe(401);
 
     // Query credentials are permitted only for GET /media/:sha256 (video playback).
@@ -1302,12 +1254,12 @@ describe("host-node 与手机端协议互通", () => {
     expect(queryStickerList.status).toBe(401);
 
     await host.unpair(client.deviceId!);
-    const after = await fetch(mediaUrl, {
+    const after = await fetchTls(mediaUrl, {
       headers: { authorization: "Bearer " + token },
     });
     expect(after.status).toBe(401);
     // Revocation must cover both supported credential transports immediately.
-    const afterQuery = await fetch(mediaUrl + "?token=" + encodeURIComponent(token));
+    const afterQuery = await fetchTls(mediaUrl + "?token=" + encodeURIComponent(token));
     expect(afterQuery.status).toBe(401);
     client.close();
   });
@@ -1814,7 +1766,7 @@ describe("HostService WebSocket lifecycle", () => {
       socket = tlsConnect({ port: host2.mediaPort, host: "127.0.0.1", servername: "whalechat.local", rejectUnauthorized: false });
       const uploadSocket = socket;
       await new Promise<void>((resolve, reject) => {
-        socket.once("connect", resolve);
+        socket.once("secureConnect", resolve);
         socket.once("error", reject);
       });
       uploadSocket.write(

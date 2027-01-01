@@ -53,7 +53,7 @@ class TestClient {
   private constructor(private readonly socket: WebSocket) {}
 
   static async connect(port: number): Promise<TestClient> {
-    const socket = new WebSocket("ws://127.0.0.1:" + port);
+    const socket = new WebSocket("wss://127.0.0.1:" + port, { rejectUnauthorized: false, servername: "whalechat.local" });
     await new Promise<void>((resolve, reject) => {
       socket.once("open", () => resolve());
       socket.once("error", reject);

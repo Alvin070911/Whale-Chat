@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HostService, TranslationError } from "../src/host.js";
 import { resolvePaths } from "../src/paths.js";
+import { fetchTls } from "./tls-test-utils.js";
 import {
   cleanDeepSeekTranslation,
   deepseekKeyHint,
@@ -385,15 +386,15 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     const { fetchImpl, calls } = makeFetch(() => okResponse("OK"));
     const { host } = await bootApi({ deepseekFetch: fetchImpl });
     (host as unknown as { mediaTokens: Set<string> }).mediaTokens.add("test-media-token");
-    const media = "http://127.0.0.1:" + host.mediaPort;
+    const media = "https://127.0.0.1:" + host.mediaPort;
     const auth = { authorization: "Bearer test-media-token", "content-type": "application/json" };
-    const unauth = await fetch(media + "/translate/test", {
+    const unauth = await fetchTls(media + "/translate/test", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     });
     expect(unauth.status).toBe(401);
-    const ok = await fetch(media + "/translate/test", {
+    const ok = await fetchTls(media + "/translate/test", {
       method: "POST",
       headers: auth,
       body: JSON.stringify({ apiKey: KEY, baseUrl: "https://api.deepseek.com", model: "deepseek-chat" }),
@@ -401,7 +402,7 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ ok: true, model: "deepseek-chat" });
     expect(calls[0].init.headers).toMatchObject({ authorization: "Bearer " + KEY });
-    const missing = await fetch(media + "/translate/test", { method: "POST", headers: auth, body: "{}" });
+    const missing = await fetchTls(media + "/translate/test", { method: "POST", headers: auth, body: "{}" });
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as any).error).toContain("DeepSeek API 密钥");
   });
