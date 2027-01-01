@@ -2467,6 +2467,9 @@ export class HostService extends EventEmitter {
 
   private async onIncomingMessage(incoming: WhaleMessage, deviceId?: string): Promise<void> {
     if (incoming.sender !== "mobile") return;
+    // Revocation can happen while link-preview/media enrichment is awaiting I/O.
+    // Never accept a frame from a device that is no longer in the paired-device registry.
+    if (deviceId && !this.store.findPeer(deviceId)) return;
 
     // A mobile client may retransmit when an ACK was lost. Treat message IDs as idempotency keys:
     // replay the canonical stored message and ACK without allocating a new sequence or unread count.
@@ -2480,6 +2483,11 @@ export class HostService extends EventEmitter {
     const senderId = deviceId ?? incoming.senderId ?? "mobile";
     const chatId = incoming.chatId || "chat";
     const payloads = await this.enrichPayloads(incoming.payload);
+
+    // Revalidate after asynchronous enrichment: an administrator may have revoked
+    // this device while the network operation was in flight. The mobile client can
+    // re-pair and retry under a new device identity if it is still authorized.
+    if (deviceId && !this.store.findPeer(deviceId)) return;
 
     // A delete may arrive while link-preview enrichment is awaiting network I/O.
     // Never let that stale in-flight message recreate a row behind its tombstone.
