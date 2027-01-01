@@ -49,8 +49,8 @@ jobs:
       - name: 构建并签名 Windows 应用与安装器
         shell: pwsh
         env:
-          WINDOWS_SIGNING_CERT_BASE64: \${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
-          WINDOWS_SIGNING_CERT_PASSWORD: \${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64) -or
@@ -82,11 +82,6 @@ jobs:
             }
 
             $version = (Get-Content -LiteralPath "apps/desktop-ui/package.json" -Raw | ConvertFrom-Json).version
-            $appExe = Join-Path $PWD "build/WhaleChat-win32-x64/WhaleChat.exe"
-            if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-              throw "Packaged WhaleChat executable was not produced: $appExe"
-            }
-
             # Build the staged app directory first. Sign the application binary before
             # Inno Setup embeds it, so the installed executable retains its signature.
             $env:WHALE_SKIP_ISCC = "1"
@@ -95,6 +90,11 @@ jobs:
               $tail = ($lines | Select-Object -Last 10) -join " ⏎ "
               Write-Host "::error::npm run package 失败 :: $tail"
               throw "package failed"
+            }
+
+            $appExe = Join-Path $PWD "build/WhaleChat-win32-x64/WhaleChat.exe"
+            if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+              throw "Packaged WhaleChat executable was not produced: $appExe"
             }
 
             function Sign-And-Verify([string]$FilePath) {
@@ -161,10 +161,10 @@ jobs:
       - name: 写入并验证 Android 正式签名密钥
         working-directory: apps/android-kotlin
         env:
-          ANDROID_KEYSTORE_BASE64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
@@ -175,7 +175,7 @@ jobs:
           done
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > whalechat-release.jks
           chmod 600 whalechat-release.jks
-          printf 'storeFile=whalechat-release.jks\\nstorePassword=%s\\nkeyAlias=%s\\nkeyPassword=%s\\n' \\
+          printf 'storeFile=whalechat-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \\
             "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" > keystore.properties
           keytool -list -keystore whalechat-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
           echo "Android production signing keystore and alias validated."
@@ -185,8 +185,8 @@ jobs:
       - name: 校验 APK 使用配置的正式证书签名
         working-directory: apps/android-kotlin
         env:
-          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
           ./gradlew :app:signingReport --console=plain --no-daemon
