@@ -35,6 +35,8 @@ while ($pending.Count -gt 0) {
   }
 
   $acl = Get-Acl -LiteralPath $entryPath
+  # The previous owner has implicit permission to rewrite the DACL; transfer ownership too.
+  $acl.SetOwner($currentSid)
   $acl.SetAccessRuleProtection($true, $false)
   foreach ($existingRule in @($acl.Access)) {
     [void]$acl.RemoveAccessRuleSpecific($existingRule)
