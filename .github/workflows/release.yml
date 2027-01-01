@@ -46,19 +46,89 @@ jobs:
           Invoke-Step "ui build" "npm run build:ui"
       - name: 安装 Inno Setup
         run: choco install innosetup --no-progress -y
-      - name: 定位并打包
+      - name: 构建并签名 Windows 应用与安装器
         shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: \${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: \${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
         run: |
-          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if (-not $iscc) { throw "没找到 ISCC.exe" }
-          "ISCC: " + $iscc.FullName
-          $env:WHALE_ISCC = $iscc.FullName
-          $out = & cmd /c "npm run package 2>&1" | Tee-Object -Variable lines
-          if ($LASTEXITCODE -ne 0) {
-            $tail = ($lines | Select-Object -Last 10) -join " ⏎ "
-            Write-Host "::error::npm run package 失败 :: $tail"
-            throw "package failed"
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
+            throw "Windows production signing secrets are required. Refusing to publish an unsigned installer."
+          }
+
+          $certPath = Join-Path $env:RUNNER_TEMP "whalechat-windows-signing.pfx"
+          try {
+            $encoded = $env:WINDOWS_SIGNING_CERT_BASE64 -replace "\s", ""
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($encoded))
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+              $certPath,
+              $env:WINDOWS_SIGNING_CERT_PASSWORD,
+              [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+            )
+            if (-not $cert.HasPrivateKey) {
+              throw "The configured Windows signing certificate has no private key."
+            }
+            Write-Host "Windows signing certificate subject: $($cert.Subject)"
+
+            $sdkBin = Join-Path ([Environment]::GetEnvironmentVariable("ProgramFiles(x86)")) "Windows Kits\10\bin"
+            $signtool = Get-ChildItem -Path $sdkBin -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -eq "x64" } |
+              Sort-Object -Property @{ Expression = { [version]$_.Directory.Parent.Name } } -Descending |
+              Select-Object -First 1
+            if (-not $signtool) {
+              throw "Windows SDK signtool.exe was not found."
+            }
+
+            $version = (Get-Content -LiteralPath "apps/desktop-ui/package.json" -Raw | ConvertFrom-Json).version
+            $appExe = Join-Path $PWD "build/WhaleChat-win32-x64/WhaleChat.exe"
+            if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+              throw "Packaged WhaleChat executable was not produced: $appExe"
+            }
+
+            # Build the staged app directory first. Sign the application binary before
+            # Inno Setup embeds it, so the installed executable retains its signature.
+            $env:WHALE_SKIP_ISCC = "1"
+            $out = & cmd /c "npm run package 2>&1" | Tee-Object -Variable lines
+            if ($LASTEXITCODE -ne 0) {
+              $tail = ($lines | Select-Object -Last 10) -join " ⏎ "
+              Write-Host "::error::npm run package 失败 :: $tail"
+              throw "package failed"
+            }
+
+            function Sign-And-Verify([string]$FilePath) {
+              & $signtool.FullName sign /fd SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr "http://timestamp.digicert.com" /td SHA256 /v $FilePath
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed: $FilePath" }
+              & $signtool.FullName verify /pa /all /v $FilePath
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $FilePath" }
+              $signature = Get-AuthenticodeSignature -FilePath $FilePath
+              if ($signature.Status -ne "Valid" -or -not $signature.SignerCertificate) {
+                throw "Windows does not report a valid Authenticode signature: $FilePath ($($signature.Status))"
+              }
+              if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+                throw "Authenticode signer does not match the configured production certificate: $FilePath"
+              }
+              Write-Host "Verified signed artifact: $FilePath ($($signature.SignerCertificate.Subject))"
+            }
+
+            Sign-And-Verify $appExe
+
+            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $iscc) { throw "没找到 ISCC.exe" }
+            New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+            & $iscc.FullName (Join-Path $PWD "installer/whalechat-electron.iss")
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
+
+            $setup = Join-Path $PWD "dist/WhaleChatSetup-$version.exe"
+            if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+              throw "Signed Windows setup artifact is missing: $setup"
+            }
+            Sign-And-Verify $setup
+          }
+          finally {
+            Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
           }
       - name: 生成 latest.json
         run: node scripts/release.mjs
@@ -88,28 +158,50 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
           ./gradlew --version
-      - name: 写入 Android 正式签名（配置了 Secrets 才启用）
+      - name: 写入并验证 Android 正式签名密钥
         working-directory: apps/android-kotlin
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > whalechat-release.jks
-            printf 'storeFile=whalechat-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
-              "$ANDROID_KEYSTORE_PASSWORD" "${ANDROID_KEY_ALIAS:-whalechat}" "$ANDROID_KEY_PASSWORD" > keystore.properties
-            echo "已写入 Android 正式签名 keystore"
-          else
-            echo "未配置 Android 签名 Secrets，APK 将退回 debug 签名（不能覆盖升级）"
-          fi
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "\${!name:-}" ]; then
+              echo "::error::Missing required Android production signing secret: $name"
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > whalechat-release.jks
+          chmod 600 whalechat-release.jks
+          printf 'storeFile=whalechat-release.jks\\nstorePassword=%s\\nkeyAlias=%s\\nkeyPassword=%s\\n' \\
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" > keystore.properties
+          keytool -list -keystore whalechat-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
+          echo "Android production signing keystore and alias validated."
       - name: 构建 APK
         working-directory: apps/android-kotlin
         run: ./gradlew assembleRelease --no-daemon --stacktrace
-      - name: 查看签名配置（确认 release 用了正式 keystore）
+      - name: 校验 APK 使用配置的正式证书签名
         working-directory: apps/android-kotlin
-        run: ./gradlew :app:signingReport --console=plain --no-daemon
+        env:
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:signingReport --console=plain --no-daemon
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          "$apksigner" verify --verbose --print-certs "$apk"
+          expected_cert="$(keytool -exportcert -alias "$ANDROID_KEY_ALIAS" -keystore whalechat-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" | sha256sum | awk '{print $1}')"
+          actual_cert="$("$apksigner" verify --print-certs "$apk" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          if [ -z "$actual_cert" ] || [ "$actual_cert" != "$expected_cert" ]; then
+            echo "::error::APK signing certificate does not match the configured production keystore."
+            exit 1
+          fi
+          echo "APK signature verified against configured production certificate: $actual_cert"
       - name: 收集产物
         run: |
           mkdir -p dist
