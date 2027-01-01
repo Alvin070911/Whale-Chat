@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { WebSocket, WebSocketServer } from "ws";
 import { randomBytes, createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -129,6 +130,7 @@ export function conversationFieldsFrom(raw: Record<string, unknown>): Conversati
 import { loadIdentity } from "./identity.js";
 import { MediaHttpServer, detectMediaMime, matchesMediaToken, sanitizeMediaName } from "./media-server.js";
 import { LocalApiServer } from "./api-server.js";
+import { loadOrCreateHostTlsIdentity, type HostTlsIdentity } from "./tls-identity.js";
 
 export type HostState = "stopped" | "starting" | "running" | "failed";
 
@@ -145,6 +147,7 @@ export interface PairingSession {
   port: number;
   publicKeyBase64: string;
   deviceName: string;
+  tlsCertSha256Fingerprint: string;
 }
 
 export interface HostPrefs {
@@ -361,8 +364,9 @@ export class HostService extends EventEmitter {
   private disposePromise: Promise<void> | null = null;
   private disposed = false;
 
-  private wsServer: Server | null = null;
+  private wsServer: HttpsServer | null = null;
   private wss: WebSocketServer | null = null;
+  private tlsIdentity: HostTlsIdentity | null = null;
   private mediaServer: MediaHttpServer | null = null;
   private apiServer: LocalApiServer | null = null;
 
@@ -1105,6 +1109,16 @@ export class HostService extends EventEmitter {
     return b64(this.identity.publicKeyBytes);
   }
 
+  /** Public certificate fingerprint included in each pairing QR code. */
+  get tlsCertSha256Fingerprint(): string | null {
+    return this.tlsIdentity?.fingerprint ?? null;
+  }
+
+  private requireTlsIdentity(): HostTlsIdentity {
+    if (!this.tlsIdentity) throw new Error("Host TLS identity has not been initialized");
+    return this.tlsIdentity;
+  }
+
   get deviceName(): string {
     return this.prefs.deviceName && this.prefs.deviceName.trim()
       ? this.prefs.deviceName.trim()
@@ -1392,9 +1406,11 @@ export class HostService extends EventEmitter {
     this.publish("status");
     try {
       this.lanIp = lanAddress();
+      this.tlsIdentity = await loadOrCreateHostTlsIdentity(this.paths.root);
       await this.startWs();
       if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.mediaServer = new MediaHttpServer({
+        tls: this.requireTlsIdentity(),
         store: this.store,
         mediaDir: this.paths.mediaDir,
       listStickers: () => this.store.listStickers(),
@@ -1527,7 +1543,8 @@ export class HostService extends EventEmitter {
   }
 
   private async startWs(): Promise<void> {
-    const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const tls = this.requireTlsIdentity();
+    const server = createHttpsServer({ key: tls.key, cert: tls.cert, minVersion: "TLSv1.2" }, (request: IncomingMessage, response: ServerResponse) => {
       response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       response.end("whalechat-ws");
     });
@@ -1558,6 +1575,7 @@ export class HostService extends EventEmitter {
       wsPort: this.wsPort,
       publicKeyBase64: this.publicKeyBase64,
       deviceName: this.deviceName,
+      tlsCertSha256Fingerprint: this.requireTlsIdentity().fingerprint,
     });
     this.pairing = session;
     this.publish("pairing");

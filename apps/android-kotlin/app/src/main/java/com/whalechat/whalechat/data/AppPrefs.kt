@@ -106,6 +106,7 @@ class AppPrefs(context: Context) {
         prefs.edit()
             .remove("deviceId")
             .remove("hostPublicKey")
+            .remove("tlsCertSha256Fingerprint")
             .remove("masterKey")
             .remove("masterKey.enc")
             .commit()
@@ -131,6 +132,11 @@ class AppPrefs(context: Context) {
     var hostPublicKey: String?
         get() = prefs.getString("hostPublicKey", null)
         set(value) { prefs.edit().putString("hostPublicKey", value).commit() }
+
+    /** SHA-256 of the exact host TLS certificate scanned from the pairing QR. */
+    var tlsCertSha256Fingerprint: String?
+        get() = prefs.getString("tlsCertSha256Fingerprint", null)
+        set(value) { prefs.edit().putString("tlsCertSha256Fingerprint", value?.lowercase(java.util.Locale.ROOT)).commit() }
 
     /** 任意键值：给公告已读这类小状态用。 */
     fun getString(key: String, fallback: String): String = prefs.getString(key, fallback) ?: fallback
@@ -265,7 +271,8 @@ class AppPrefs(context: Context) {
         set(value) = prefs.edit().putString("calendarAlarmIds", value).apply()
 
     var paired: Boolean
-        get() = !deviceId.isNullOrEmpty() && !hostPublicKey.isNullOrEmpty() && host.isNotEmpty()
+        get() = !deviceId.isNullOrEmpty() && !hostPublicKey.isNullOrEmpty() && host.isNotEmpty() &&
+            tlsCertSha256Fingerprint?.matches(Regex("^[a-f0-9]{64}$")) == true
         set(value) {
             if (!value) {
                 clearPairingMaterial()

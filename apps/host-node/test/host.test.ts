@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { connect, type Socket } from "node:net";
 import { createServer } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
 
 import {
   SecureChannel,
@@ -29,6 +31,54 @@ import { resolvePaths } from "../src/paths.js";
 
 process.env.WHALE_NO_BRIDGE = "1";
 
+/** TLS test client; an optional expected fingerprint verifies the actual peer leaf certificate. */
+function fetchTls(input: string, init: RequestInit = {}, expectedFingerprint?: string | null): Promise<Response> {
+  const url = new URL(input);
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((value, name) => { headers[name] = value; });
+    const request = httpsRequest(url, {
+      method: init.method ?? "GET",
+      headers,
+      rejectUnauthorized: false,
+      servername: "whalechat.local",
+    }, (response) => {
+      const peer = (response.socket as TLSSocket).getPeerCertificate();
+      if (expectedFingerprint) {
+        if (!peer.raw || createHash("sha256").update(peer.raw).digest("hex") !== expectedFingerprint.toLowerCase()) {
+          response.destroy(new Error("TLS peer certificate fingerprint mismatch"));
+          reject(new Error("TLS peer certificate fingerprint mismatch"));
+          return;
+        }
+      }
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.from(chunk)));
+      response.on("error", reject);
+      response.on("end", () => {
+        const responseHeaders = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (value !== undefined) responseHeaders.set(name, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const status = response.statusCode ?? 500;
+        resolve(new Response([204, 205, 304].includes(status) ? null : Buffer.concat(chunks), {
+          status,
+          headers: responseHeaders,
+        }));
+      });
+    });
+    request.on("error", reject);
+    if (init.signal) {
+      const abort = () => request.destroy(new Error("request aborted"));
+      if (init.signal.aborted) abort();
+      else init.signal.addEventListener("abort", abort, { once: true });
+    }
+    const body = init.body;
+    if (typeof body === "string" || Buffer.isBuffer(body) || body instanceof Uint8Array) request.end(body);
+    else request.end();
+  });
+}
+
+
 /** 模拟手机端的最小客户端（和 Flutter APK 走同一套字节协议）。 */
 class TestClient {
   identity: WhaleIdentity;
@@ -38,17 +88,25 @@ class TestClient {
   received: WireFrame[] = [];
   private pendingClientNonce: Buffer | null = null;
 
-  private constructor(private readonly socket: WebSocket, identity: WhaleIdentity) {
+  private constructor(
+    private readonly socket: WebSocket,
+    identity: WhaleIdentity,
+    readonly peerFingerprint: string,
+  ) {
     this.identity = identity;
   }
 
   static async connect(port: number, identity = WhaleIdentity.generate()): Promise<TestClient> {
-    const socket = new WebSocket("ws://127.0.0.1:" + port);
+    const socket = new WebSocket("wss://127.0.0.1:" + port, { rejectUnauthorized: false, servername: "whalechat.local" });
     await new Promise<void>((resolve, reject) => {
       socket.once("open", () => resolve());
       socket.once("error", reject);
     });
-    const client = new TestClient(socket, identity);
+    const tlsSocket = (socket as unknown as { _socket?: TLSSocket })._socket;
+    const peerCertificate = tlsSocket?.getPeerCertificate();
+    if (!peerCertificate?.raw) throw new Error("WSS handshake did not expose a peer certificate");
+    const peerFingerprint = createHash("sha256").update(peerCertificate.raw).digest("hex");
+    const client = new TestClient(socket, identity, peerFingerprint);
     socket.on("message", (data: Buffer) => void client.onData(data.toString()));
     return client;
   }
@@ -381,6 +439,29 @@ describe("host-node 与手机端协议互通", () => {
     await host.stop();
     await host.dispose();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("配对二维码固定 WSS 证书指纹，媒体端使用相同 TLS 证书", async () => {
+    host.beginPairing();
+    const payload = parsePairing(host.pairingCode!);
+    expect(payload.tlsCertSha256Fingerprint).toBe(host.tlsCertSha256Fingerprint);
+    const client = await newClient();
+    expect(client.peerFingerprint).toBe(payload.tlsCertSha256Fingerprint);
+    const media = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/ping", {}, payload.tlsCertSha256Fingerprint);
+    expect(media.status).toBe(200);
+    expect(await media.text()).toBe("whalechat-media");
+    await expect(fetch("http://127.0.0.1:" + host.wsPort, {
+      signal: AbortSignal.timeout(1000),
+    })).rejects.toBeTruthy();
+    await expect(fetch("http://127.0.0.1:" + host.mediaPort + "/ping", {
+      signal: AbortSignal.timeout(1000),
+    })).rejects.toBeTruthy();
+    await expect(fetchTls(
+      "https://127.0.0.1:" + host.mediaPort + "/ping",
+      {},
+      "00".repeat(32),
+    )).rejects.toThrow(/fingerprint mismatch/);
+    client.close();
   });
 
   it("配对成功并下发 welcome 与会话列表", async () => {
@@ -1156,21 +1237,21 @@ describe("host-node 与手机端协议互通", () => {
     const client = await pairNew();
     const token = b64(deriveMediaToken(client.master!));
     const body = Buffer.from("hello media");
-    const upload = await fetch(
-      "http://127.0.0.1:" + host.mediaPort + "/upload?name=a.txt&mime=text/plain",
+    const upload = await fetchTls(
+      "https://127.0.0.1:" + host.mediaPort + "/upload?name=a.txt&mime=text/plain",
       { method: "POST", headers: { authorization: "Bearer " + token }, body },
     );
     expect(upload.status).toBe(200);
     const record = (await upload.json()) as { id: string; size: number };
     expect(record.size).toBe(body.length);
 
-    const download = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
+    const download = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
       headers: { authorization: "Bearer " + token },
     });
     expect(download.status).toBe(200);
     expect(await download.text()).toBe("hello media");
 
-    const denied = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id);
+    const denied = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/media/" + record.id);
     expect(denied.status).toBe(401);
     client.close();
   });
@@ -1178,14 +1259,14 @@ describe("host-node 与手机端协议互通", () => {
   it("解除配对后立即撤销该设备的媒体 Bearer token", async () => {
     const client = await pairNew("媒体撤销测试设备");
     const token = b64(deriveMediaToken(client.master!));
-    const uploaded = await fetch("http://127.0.0.1:" + host.mediaPort + "/upload?name=revocation.txt", {
+    const uploaded = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/upload?name=revocation.txt", {
       method: "POST",
       headers: { authorization: "Bearer " + token },
       body: Buffer.from("private media"),
     });
     expect(uploaded.status).toBe(200);
     const record = (await uploaded.json()) as { id: string };
-    const mediaUrl = "http://127.0.0.1:" + host.mediaPort + "/media/" + record.id;
+    const mediaUrl = "https://127.0.0.1:" + host.mediaPort + "/media/" + record.id;
     const before = await fetch(mediaUrl, {
       headers: { authorization: "Bearer " + token },
     });
@@ -1205,18 +1286,18 @@ describe("host-node 与手机端协议互通", () => {
 
     // Query credentials are permitted only for GET /media/:sha256 (video playback).
     // They must not authorize uploads or state-changing/control endpoints.
-    const queryUpload = await fetch(
-      "http://127.0.0.1:" + host.mediaPort + "/upload?token=" + encodeURIComponent(token),
+    const queryUpload = await fetchTls(
+      "https://127.0.0.1:" + host.mediaPort + "/upload?token=" + encodeURIComponent(token),
       { method: "POST", body: Buffer.from("query token must not upload") },
     );
     expect(queryUpload.status).toBe(401);
-    const queryStickerAdd = await fetch(
-      "http://127.0.0.1:" + host.mediaPort + "/sticker-add?token=" + encodeURIComponent(token),
+    const queryStickerAdd = await fetchTls(
+      "https://127.0.0.1:" + host.mediaPort + "/sticker-add?token=" + encodeURIComponent(token),
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
     );
     expect(queryStickerAdd.status).toBe(401);
-    const queryStickerList = await fetch(
-      "http://127.0.0.1:" + host.mediaPort + "/stickers?token=" + encodeURIComponent(token),
+    const queryStickerList = await fetchTls(
+      "https://127.0.0.1:" + host.mediaPort + "/stickers?token=" + encodeURIComponent(token),
     );
     expect(queryStickerList.status).toBe(401);
 
@@ -1233,7 +1314,7 @@ describe("host-node 与手机端协议互通", () => {
 
   it("媒体服务的 JSON 控制接口限制请求体大小并返回 413", async () => {
     const client = await pairNew("请求体限制测试设备");
-    const response = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
+    const response = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/sticker-add", {
       method: "POST",
       headers: { authorization: "Bearer " + b64(deriveMediaToken(client.master!)) },
       body: "x".repeat(128 * 1024 + 1),
@@ -1246,13 +1327,13 @@ describe("host-node 与手机端协议互通", () => {
     const client = await pairNew();
     const token = b64(deriveMediaToken(client.master!));
     const name = "月が綺麗ねと言われたいMS PGothic.ttf";
-    const upload = await fetch(
-      "http://127.0.0.1:" + host.mediaPort + "/upload?name=" + encodeURIComponent(name) + "&mime=font/ttf",
+    const upload = await fetchTls(
+      "https://127.0.0.1:" + host.mediaPort + "/upload?name=" + encodeURIComponent(name) + "&mime=font/ttf",
       { method: "POST", headers: { authorization: "Bearer " + token }, body: Buffer.from("font-bytes") },
     );
     expect(upload.status).toBe(200);
     const record = (await upload.json()) as { id: string };
-    const download = await fetch("http://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
+    const download = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/media/" + record.id, {
       headers: { authorization: "Bearer " + token },
     });
     expect(download.status).toBe(200);
@@ -1271,7 +1352,7 @@ describe("host-node 与手机端协议互通", () => {
       expect(apiResponse.status).toBe(400);
       expect(await apiResponse.text()).toContain("JSON 格式无效");
 
-      const mediaResponse = await fetch("http://127.0.0.1:" + host.mediaPort + "/sticker-add", {
+      const mediaResponse = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/sticker-add", {
         method: "POST",
         headers: { authorization: "Bearer " + b64(deriveMediaToken(client.master!)) },
         body: "{invalid",
@@ -1286,10 +1367,10 @@ describe("host-node 与手机端协议互通", () => {
   it("媒体上传中途断连后服务继续可用且不写入残缺文件", async () => {
     const client = await pairNew("媒体断连测试设备");
     const token = b64(deriveMediaToken(client.master!));
-    const socket = connect({ port: host.mediaPort, host: "127.0.0.1" });
+    const socket = tlsConnect({ port: host.mediaPort, host: "127.0.0.1", servername: "whalechat.local", rejectUnauthorized: false });
     try {
       await new Promise<void>((resolve, reject) => {
-        socket.once("connect", resolve);
+        socket.once("secureConnect", resolve);
         socket.once("error", reject);
       });
       await new Promise<void>((resolve, reject) => {
@@ -1306,7 +1387,7 @@ describe("host-node 与手机端协议互通", () => {
       await new Promise<void>((resolve) => socket.once("close", () => resolve()));
       await new Promise((resolve) => setTimeout(resolve, 50));
 
-      const ping = await fetch("http://127.0.0.1:" + host.mediaPort + "/ping");
+      const ping = await fetchTls("https://127.0.0.1:" + host.mediaPort + "/ping");
       expect(ping.status).toBe(200);
       expect(await ping.text()).toBe("whalechat-media");
     } finally {
@@ -1726,11 +1807,11 @@ describe("HostService WebSocket lifecycle", () => {
     host2.wsPort = 0;
     host2.mediaPort = 0;
     host2.apiPort = 0;
-    let socket: Socket | null = null;
+    let socket: TLSSocket | null = null;
     try {
       host2.init();
       await host2.start();
-      socket = connect({ port: host2.mediaPort, host: "127.0.0.1" });
+      socket = tlsConnect({ port: host2.mediaPort, host: "127.0.0.1", servername: "whalechat.local", rejectUnauthorized: false });
       const uploadSocket = socket;
       await new Promise<void>((resolve, reject) => {
         socket.once("connect", resolve);
@@ -1813,10 +1894,10 @@ describe("HostService WebSocket lifecycle", () => {
       await host2.start();
       expect(host2.state).toBe("failed");
       await new Promise<void>((resolve) => occupied.close(() => resolve()));
-      await expect(fetch("http://127.0.0.1:" + host2.wsPort, {
+      await expect(fetchTls("https://127.0.0.1:" + host2.wsPort, {
         signal: AbortSignal.timeout(500),
       })).rejects.toBeTruthy();
-      await expect(fetch("http://127.0.0.1:" + host2.mediaPort + "/ping", {
+      await expect(fetchTls("https://127.0.0.1:" + host2.mediaPort + "/ping", {
         signal: AbortSignal.timeout(500),
       })).rejects.toBeTruthy();
     } finally {
@@ -1844,7 +1925,7 @@ describe("HostService WebSocket lifecycle", () => {
       await expect(fetch("http://127.0.0.1:" + host2.apiPort + "/health", {
         signal: AbortSignal.timeout(500),
       })).rejects.toBeTruthy();
-      await expect(fetch("http://127.0.0.1:" + host2.mediaPort + "/ping", {
+      await expect(fetchTls("https://127.0.0.1:" + host2.mediaPort + "/ping", {
         signal: AbortSignal.timeout(500),
       })).rejects.toBeTruthy();
     } finally {
@@ -1924,11 +2005,11 @@ describe("HostService WebSocket lifecycle", () => {
     host2.apiPort = 0;
 
     const probe = async (): Promise<void> => {
-      const ws = await fetch("http://127.0.0.1:" + host2.wsPort + "/");
+      const ws = await fetchTls("https://127.0.0.1:" + host2.wsPort + "/");
       expect(ws.status).toBe(200);
       expect(await ws.text()).toBe("whalechat-ws");
 
-      const media = await fetch("http://127.0.0.1:" + host2.mediaPort + "/ping");
+      const media = await fetchTls("https://127.0.0.1:" + host2.mediaPort + "/ping");
       expect(media.status).toBe(200);
       expect(await media.text()).toBe("whalechat-media");
 

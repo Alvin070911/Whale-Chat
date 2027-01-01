@@ -12,6 +12,7 @@ class PairingPayload {
     required this.port,
     required this.token,
     required this.publicKeyBase64,
+    required this.tlsCertSha256Fingerprint,
     this.name = '',
   });
 
@@ -27,6 +28,9 @@ class PairingPayload {
   /// 主机 X25519 公钥（base64）。
   final String publicKeyBase64;
 
+  /// SHA-256 fingerprint of the host TLS certificate (lowercase hex).
+  final String tlsCertSha256Fingerprint;
+
   /// 主机显示名。
   final String name;
 
@@ -38,6 +42,7 @@ class PairingPayload {
           'p': '$port',
           't': token,
           'k': publicKeyBase64,
+          'f': tlsCertSha256Fingerprint,
           if (name.isNotEmpty) 'n': name,
         },
       );
@@ -53,11 +58,48 @@ class PairingPayload {
     final port = int.tryParse(uri.queryParameters['p'] ?? '');
     final token = uri.queryParameters['t'];
     final key = uri.queryParameters['k'];
+    final fingerprints = uri.queryParametersAll['f'] ?? const <String>[];
+    final fingerprint = fingerprints.length == 1 ? fingerprints.single.toLowerCase() : null;
     if (host == null || host.isEmpty || port == null || port <= 0 || port > 65535) {
       throw const ProtocolException('配对二维码缺少主机信息', field: 'qr');
     }
     if (token == null || token.isEmpty || key == null || key.isEmpty) {
       throw const ProtocolException('配对二维码缺少 token 或公钥', field: 'qr');
+    }
+    if (fingerprint == null || !RegExp(r'^[a-f0-9]{64}
+      host: host,
+      port: port,
+      token: token,
+      publicKeyBase64: key,
+      tlsCertSha256Fingerprint: fingerprint,
+      name: uri.queryParameters['n'] ?? '',
+    );
+  }
+
+  /// 把 base64 公钥转成 X25519 公钥对象。
+  SimplePublicKey toPublicKey() {
+    final bytes = base64DecodeSafe(publicKeyBase64);
+    if (bytes.length != 32) {
+      throw const ProtocolException('公钥长度不对', field: 'k');
+    }
+    return SimplePublicKey(bytes, type: KeyPairType.x25519);
+  }
+}
+
+/// base64 解码，容忍 URL-safe 变体与缺省 padding。
+List<int> base64DecodeSafe(String value) {
+  var normalized = value.replaceAll('-', '+').replaceAll('_', '/');
+  while (normalized.length % 4 != 0) {
+    normalized += '=';
+  }
+  try {
+    return base64.decode(normalized);
+  } on FormatException {
+    throw const ProtocolException('公钥不是合法 base64', field: 'k');
+  }
+}
+).hasMatch(fingerprint)) {
+      throw const ProtocolException('配对二维码缺少或包含无效的 TLS 证书指纹，请重新扫码', field: 'qr');
     }
     return PairingPayload(
       host: host,

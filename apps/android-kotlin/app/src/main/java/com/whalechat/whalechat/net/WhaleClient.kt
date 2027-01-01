@@ -67,7 +67,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.File
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.net.URLEncoder
+import javax.net.ssl.SSLContext
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -78,12 +80,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private val rootJob = SupervisorJob()
     private val scope = CoroutineScope(rootJob + Dispatchers.IO)
     private val disposed = AtomicBoolean(false)
-    private val http = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
+    private var http = createHttpClient(prefs.tlsCertSha256Fingerprint)
 
     private var socket: WebSocket? = null
     private var channel: SecureChannel? = null
@@ -104,6 +101,42 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private var fullSyncInProgress = false
     private var syncTargetGeneration: String? = null
     private var pendingWelcomeServices = false
+
+    private fun createHttpClient(fingerprint: String?): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+        if (HostCertificatePinning.isValidFingerprint(fingerprint)) {
+            val pin = fingerprint!!
+            val trustManager = HostCertificatePinning.trustManager(pin)
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustManager), SecureRandom())
+            }
+            builder.sslSocketFactory(sslContext.socketFactory, trustManager)
+            // The QR-pinned certificate is the host identity; LAN IP changes do not rotate it.
+            // This verifier independently rechecks validity and the exact DER fingerprint.
+            builder.hostnameVerifier(HostCertificatePinning.hostnameVerifier(pin))
+        }
+        return builder.build()
+    }
+
+    private fun replaceHttpClientForPin(fingerprint: String) {
+        val previous = http
+        http = createHttpClient(fingerprint)
+        previous.dispatcher.cancelAll()
+        previous.connectionPool.evictAll()
+        previous.dispatcher.executorService.shutdown()
+    }
+
+    private fun urlHost(): String {
+        val raw = prefs.host.trim().removePrefix("[").removeSuffix("]")
+        val normalized = raw.replace("%", "%25")
+        return if (normalized.contains(":")) "[$normalized]" else normalized
+    }
+
+    private fun mediaBaseUrl(): String = "https://" + urlHost() + ":" + prefs.mediaPort
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages
@@ -448,7 +481,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
   suspend fun stickers(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
     runCatching {
       val token = authHeader() ?: return@runCatching emptyList()
-      val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/stickers"
+      val url = mediaBaseUrl() + "/stickers"
       val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
       val body = response.body?.string() ?: return@runCatching emptyList()
       val root = kotlinx.serialization.json.Json.parseToJsonElement(body) as JsonObject
@@ -467,7 +500,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/deco-delete"
+        val url = mediaBaseUrl() + "/deco-delete"
         val body = buildJsonObject { put("id", JsonPrimitive(id)) }.toString()
         http.newCall(
           Request.Builder().url(url).header("Authorization", token)
@@ -483,7 +516,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
       runCatching {
         val id = upload(bytes, name, mime)
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/sticker-add"
+        val url = mediaBaseUrl() + "/sticker-add"
         val body = buildJsonObject {
           put("mediaId", JsonPrimitive(id))
           put("name", JsonPrimitive(name))
@@ -501,7 +534,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/sticker?id=" + id
+        val url = mediaBaseUrl() + "/sticker?id=" + id
         http.newCall(Request.Builder().url(url).header("Authorization", token).delete().build()).execute()
       }
     }
@@ -512,7 +545,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/sticker"
+        val url = mediaBaseUrl() + "/sticker"
         val body = buildJsonObject {
           put("mediaId", JsonPrimitive(mediaId))
           put("name", JsonPrimitive(name))
@@ -532,7 +565,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
   suspend fun persona(): String = withContext(Dispatchers.IO) {
     runCatching {
       val token = authHeader() ?: return@runCatching ""
-      val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+      val url = mediaBaseUrl() + "/persona"
       val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
       val body = response.body?.string() ?: return@runCatching ""
       val root = kotlinx.serialization.json.Json.parseToJsonElement(body) as JsonObject
@@ -545,7 +578,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+        val url = mediaBaseUrl() + "/persona"
         val body = buildJsonObject { put("markdown", JsonPrimitive(markdown)) }.toString()
         http.newCall(
           Request.Builder()
@@ -567,7 +600,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         scope.launch {
             try {
                 val token = authHeader() ?: return@launch
-                val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translations" +
+                val url = mediaBaseUrl() + "/translations" +
                     (scopeChat?.let { "?chatId=" + URLEncoder.encode(it, "UTF-8") } ?: "")
                 http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute().use { response ->
                     if (response.isSuccessful) {
@@ -601,7 +634,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     ): Result<DeepSeekTestOutcome> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translate/test"
+            val url = mediaBaseUrl() + "/translate/test"
             val payload = buildDeepSeekTestRequest(apiKey, baseUrl, model).toString()
             val response = http.newCall(
                 Request.Builder().url(url).header("Authorization", token)
@@ -637,7 +670,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         scope.launch {
             try {
                 val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-                val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translate"
+                val url = mediaBaseUrl() + "/translate"
                 val payload = buildJsonObject {
                     put("messageId", JsonPrimitive(messageId))
                     if (force) put("force", JsonPrimitive(true))
@@ -697,7 +730,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     suspend fun personaQuizMeta(): Result<PersonaQuizMeta> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/quiz"
+            val url = mediaBaseUrl() + "/persona/quiz"
             val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
             val text = response.body?.string() ?: ""
             val root = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
@@ -716,7 +749,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     ): Result<PersonaQuizResult> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/quiz"
+            val url = mediaBaseUrl() + "/persona/quiz"
             val body = buildPersonaQuizRequest(meta, mode, name, answers).toString()
             val response = http.newCall(
                 Request.Builder().url(url).header("Authorization", token)
@@ -734,7 +767,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     suspend fun personaTemplate(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/template"
+            val url = mediaBaseUrl() + "/persona/template"
             val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
             val text = response.body?.string() ?: ""
             if (!response.isSuccessful) throw IllegalStateException("读取参考模板失败（" + response.code + "）")
@@ -747,7 +780,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     suspend fun savePersonaNow(markdown: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+            val url = mediaBaseUrl() + "/persona"
             val body = buildJsonObject { put("markdown", JsonPrimitive(markdown)) }.toString()
             val response = http.newCall(
                 Request.Builder().url(url).header("Authorization", token)
@@ -798,7 +831,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     /** bundled://deco/x.png → 主机上的实际地址。 */
     fun decoUrl(url: String): String {
         if (url.startsWith("bundled://deco/")) {
-            return "http://" + prefs.host + ":" + prefs.mediaPort + "/deco/" + url.substringAfter("bundled://deco/")
+            return mediaBaseUrl() + "/deco/" + url.substringAfter("bundled://deco/")
         }
         return url
     }
@@ -918,9 +951,23 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun pair(payload: PairingPayload) {
         if (disposed.get()) return
+        if (!HostCertificatePinning.isValidFingerprint(payload.tlsCertSha256Fingerprint)) {
+            _error.value = "配对二维码中的 TLS 证书指纹无效，请重新扫描"
+            _status.value = ClientStatus.Error
+            return
+        }
+        socket?.cancel()
+        // Never combine credentials from an older host/device pairing with a newly scanned QR.
+        prefs.clearPairing()
+        master?.fill(0)
+        master = null
+        channel = null
+        pendingClientNonce = null
         prefs.host = payload.host
         prefs.port = payload.port
         prefs.hostPublicKey = payload.publicKeyBase64
+        prefs.tlsCertSha256Fingerprint = payload.tlsCertSha256Fingerprint
+        replaceHttpClientForPin(payload.tlsCertSha256Fingerprint)
         if (payload.name.isNotEmpty()) _hostName.value = payload.name
         pendingPairToken = payload.token
         _status.value = ClientStatus.Pairing
@@ -976,7 +1023,12 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             return
         }
         socket?.close(1000, null)
-        val request = Request.Builder().url("ws://" + host + ":" + prefs.port).build()
+        if (!HostCertificatePinning.isValidFingerprint(prefs.tlsCertSha256Fingerprint)) {
+            _error.value = "当前配对信息缺少有效的 TLS 证书指纹，请重新扫描电脑二维码"
+            _status.value = ClientStatus.Error
+            return
+        }
+        val request = Request.Builder().url("wss://" + urlHost() + ":" + prefs.port).build()
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (socket !== webSocket || closing) {
@@ -1237,7 +1289,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     "state" -> {
                         // 主机的 deco 帧和 space 同构：payload 里才是 { self, peer }
                         val body = frame.body["payload"] as? JsonObject ?: frame.body
-                        val base = "http://" + prefs.host + ":" + prefs.mediaPort
+                        val base = mediaBaseUrl()
                         val byUser = mutableMapOf<String, com.whalechat.whalechat.ui.deco.Decoration?>()
                         (body["byUser"] as? JsonObject)?.forEach { (key, value) ->
                             byUser[key] = DecoParser.parse(value as? JsonObject, base)
@@ -1706,11 +1758,11 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         return "Bearer " + Base64.encode(Crypto.deriveMediaToken(current))
     }
 
-    fun mediaUrl(mediaId: String): String = "http://" + prefs.host + ":" + prefs.mediaPort + "/media/" + mediaId
+    fun mediaUrl(mediaId: String): String = mediaBaseUrl() + "/media/" + mediaId
 
     suspend fun upload(bytes: ByteArray, name: String, mime: String): String = withContext(Dispatchers.IO) {
         val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort +
+        val url = mediaBaseUrl() +
             "/upload?name=" + URLEncoder.encode(name, "UTF-8") +
             "&mime=" + URLEncoder.encode(mime, "UTF-8")
         val request = Request.Builder()

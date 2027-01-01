@@ -1,8 +1,9 @@
 import { build } from "esbuild";
-import { cpSync } from "node:fs";
+import { cpSync, mkdirSync } from "node:fs";
 import path from "node:path";
 const repo = path.resolve(process.cwd(), "..", "..");
 const outDir = path.join(repo, "build", "WhaleChat-win32-x64", "resources");
+mkdirSync(outDir, { recursive: true });
 await build({
   entryPoints: [path.join(repo, "apps", "host-node", "src", "bin.ts")],
   outfile: path.join(outDir, "host.mjs"),

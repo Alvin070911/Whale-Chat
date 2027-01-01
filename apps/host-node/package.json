@@ -24,7 +24,8 @@
   "dependencies": {
     "@whale/protocol": "*",
     "chinese-days": "^2.0.0",
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "selfsigned": "^5.5.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

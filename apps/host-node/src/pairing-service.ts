@@ -15,6 +15,7 @@ export interface PairingSession {
   port: number;
   publicKeyBase64: string;
   deviceName: string;
+  tlsCertSha256Fingerprint: string;
 }
 
 export interface PairingContext {
@@ -22,6 +23,7 @@ export interface PairingContext {
   wsPort: number;
   publicKeyBase64: string;
   deviceName: string;
+  tlsCertSha256Fingerprint: string;
 }
 
 /** 新建一个待扫码的配对会话。 */
@@ -33,6 +35,7 @@ export function createPairingSession(context: PairingContext): PairingSession {
     port: context.wsPort,
     publicKeyBase64: context.publicKeyBase64,
     deviceName: context.deviceName,
+    tlsCertSha256Fingerprint: context.tlsCertSha256Fingerprint,
   };
 }
 
@@ -43,6 +46,7 @@ export function pairingUriOf(session: PairingSession): string {
     token: session.token,
     publicKeyBase64: session.publicKeyBase64,
     name: session.deviceName,
+    tlsCertSha256Fingerprint: session.tlsCertSha256Fingerprint,
   };
   return pairingUri(payload);
 }

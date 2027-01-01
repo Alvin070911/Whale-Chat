@@ -67,6 +67,7 @@ class AppPrefsRecoveryTest {
         prefs.deviceId = "device"
         prefs.hostPublicKey = "host"
         prefs.host = "127.0.0.1"
+        prefs.tlsCertSha256Fingerprint = "a".repeat(64)
         prefs.saveMaster(ByteArray(64) { 7 })
         assertTrue(prefs.paired)
 
@@ -75,6 +76,17 @@ class AppPrefsRecoveryTest {
         assertTrue(!reopened.paired)
         assertNull(reopened.deviceId)
         assertNull(reopened.hostPublicKey)
+        assertNull(reopened.tlsCertSha256Fingerprint)
         assertNull(reopened.masterKey)
     }
+    @Test
+    fun legacyPairingWithoutTlsFingerprintIsNotConsideredPaired() {
+        val prefs = prefs()
+        prefs.deviceId = "legacy-device"
+        prefs.hostPublicKey = "legacy-host-key"
+        prefs.host = "192.168.1.20"
+
+        assertTrue(!prefs.paired)
+    }
+
 }

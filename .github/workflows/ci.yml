@@ -27,6 +27,9 @@ jobs:
       - run: npm run test
       - run: npx vitest run --root plugins/dsh-whale-chat-plugin
       - run: npm run build:ui
+      - name: Bundle the Host service with its TLS runtime dependencies
+        working-directory: apps/desktop-ui
+        run: node scripts/bundle-host.mjs
       # check-css 在 desktop-ui 的 scripts 里，不在仓库根目录
       - run: node apps/desktop-ui/scripts/check-css.mjs
       - name: Audit npm dependency advisories

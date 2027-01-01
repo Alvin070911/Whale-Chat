@@ -1,6 +1,6 @@
 # LAN Transport Security Audit and Migration Plan
 
-Status: audit only. This document does not claim that LAN transport is encrypted or that the remediation is complete.
+Status: implementation in progress. The following TLS migration changes are prepared for the Codex branch; do not treat the work as accepted until the exact commit's CI passes.
 
 ## Verified current exposure on Codex
 
@@ -50,3 +50,19 @@ The WebSocket handshake currently uses cleartext WS. All URL construction must b
 ## Acceptance gate
 
 Do not mark transport security complete, disable cleartext globally, or invite manual merge until the implementation is committed to Codex and the CI run for that exact commit passes Node/Host tests, Android unit tests, Android emulator instrumentation, and required build jobs. A green run for an earlier commit is not evidence for this migration.
+
+## Implementation submitted for CI validation
+
+- Added persistent host TLS identity generation using a P-256 / SHA-256 self-signed X.509 certificate. The host stores its private key as an owner-only file on POSIX systems, validates the certificate/key pair on startup, and refuses partial or expired identities instead of silently rotating them.
+- Migrated the host WebSocket listener to HTTPS-backed WSS and the media listener to HTTPS with the same certificate.
+- Extended the Node, legacy Dart, and Android pairing payloads with a mandatory 64-character lowercase SHA-256 certificate fingerprint (`f`). Missing, malformed, or duplicate fingerprints are rejected; older QR codes require scanning a newly generated code.
+- Android persists the fingerprint with pairing credentials. Its OkHttp WebSocket and HTTP client validates certificate validity, self-signature, server-auth extended key usage, digital-signature key usage, and exact DER SHA-256 fingerprint on every TLS connection.
+- All LAN media URLs built by Android's WhaleClient now use HTTPS, the socket uses WSS, and Android cleartext traffic is disabled. The loopback-only desktop local API remains separate and unchanged.
+- Added tests for certificate persistence, concurrent identity generation, incomplete identity refusal, host WSS/HTTPS certificate consistency, QR fingerprint parsing, Android fingerprint rejection and pairing cleanup.
+
+## Outstanding acceptance checks
+
+- Run Node/Host and Android unit/emulator/build suites on the exact commit. No result from a previous commit may be used as acceptance evidence.
+- Inspect CI diagnostics and fix every failure without removing or weakening tests.
+- Verify the Windows packaged Host startup and certificate persistence path, including restart and explicit re-pair after certificate loss/expiry.
+- Keep PR #7 open and unmerged; merge remains a manual owner action.

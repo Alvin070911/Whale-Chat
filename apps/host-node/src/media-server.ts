@@ -1,4 +1,5 @@
-import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
 } from "./persona-quiz.js";
 
 export interface MediaOptions {
+  tls: { key: string; cert: string };
   store: MessageStore;
   mediaDir: string;
   authorize: (request: IncomingMessage) => boolean;
@@ -86,7 +88,7 @@ export function isValidMediaId(id: string): boolean {
 
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
-  private server: Server | null = null;
+  private server: HttpsServer | null = null;
   private readonly options: MediaOptions;
 
   constructor(options: MediaOptions) {
@@ -96,7 +98,7 @@ export class MediaHttpServer {
   port = 0;
 
   async start(port: number): Promise<void> {
-    const server = createServer((request, response) => {
+    const server = createHttpsServer({ ...this.options.tls, minVersion: "TLSv1.2" }, (request, response) => {
       this.handle(request, response).catch((error) => {
         if (response.destroyed || response.writableEnded) return;
         try {
