@@ -46,9 +46,14 @@ async function waitReady(processInfo, timeoutMs = 30_000) {
       for (const line of lines) {
         try {
           const value = JSON.parse(line);
-          if (value.ready === true) {
+          if (value.ready === true && value.state === "running") {
             clearTimeout(timer);
             resolve(value);
+            return;
+          }
+          if (value.ready === true && value.state === "failed") {
+            clearTimeout(timer);
+            reject(new Error("Packaged Host reported failed startup: " + String(value.error ?? "unknown error")));
             return;
           }
         } catch { /* wait for a complete JSON line */ }
@@ -76,23 +81,30 @@ async function waitExit(child, timeoutMs = 12_000) {
 async function expectStartupFailure(processInfo, timeoutMs = 15_000) {
   const { child } = processInfo;
   await new Promise((resolve, reject) => {
+    let observedFailedState = false;
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error("Host unexpectedly stayed alive with an incomplete TLS identity"));
+      reject(new Error("Host did not fail closed with an incomplete TLS identity"));
     }, timeoutMs);
     child.once("exit", (code) => {
       clearTimeout(timer);
-      if (code === 0) reject(new Error("Host accepted an incomplete TLS identity"));
-      else resolve(undefined);
+      if (observedFailedState || code !== 0) resolve(undefined);
+      else reject(new Error("Host accepted an incomplete TLS identity"));
     });
     child.once("error", (error) => { clearTimeout(timer); reject(error); });
     const inspect = () => {
-      for (const line of processInfo.stdout.split("\n")) {
+      for (const line of processInfo.stdout.split("\\n")) {
         try {
-          if (JSON.parse(line).ready === true) {
+          const value = JSON.parse(line);
+          if (value.ready === true && value.state === "running") {
             clearTimeout(timer);
             child.kill();
-            reject(new Error("Host became ready with an incomplete TLS identity"));
+            reject(new Error("Host became running with an incomplete TLS identity"));
+            return;
+          }
+          if (value.ready === true && value.state === "failed" && value.error) {
+            observedFailedState = true;
+            child.kill("SIGTERM");
             return;
           }
         } catch { /* ignore non-JSON output */ }
