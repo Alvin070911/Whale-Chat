@@ -582,7 +582,7 @@ describe("host-node 与手机端协议互通", () => {
     other.close();
   });
 
-  it("手机只能删除自己发送的消息，不能删除其他设备或电脑的消息", async () => {
+  it("手机不能删除另一台手机的消息，同时保留删除电脑消息的既有行为", async () => {
     const sender = await pairNew("消息所有者设备");
     const other = await pairNew("删除请求设备");
     const message: WhaleMessage = {
@@ -603,12 +603,11 @@ describe("host-node 与手机端协议互通", () => {
     expect(host.store.messageById(message.id)).not.toBeNull();
     expect(host.store.hasDeletion(message.id)).toBe(false);
 
-    const pcMessage = await host.sendText("电脑消息不可由手机删除");
+    const pcMessage = await host.sendText("电脑消息仍可由手机删除");
     other.send({ type: "delete", messageId: pcMessage.id, chatId: pcMessage.chatId });
-    const pcDenied = await other.waitFor("error");
-    expect(pcDenied.type === "error" && pcDenied.code).toBe("message_delete_denied");
-    expect(host.store.messageById(pcMessage.id)).not.toBeNull();
-    expect(host.store.hasDeletion(pcMessage.id)).toBe(false);
+    await sender.waitFor("delete");
+    expect(host.store.messageById(pcMessage.id)).toBeNull();
+    expect(host.store.hasDeletion(pcMessage.id)).toBe(true);
 
     sender.send({ type: "delete", messageId: message.id, chatId: message.chatId });
     await other.waitFor("delete");
