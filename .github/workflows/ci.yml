@@ -130,6 +130,8 @@ jobs:
       - name: Bundle the Host service on Windows
         working-directory: apps/desktop-ui
         run: node scripts/bundle-host.mjs
+      - name: Smoke-test bundled Host TLS, API credentials and restart lifecycle
+        run: node .github/scripts/ci-windows-host-smoke.mjs
 
   android:
     # Use the hosted runner's KVM acceleration. Forcing the emulator into TCG
