@@ -1773,10 +1773,27 @@ export class HostService extends EventEmitter {
       case "ack":
         this.onAck(frame, socket);
         return;
-      case "delete":
-        // 手机删掉一条：记录执行删除的配对设备，撤销只能由该设备发起。
-        this.deleteMessage(frame.messageId, this.connections.get(socket)?.peer.deviceId);
+      case "delete": {
+        const deviceId = this.connections.get(socket)?.peer.deviceId;
+        const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
+        if (!deviceId || !messageId) {
+          this.sendToSocket(socket, { type: "error", code: "message_delete_invalid", message: "删除请求无效" });
+          return;
+        }
+        const target = this.findMessage(messageId);
+        if (target && !this.canDeviceDeleteMessage(target, deviceId)) {
+          this.sendToSocket(socket, { type: "error", code: "message_delete_denied", message: "只能删除当前设备发送的消息" });
+          return;
+        }
+        // A repeated delete is idempotent only when a durable tombstone already exists.
+        // Unknown IDs must not let one paired device create deletion tombstones for another.
+        if (!target && !this.store.hasDeletion(messageId)) {
+          this.sendToSocket(socket, { type: "error", code: "message_delete_not_found", message: "消息不存在或不属于当前设备" });
+          return;
+        }
+        this.deleteMessage(messageId, deviceId);
         return;
+      }
       case "deletions.ack": {
         const deviceId = this.connections.get(socket)?.peer.deviceId;
         if (deviceId) this.store.acknowledgeDeletions(deviceId, frame.ids);
@@ -2603,6 +2620,16 @@ export class HostService extends EventEmitter {
     const timer = setTimeout(() => this.undoBuffer.delete(message.id), 10_000);
     timer.unref?.();
     this.undoBuffer.set(message.id, { message, timer, deletedByDeviceId });
+  }
+
+  /** A paired phone may delete only messages authored by that exact device. */
+  private canDeviceDeleteMessage(message: WhaleMessage, deviceId: string): boolean {
+    if (message.sender !== "mobile") return false;
+    if (message.senderId) return message.senderId === deviceId;
+    // Legacy messages predate per-device sender IDs. They are attributable only
+    // while exactly one device is paired; once multi-device, fail closed.
+    const peers = this.store.listPeers();
+    return peers.length === 1 && peers[0]?.deviceId === deviceId;
   }
 
   /** 编辑自己发的文字消息：改库、改内存、推给对端。 */
