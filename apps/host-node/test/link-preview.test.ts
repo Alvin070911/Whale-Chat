@@ -442,6 +442,8 @@ describe("IP 地址分类", () => {
     }
     expect(isPrivateIp("8.8.8.8")).toBe(false);
     expect(isPrivateIp("2001:4860:4860::8888")).toBe(false);
+    expect(isPrivateIp("[2001:4860:4860::8888]")).toBe(false);
+    expect(isPrivateIp("[fd00::1]")).toBe(true);
   });
 });
 
