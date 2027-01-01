@@ -141,7 +141,7 @@ async function pairedHost() {
         welcomeDeletionSyncRequired: welcome.deletionSyncRequired,
       }));
     }
-    const snapshot = await client.waitFor((f) => f.type === "deletion.snapshot", "deletion.snapshot");
+    const snapshot = await client.waitFor((f) => f.type === "deletion.snapshot" ? f : false, "deletion.snapshot");
     if (snapshot.type !== "deletion.snapshot") throw new Error("initial deletion snapshot missing");
     client.send({
       type: "deletion.snapshot.ack",
