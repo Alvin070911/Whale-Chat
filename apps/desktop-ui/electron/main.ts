@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
+import { homedir } from "node:os";
+import { resolveHostDataDir } from "./host-data-dir.js";
 import { fileURLToPath } from "node:url";
 
 declare const __dirname: string;
@@ -16,7 +18,16 @@ app.setName("WhaleChat");
 
 const API_PORT = Number(process.env.WHALE_API_PORT ?? 47802);
 const apiBase = "http://127.0.0.1:" + API_PORT;
+const hostDataDirectory = resolveHostDataDir(process.platform, process.env, homedir());
 const isDev = process.env.WHALE_DEV === "1";
+
+function readHostApiToken(): string {
+  try {
+    return readFileSync(path.join(hostDataDirectory, "api-token"), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
 
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -92,7 +103,15 @@ function stopHost(): void {
 
 function healthCheck(): Promise<boolean> {
   return new Promise((resolve) => {
-    const request = http.get(apiBase + "/health", { timeout: 1000 }, (response) => {
+    const token = readHostApiToken();
+    if (!token) {
+      resolve(false);
+      return;
+    }
+    const request = http.get(apiBase + "/health", {
+      headers: { "x-whale-token": token },
+      timeout: 1000,
+    }, (response) => {
       response.resume();
       resolve(response.statusCode === 200);
     });
@@ -305,13 +324,7 @@ function quitApp(): void {
 }
 
 function registerIpc(): void {
-  ipcMain.handle("api:token", () => {
-    try {
-      return readFileSync(path.join(app.getPath("userData"), "api-token"), "utf8").trim();
-    } catch {
-      return "";
-    }
-  });
+  ipcMain.handle("api:token", () => readHostApiToken());
 
   ipcMain.handle("app:info", () => ({
     apiBase,
