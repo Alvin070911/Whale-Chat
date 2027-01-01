@@ -184,7 +184,7 @@ export async function fetchPinned(
 ): Promise<Response> {
   const originalRequest = input instanceof Request ? input : undefined;
   const target = new URL(originalRequest?.url ?? input.toString());
-  const hostname = target.hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+  const hostname = target.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   let pinnedAddress: string | undefined;
   let pinnedFamily = 0;
 
