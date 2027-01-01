@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { WebSocket, WebSocketServer } from "ws";
 import { randomBytes, createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 
@@ -501,19 +501,27 @@ export class HostService extends EventEmitter {
   private loadApiToken(): void {
     const file = path.join(this.paths.root, "api-token");
     try {
-      if (existsSync(file)) {
-        this.apiToken = readFileSync(file, "utf8").trim();
+      const info = lstatSync(file);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        throw new Error("本地 API 令牌必须是普通文件，拒绝跟随符号链接");
       }
-    } catch {
-      this.apiToken = "";
+      if (process.platform !== "win32") chmodSync(file, 0o600);
+      const stored = readFileSync(file, "utf8").trim();
+      if (!/^[a-f0-9]{48}$/i.test(stored)) {
+        throw new Error("本地 API 令牌文件格式无效，拒绝使用不安全的凭据");
+      }
+      this.apiToken = stored;
+    } catch (error) {
+      if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
+        throw error;
+      }
     }
     if (!this.apiToken) {
-      this.apiToken = randomBytes(24).toString("hex");
-      try {
-        writeFileSync(file, this.apiToken, "utf8");
-      } catch {
-        // 写不了就只在内存里用
-      }
+      const token = randomBytes(24).toString("hex");
+      // wx prevents overwriting a file created by another Host process at the same time.
+      writeFileSync(file, token, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(file, 0o600);
+      this.apiToken = token;
     }
   }
 
