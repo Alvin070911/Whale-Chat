@@ -19,6 +19,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Validate the legacy Dart protocol package
+        working-directory: packages/protocol
+        run: |
+          dart pub get
+          dart analyze
+          dart test
       - name: Use current npm lockfile resolver
         run: npm install --global npm@11
       - run: npm ci --no-audit --no-fund
