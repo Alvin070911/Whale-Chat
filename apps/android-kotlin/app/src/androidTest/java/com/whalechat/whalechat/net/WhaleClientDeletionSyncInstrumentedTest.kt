@@ -165,12 +165,6 @@ class WhaleClientDeletionSyncInstrumentedTest {
             startPinnedTlsServer(server, prefs)
             val client = WhaleClient(context, prefs, store)
             clientToDispose = client
-            val client = WhaleClient(context, prefs, store)
-            clientToDispose = client
-            val client = WhaleClient(context, prefs, store)
-            clientToDispose = client
-            val client = WhaleClient(context, prefs, store)
-            clientToDispose = client
             prefs.deviceId = "instrumented-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -250,6 +244,8 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 ),
             )
             startPinnedTlsServer(server, prefs)
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
             prefs.deviceId = "storage-failure-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -310,6 +306,8 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 )
             }
             startPinnedTlsServer(server, prefs)
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
             prefs.deviceId = "reconnect-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -362,6 +360,8 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 ),
             )
             startPinnedTlsServer(server, prefs)
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
             prefs.deviceId = "dispose-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
