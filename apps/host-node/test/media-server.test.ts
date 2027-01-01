@@ -98,6 +98,13 @@ describe("media request resource limits", () => {
     await server.start(0);
     const base = `https://127.0.0.1:${server.port}`;
 
+    const oversizedControl = await fetchTls(
+      base + "/persona",
+      { method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.alloc(128 * 1024 + 1) },
+      tls.fingerprint,
+    );
+    expect(oversizedControl.status).toBe(413);
+
     let finishFirstUpload: (() => void) | undefined;
     const firstUpload = new Promise<number>((resolve, reject) => {
       const request = httpsRequest(base + "/upload", {
