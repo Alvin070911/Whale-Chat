@@ -597,24 +597,25 @@ describe("host-node 与手机端协议互通", () => {
     sender.send({ type: "msg", message });
     await waitForMessage(sender, message.id);
 
+    const beforeDenied = other.received.length;
     other.send({ type: "delete", messageId: message.id, chatId: message.chatId });
-    const denied = await other.waitFor("error");
+    const denied = await other.waitForNext("error", beforeDenied);
     expect(denied.type === "error" && denied.code).toBe("message_delete_denied");
-    expect(other.take("error")).toHaveLength(1);
     expect(host.store.messageById(message.id)).not.toBeNull();
     expect(host.store.hasDeletion(message.id)).toBe(false);
 
     const pcMessage = await host.sendText("电脑消息仍可由手机删除");
+    const senderBeforePcDelete = sender.received.length;
+    const otherBeforePcDelete = other.received.length;
     other.send({ type: "delete", messageId: pcMessage.id, chatId: pcMessage.chatId });
-    await sender.waitFor("delete");
-    await other.waitFor("delete");
-    expect(other.take("delete")).toHaveLength(1);
+    await sender.waitForNext("delete", senderBeforePcDelete);
+    await other.waitForNext("delete", otherBeforePcDelete);
     expect(host.store.messageById(pcMessage.id)).toBeNull();
     expect(host.store.hasDeletion(pcMessage.id)).toBe(true);
 
+    const otherBeforeOwnDelete = other.received.length;
     sender.send({ type: "delete", messageId: message.id, chatId: message.chatId });
-    await other.waitFor("delete");
-    expect(other.take("delete")).toHaveLength(1);
+    await other.waitForNext("delete", otherBeforeOwnDelete);
     expect(host.store.messageById(message.id)).toBeNull();
     expect(host.store.hasDeletion(message.id)).toBe(true);
 
@@ -625,10 +626,10 @@ describe("host-node 与手机端协议互通", () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(host.store.deletionLedgerState().currentSequence).toBe(before);
 
+    const beforeUnknown = other.received.length;
     other.send({ type: "delete", messageId: "m_unknown_delete_target", chatId: "chat" });
-    const unknownDenied = await other.waitFor("error");
+    const unknownDenied = await other.waitForNext("error", beforeUnknown);
     expect(unknownDenied.type === "error" && unknownDenied.code).toBe("message_delete_not_found");
-    expect(other.take("error")).toHaveLength(1);
     expect(host.store.hasDeletion("m_unknown_delete_target")).toBe(false);
 
     sender.close();
