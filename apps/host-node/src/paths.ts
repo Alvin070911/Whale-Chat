@@ -1,4 +1,5 @@
 import { chmodSync, mkdirSync, appendFileSync, existsSync } from "node:fs";
+import { secureWindowsDataDirectory } from "./windows-acl.js";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -53,6 +54,10 @@ export function resolvePaths(root = defaultDataDir()): HostPaths {
     for (const directory of [paths.root, paths.mediaDir, paths.tmpDir, path.dirname(paths.logPath)]) {
       chmodSync(directory, 0o700);
     }
+  } else {
+    // WHALE_DATA_DIR may point outside the default per-user AppData tree.
+    // Never write tokens, pairing keys or TLS private keys until its full tree is private.
+    secureWindowsDataDirectory(paths.root);
   }
   return paths;
 }
