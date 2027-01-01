@@ -20,10 +20,19 @@ const sizeMb = (file) => (statSync(file).size / 1024 / 1024).toFixed(1);
 // 默认走 GitHub Release 的资产地址（发版工作流会把 exe / apk / latest.json 传上去）
 const repoSlug = process.env.WHALE_REPO || 'Alvin070911/Whale-Chat';
 const baseUrl = process.env.WHALE_RELEASE_URL || 'https://github.com/' + repoSlug + '/releases/download/v' + version;
+const signerThumbprint = String(process.env.WHALECHAT_WINDOWS_SIGNER_THUMBPRINT || "")
+  .replace(/\\s+/g, "")
+  .toUpperCase();
+if (!/^[A-F0-9]{40}$/.test(signerThumbprint)) {
+  console.error("缺少有效的 Windows Authenticode 发布者证书指纹，拒绝生成可自动更新的 latest.json");
+  process.exit(1);
+}
+
 const latest = {
   version,
   url: baseUrl + '/WhaleChatSetup-' + version + '.exe',
   sha256: sha256(setup),
+  signerThumbprint,
   sizeMb: sizeMb(setup),
   notes: process.env.WHALE_RELEASE_NOTES || '鲸聊 ' + version,
   publishedAt: new Date().toISOString(),
