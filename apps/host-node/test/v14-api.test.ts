@@ -223,6 +223,54 @@ describe("local log redaction", () => {
   });
 });
 
+describe("SSE resource pressure", () => {
+  it("keeps concurrent UI/plugin streams isolated and releases all clients after disconnect", async () => {
+    const { host, base, sse } = await boot();
+    const uiClients: Sse[] = [];
+    const pluginClients: Sse[] = [];
+    try {
+      for (let index = 0; index < 24; index += 1) {
+        uiClients.push(await openSse(base + "/events", host.apiToken));
+      }
+      for (let index = 0; index < 12; index += 1) {
+        pluginClients.push(await openSse(base + "/plugin/events", host.apiToken));
+      }
+      sse.push(...uiClients, ...pluginClients);
+      await Promise.all(pluginClients.map((client) => client.waitFor("ready")));
+      expect(host.uiOnline).toBe(true);
+      expect(host.pluginOnline).toBe(true);
+
+      uiClients[0]?.close();
+      pluginClients[0]?.close();
+      await sleep(50);
+      expect(host.uiOnline).toBe(true);
+      expect(host.pluginOnline).toBe(true);
+
+      for (const client of uiClients) client.close();
+      for (const client of pluginClients) client.close();
+
+      for (let attempt = 0; attempt < 100 && (host.uiOnline || host.pluginOnline); attempt += 1) {
+        await sleep(10);
+      }
+      expect(host.uiOnline).toBe(false);
+      expect(host.pluginOnline).toBe(false);
+
+      // The listeners remain usable after pressure and complete teardown.
+      const uiAgain = await openSse(base + "/events", host.apiToken);
+      const pluginAgain = await openSse(base + "/plugin/events", host.apiToken);
+      sse.push(uiAgain, pluginAgain);
+      await pluginAgain.waitFor("ready");
+      expect(host.uiOnline).toBe(true);
+      expect(host.pluginOnline).toBe(true);
+      uiAgain.close();
+      pluginAgain.close();
+    } finally {
+      for (const client of uiClients) client.close();
+      for (const client of pluginClients) client.close();
+    }
+  });
+});
+
 describe("public media serving safety", () => {
   it("validates content IDs and ignores caller MIME when serving local media", async () => {
     const { host, base } = await boot();

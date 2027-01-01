@@ -211,13 +211,15 @@ describe("media request resource limits", () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     expect((server as any).activeUploads).toBe(1);
-    const busy = await fetchTls(
+    const busyResponses = await Promise.all(Array.from({ length: 12 }, () => fetchTls(
       base + "/upload",
       { method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("second") },
-    );
-    expect(busy.status).toBe(503);
-    expect(busy.headers.get("retry-after")).toBe("2");
-    expect(await busy.json()).toEqual({ error: "upload_busy" });
+    )));
+    expect(busyResponses.map((response) => response.status)).toEqual(Array(12).fill(503));
+    expect(busyResponses.every((response) => response.headers.get("retry-after") === "2")).toBe(true);
+    const busyBodies = await Promise.all(busyResponses.map((response) => response.json()));
+    expect(busyBodies).toEqual(Array(12).fill({ error: "upload_busy" }));
+    expect((server as any).activeUploads).toBe(1);
     finishFirstUpload?.();
     await expect(firstUpload).resolves.toBe(200);
     expect(store.saveMedia).toHaveBeenCalledTimes(1);
