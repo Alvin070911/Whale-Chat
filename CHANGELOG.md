@@ -15,6 +15,18 @@
 
 ---
 
+## 1.5.0（待发布）
+
+> 安全与恢复修复版本。旧版 Android 与新版 Host 的握手不兼容；Windows Host 与 Android 必须同时升级，之后重新扫描二维码配对。不得复用已存在的 v1.4.0 tag。
+
+- 版本：桌面 / 主机 / 安装包 **1.5.0**；Android versionName **1.5.0**、versionCode **10**；协议线上版本号保持 v1，但握手字段和安全传输要求提高。
+- P1：统一新版本/tag/运行时版本；补充旧客户端升级和重配对指引；停止 PR CI 上传未签名 EXE 与 Debug APK。
+- P1：修复 Android 解除配对 / 主机身份不匹配后的重新配对状态；修复手机全量同步清库风险与 Host 备份回滚游标碰撞；修复 AI 会话删除的跨设备权限和永久删除账本。
+- P2：贴纸下载统一走 TLS 证书固定客户端；启动时迁移旧密钥；Keystore 失效时先清理旧 identity.enc 再允许新配对。
+- S-01：DeepSeek 保存密钥不能被重定向到另一个自定义 endpoint；生产 HTTP 请求强制 HTTPS、校验 DNS 全部结果并固定连接地址。
+- S-02：桌面自动更新锁定官方 Release 源，强制 SHA-256 与 Authenticode 发布者指纹匹配；手机不能覆盖 updateFeed。
+- 回归测试：覆盖手机删除拒绝 / 桌面永久删除账本、Host rollback cursor identity、手机历史合并保留、DeepSeek endpoint 密钥隔离 / 私网 DNS 拒绝、更新清单 / 发布者信任策略、IPv6 字面量及 Keystore 迁移。
+
 ## 1.4.0（2026-12-29）
 
 > 对话翻译（插件桥接 DSH / DeepSeek API 密钥两种来源）、重做新建 AI 对话、人格卡与人格选择题、日历节日/节气展示与自动更新、节日祝福；桌面端 + Android + DSH 插件 0.4.0。协议仍为 v1。
