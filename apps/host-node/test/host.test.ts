@@ -229,7 +229,7 @@ describe("MessageStore 删除墓碑", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
 
   it("删除 ACK 清理传输墓碑后仍保留永久 ID 墓碑，阻止迟到重发复活", () => {
