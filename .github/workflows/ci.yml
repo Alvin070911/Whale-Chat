@@ -21,6 +21,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Test release version guard against mismatched metadata
+        run: node --test scripts/check-release-version.test.mjs
+      - name: Enforce PR CI artifact distribution policy
+        run: node scripts/check-ci-artifact-policy.mjs
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: stable
@@ -189,6 +193,9 @@ jobs:
             sleep "$delay"
             attempt=$((attempt + 1))
           done
+      - name: Verify built APK manifest version and application ID
+        working-directory: .
+        run: bash .github/scripts/check-android-apk-version.sh
       - name: Grant runner access to KVM
         run: |
           if [ ! -e /dev/kvm ]; then
