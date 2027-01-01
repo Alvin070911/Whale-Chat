@@ -72,8 +72,8 @@ export function resolvePaths(root = defaultDataDir()): HostPaths {
 export function sanitizeLogMessage(message: string): string {
   return String(message)
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
-    .replace(/(["']?(?:authorization|x-whale-token)["']?\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
-    .replace(/(["']?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|secret|password|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+    .replace(/(["']?(?:authorization|x-whale-token)["']?\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1[REDACTED]")
+    .replace(/(["']?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|secret|password|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1[REDACTED]")
     .replace(/([?&](?:x-whale-token|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|secret|password)=)[^&#\s]*/gi, "$1[REDACTED]")
     .replace(/\bBearer\s+[^\s,;"']+/gi, "Bearer [REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_API_KEY]")
