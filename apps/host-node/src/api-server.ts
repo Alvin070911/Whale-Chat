@@ -728,7 +728,8 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "content-disposition": contentDisposition(record.name, inline ? "inline" : "attachment"),
         "x-content-type-options": "nosniff",
         "content-security-policy": "default-src 'none'; sandbox",
-        "access-control-allow-origin": "*",
+        // <img> can display a same-origin/loopback resource without CORS. Do not
+        // grant arbitrary websites script-readable access to private chat media.
         "cache-control": "private, no-store",
       });
       this.pipeFile(file, response);
