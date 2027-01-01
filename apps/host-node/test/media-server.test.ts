@@ -101,7 +101,6 @@ describe("media request resource limits", () => {
     const oversizedControl = await fetchTls(
       base + "/persona",
       { method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.alloc(128 * 1024 + 1) },
-      tls.fingerprint,
     );
     expect(oversizedControl.status).toBe(413);
 
@@ -130,7 +129,6 @@ describe("media request resource limits", () => {
     const busy = await fetchTls(
       base + "/upload",
       { method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("second") },
-      tls.fingerprint,
     );
     expect(busy.status).toBe(503);
     expect(busy.headers.get("retry-after")).toBe("2");
