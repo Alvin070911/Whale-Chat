@@ -61,8 +61,12 @@ export class LocalApiServer {
       });
       server.listen(port, "127.0.0.1", () => resolve());
     });
-    // SSE 是长连接：不让 Node 默认的 5 分钟请求超时把它掐掉（DSH 插件那条流以前每 5 分钟断一次）
-    server.requestTimeout = 0;
+    // requestTimeout bounds request-body reception, not the lifetime of an SSE
+    // response. Keep SSE streams alive while preventing stalled/slow request bodies.
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 120_000;
+    server.keepAliveTimeout = 5_000;
+    server.maxConnections = 64;
     this.server = server;
     this.host.on("event", this.onHostEvent);
     this.heartbeat = setInterval(() => {
