@@ -6,6 +6,7 @@
  */
 
 import { languageDisplayName } from "./translation.js";
+import { fetchPinned, isPrivateIp } from "./link-preview.js";
 
 export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
@@ -31,7 +32,7 @@ export function normalizeDeepSeekBaseUrl(raw: unknown): string {
   if (!value) return DEFAULT_DEEPSEEK_BASE_URL;
   try {
     const url = new URL(value);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return DEFAULT_DEEPSEEK_BASE_URL;
+    if (url.protocol !== "https:") return DEFAULT_DEEPSEEK_BASE_URL;
     let pathname = url.pathname.replace(/\/+$/, "");
     if (pathname.toLowerCase().endsWith("/chat/completions")) {
       pathname = pathname.slice(0, -"chat/completions".length - 1);
@@ -48,8 +49,16 @@ export function validateDeepSeekBaseUrl(raw: unknown): string | null {
   if (!value) return null;
   try {
     const url = new URL(value);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return "接口地址需要以 http:// 或 https:// 开头";
+    if (url.protocol !== "https:") return "DeepSeek 接口地址必须使用 HTTPS";
     if (!url.hostname) return "接口地址缺少主机名";
+    if (url.username || url.password || url.search || url.hash) return "接口地址不能包含凭据、查询参数或片段";
+    const hostname = url.hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+    if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
+      return "DeepSeek 接口不能指向本机或本地域名";
+    }
+    if (/^[0-9a-f:.]+$/i.test(hostname) && isPrivateIp(hostname)) {
+      return "DeepSeek 接口不能指向内网或特殊用途 IP";
+    }
     return null;
   } catch {
     return "接口地址不是有效的网址";
@@ -205,7 +214,10 @@ export async function deepseekChat(messages: DeepSeekMessage[], options: DeepSee
   if (!apiKey) throw new DeepSeekError("请先填写 DeepSeek API 密钥", 400);
   const baseUrl = normalizeDeepSeekBaseUrl(options.baseUrl);
   const model = normalizeDeepSeekModel(options.model);
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  // Production calls use DNS-validated, address-pinned HTTPS. Tests may inject a
+  // deterministic fetch implementation, but runtime traffic never uses raw global fetch.
+  const fetchImpl: typeof fetch = options.fetchImpl ?? ((input, init) =>
+    fetchPinned(input as string | URL | Request, init, false));
   if (typeof fetchImpl !== "function") throw new DeepSeekError("当前环境不支持网络请求", 502);
   const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)

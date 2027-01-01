@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { HostService, TranslationError } from "../src/host.js";
 import { resolvePaths } from "../src/paths.js";
 import { fetchTls } from "./tls-test-utils.js";
+import { fetchPinned } from "../src/link-preview.js";
 import {
   cleanDeepSeekTranslation,
   deepseekKeyHint,
@@ -434,12 +435,37 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     expect(((await missing.json()) as any).error).toContain("DeepSeek API 密钥");
   });
 
+  it("DeepSeek transport refuses DNS answers that resolve into private networks", async () => {
+    await expect(
+      fetchPinned(
+        "https://attacker-controlled.example/chat/completions",
+        { method: "POST", body: "{}" },
+        false,
+        async () => [{ address: "127.0.0.1", family: 4 }],
+      ),
+    ).rejects.toThrow(/内网/);
+    await expect(
+      fetchPinned(
+        "https://mixed-answer.example/chat/completions",
+        { method: "POST", body: "{}" },
+        false,
+        async () => [
+          { address: "203.0.113.10", family: 4 },
+          { address: "10.0.0.8", family: 4 },
+        ],
+      ),
+    ).rejects.toThrow(/内网/);
+  });
+
   it("工具函数：地址/模型归一化、密钥提示、输出清理", () => {
     expect(normalizeDeepSeekBaseUrl("https://api.deepseek.com")).toBe("https://api.deepseek.com");
     expect(normalizeDeepSeekBaseUrl("https://api.deepseek.com/v1/")).toBe("https://api.deepseek.com/v1");
     expect(normalizeDeepSeekBaseUrl("https://api.deepseek.com/v1/chat/completions")).toBe("https://api.deepseek.com/v1");
     expect(normalizeDeepSeekBaseUrl("not a url")).toBe("https://api.deepseek.com");
     expect(normalizeDeepSeekBaseUrl("ftp://x")).toBe("https://api.deepseek.com");
+    expect(normalizeDeepSeekBaseUrl("http://127.0.0.1:8080")).toBe("https://api.deepseek.com");
+    expect((await import("../src/translation-deepseek.js")).validateDeepSeekBaseUrl("http://api.deepseek.com")).toContain("HTTPS");
+    expect((await import("../src/translation-deepseek.js")).validateDeepSeekBaseUrl("https://127.0.0.1:8080")).toContain("内网");
     expect(normalizeDeepSeekModel(" deepseek-chat ")).toBe("deepseek-chat");
     expect(normalizeDeepSeekModel("")).toBe("deepseek-chat");
     expect(normalizeDeepSeekModel("bad model name")).toBe("deepseek-chat");
