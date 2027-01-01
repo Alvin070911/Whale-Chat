@@ -29,6 +29,7 @@ Host 启动时生成的 backups/whalechat-*.db 是 SQLite 数据库快照，包�
    - host-tls.key.pem 和 host-tls.cert.pem：必须作为一对保留；
    - api-token：本地 API 凭据；
    - translation-deepseek.key（如使用）：独立 DeepSeek 凭据；
+   - translation-deepseek.key.binding（如使用）：DeepSeek 密钥摘要与授权接口地址的绑定记录；自定义接口恢复时应与密钥文件一起保留，否则 Host 会安全地要求重新输入 API 密钥；
    - settings.json、theme.json（如存在）。
 4. 将备份存储在只有可信管理员/当前用户可访问的位置。该目录含有可恢复配对身份的私钥和 API 凭据，不能上传到公开仓库或共享给不可信用户。
 
