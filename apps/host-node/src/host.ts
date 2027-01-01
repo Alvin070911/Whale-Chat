@@ -1396,7 +1396,7 @@ export class HostService extends EventEmitter {
 
   /** 给界面/手机看的 DeepSeek 配置状态（不含密钥，只露末 4 位）。 */
   private deepseekPublicView(): NonNullable<HostPrefs["translationDeepseek"]> {
-    const keyIsUsable = this.deepseekKeyIsBoundTo(this.prefs.translationDeepseekBaseUrl);
+    const keyIsUsable = this.deepseekKeyIsBoundTo(normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl));
     return {
       hasKey: keyIsUsable,
       keyHint: keyIsUsable ? deepseekKeyHint(this.deepseekApiKey) : "",
@@ -3100,7 +3100,7 @@ export class HostService extends EventEmitter {
     }
     if (this.hasPendingTranslation(message.id)) return { ok: true, pending: true };
     if (this.translationProvider === "deepseek") {
-      if (!this.deepseekKeyIsBoundTo(this.prefs.translationDeepseekBaseUrl)) {
+      if (!this.deepseekKeyIsBoundTo(normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl))) {
         throw new TranslationError("请重新输入 DeepSeek API 密钥并确认接口地址", 503);
       }
     } else if (!this.pluginOnline) {
@@ -3115,7 +3115,7 @@ export class HostService extends EventEmitter {
     const chat = this.findConversation(message.chatId);
     if (!chat || !autoTranslationEnabled(chat)) return;
     if (this.translationProvider === "deepseek") {
-      if (!this.deepseekKeyIsBoundTo(this.prefs.translationDeepseekBaseUrl)) return;
+      if (!this.deepseekKeyIsBoundTo(normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl))) return;
     } else if (!this.pluginOnline) {
       return;
     }
