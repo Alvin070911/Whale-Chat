@@ -97,6 +97,7 @@ class TestClient {
       await sleep(15);
     }
   }
+  sendRawJson(frame: Record<string, unknown>) { this.socket.send(JSON.stringify(frame)); }
   close() { this.socket.close(); }
 }
 
@@ -130,7 +131,7 @@ describe("v1.5 client upgrade boundary", () => {
   it("returns an actionable upgrade error for legacy hello and pair.request frames", async () => {
     const { host } = await pairedHost();
     const legacyHello = await TestClient.connect(host.wsPort);
-    legacyHello.socket.send(JSON.stringify({
+    legacyHello.sendRawJson({
       v: 1,
       type: "hello",
       body: {
@@ -140,7 +141,7 @@ describe("v1.5 client upgrade boundary", () => {
         appVersion: "1.4.0",
         since: 0,
       },
-    }));
+    });
     const helloError = await legacyHello.waitFor(
       (frame) => frame.type === "error" && frame.code === "client_upgrade_required" ? frame : false,
       "旧 hello 升级提示",
@@ -149,11 +150,11 @@ describe("v1.5 client upgrade boundary", () => {
     legacyHello.close();
 
     const legacyPair = await TestClient.connect(host.wsPort);
-    legacyPair.socket.send(JSON.stringify({
+    legacyPair.sendRawJson({
       v: 1,
       type: "pair.request",
       body: { token: "old-token", deviceName: "旧版 Android", devicePublicKey: "old-key" },
-    }));
+    });
     const pairError = await legacyPair.waitFor(
       (frame) => frame.type === "error" && frame.code === "client_upgrade_required" ? frame : false,
       "旧 pair.request 升级提示",
@@ -340,6 +341,7 @@ describe("mobile destructive operation boundaries", () => {
     expect(host.store.messageIdsOf(conversation.id)).toEqual([]);
     expect(host.store.hasDeletion(first.id)).toBe(true);
     expect(host.store.hasDeletion(second.id)).toBe(true);
+    expect(host.undoDelete([first.id, second.id]).restored).toBe(0);
   });
 });
 

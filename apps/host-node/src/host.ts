@@ -2745,12 +2745,12 @@ export class HostService extends EventEmitter {
     return { restored: restored.length };
   }
 
-  deleteMessage(id: string, actorDeviceId?: string): void {
+  deleteMessage(id: string, actorDeviceId?: string, allowUndo = true): void {
     const target = this.messages.find((m) => m.id === id);
     this.store.deleteAndRecordDeletion(id);
     this.cancelTranslationJobsForMessage(id);
     this.emitTranslation({ chatId: target?.chatId ?? "", messageId: id, status: "removed" });
-    if (target) this.rememberForUndo(target, actorDeviceId);
+    if (target && allowUndo) this.rememberForUndo(target, actorDeviceId);
     this.messages = this.messages.filter((m) => m.id !== id);
     this.publish("message-delete", { id });
     // 就算本机已经没有这条（比如手机上还留着上次的副本），也要把 delete 帧发过去，
@@ -3132,7 +3132,7 @@ export class HostService extends EventEmitter {
     if (!id.startsWith("ai:")) return;
     // Record a permanent deletion event for every message before dropping the conversation.
     // Otherwise an offline paired device can replay deleted rows during its next sync.
-    for (const messageId of this.store.messageIdsOf(id)) this.deleteMessage(messageId);
+    for (const messageId of this.store.messageIdsOf(id)) this.deleteMessage(messageId, undefined, false);
     this.store.deleteConversation(id);
     this.cancelTranslationJobsForChat(id);
     this.conversations = this.conversations.filter((c) => c.id !== id);
