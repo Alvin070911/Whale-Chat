@@ -1,7 +1,7 @@
 import { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
-import { createHash, timingSafeEqual } from "node:crypto";
-import { closeSync, createReadStream, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { closeSync, createReadStream, existsSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
 import type { Duplex } from "node:stream";
@@ -165,7 +165,17 @@ export class MediaHttpServer {
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
     const id = createHash("sha256").update(bytes).digest("hex");
     const file = path.join(this.options.mediaDir, id);
-    if (!existsSync(file)) writeFileSync(file, bytes);
+    if (!existsSync(file)) {
+      // Publish only complete content-addressed files. A disk-full/process crash
+      // must not leave a partial file under the final SHA-256 name.
+      const temporary = path.join(this.options.mediaDir, "." + id + "." + randomUUID() + ".tmp");
+      try {
+        writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
+        renameSync(temporary, file);
+      } finally {
+        try { unlinkSync(temporary); } catch { /* renamed or already cleaned */ }
+      }
+    }
     const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
     this.options.store.saveMedia(record);
     return record;
