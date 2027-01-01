@@ -17,12 +17,15 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -33,6 +36,24 @@ import java.util.concurrent.atomic.AtomicReference
 class WhaleClientDeletionSyncInstrumentedTest {
     private val context: Context
         get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private fun startPinnedTlsServer(server: MockWebServer, prefs: AppPrefs) {
+        val certificate = HeldCertificate.Builder()
+            .addSubjectAlternativeName("localhost")
+            .build()
+        val serverCertificates = HandshakeCertificates.Builder()
+            .heldCertificate(certificate)
+            .build()
+        server.useHttps(serverCertificates.sslSocketFactory(), false)
+        server.start()
+
+        val fingerprint = MessageDigest.getInstance("SHA-256")
+            .digest(certificate.certificate().encoded)
+            .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        prefs.host = server.hostName
+        prefs.port = server.port
+        prefs.tlsCertSha256Fingerprint = fingerprint
+    }
 
     private fun message(id: String, sequence: Long) = ChatMessage(
         id = id,
@@ -135,9 +156,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                     },
                 ),
             )
-            server.start()
-            prefs.host = server.hostName
-            prefs.port = server.port
+            startPinnedTlsServer(server, prefs)
             prefs.deviceId = "instrumented-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -216,9 +235,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                     },
                 ),
             )
-            server.start()
-            prefs.host = server.hostName
-            prefs.port = server.port
+            startPinnedTlsServer(server, prefs)
             prefs.deviceId = "storage-failure-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -278,9 +295,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                     ),
                 )
             }
-            server.start()
-            prefs.host = server.hostName
-            prefs.port = server.port
+            startPinnedTlsServer(server, prefs)
             prefs.deviceId = "reconnect-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
@@ -332,9 +347,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                     },
                 ),
             )
-            server.start()
-            prefs.host = server.hostName
-            prefs.port = server.port
+            startPinnedTlsServer(server, prefs)
             prefs.deviceId = "dispose-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
