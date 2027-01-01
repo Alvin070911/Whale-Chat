@@ -607,6 +607,7 @@ describe("host-node 与手机端协议互通", () => {
     other.send({ type: "delete", messageId: pcMessage.id, chatId: pcMessage.chatId });
     await sender.waitFor("delete");
     await other.waitFor("delete");
+    expect(other.take("delete")).toHaveLength(1);
     expect(host.store.messageById(pcMessage.id)).toBeNull();
     expect(host.store.hasDeletion(pcMessage.id)).toBe(true);
 
