@@ -8,8 +8,19 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { resolveHostDataDir } from "./host-data-dir.js";
 import { fileURLToPath } from "node:url";
+import {
+  isOfficialReleaseFeedUrl,
+  isTrustedGitHubAssetResponseUrl,
+  normalizeSignerThumbprint,
+  validateUpdateManifest,
+} from "./update-security.js";
 
 declare const __dirname: string;
+declare const __WHALECHAT_EXPECTED_SIGNER_THUMBPRINT__: string;
+
+const EXPECTED_WINDOWS_SIGNER_THUMBPRINT = normalizeSignerThumbprint(
+  __WHALECHAT_EXPECTED_SIGNER_THUMBPRINT__,
+);
 
 app.setName("WhaleChat");
 // 注意：不要再加 --mute-audio 或 setAudioMuted(true)。
@@ -641,26 +652,61 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
 
   ipcMain.handle("update:check", async (_event, feedUrl: string) => {
     try {
-      if (!feedUrl) return { ok: false, reason: "还没填更新地址" };
+      if (!isOfficialReleaseFeedUrl(feedUrl)) {
+        return { ok: false, reason: "更新源必须使用 Whale-Chat 官方 GitHub Releases 地址" };
+      }
+      if (!/^[A-F0-9]{40}$/.test(EXPECTED_WINDOWS_SIGNER_THUMBPRINT)) {
+        return { ok: false, reason: "当前安装包没有内置可信的 Windows 发布者证书指纹，拒绝自动更新" };
+      }
       const response = await fetch(feedUrl, { cache: "no-store" });
       if (!response.ok) return { ok: false, reason: "拉取失败 " + response.status };
-      const info = (await response.json()) as { version?: string; url?: string; sha256?: string; notes?: string };
-      if (!info.version || !info.url) return { ok: false, reason: "latest.json 缺少 version/url" };
+      if (!isTrustedGitHubAssetResponseUrl(response.url || feedUrl)) {
+        return { ok: false, reason: "更新清单响应被重定向到非可信地址" };
+      }
+      const validation = validateUpdateManifest(
+        await response.json(),
+        EXPECTED_WINDOWS_SIGNER_THUMBPRINT,
+      );
+      if (!validation.ok) return { ok: false, reason: validation.reason };
+      const info = validation.manifest;
       const current = app.getVersion();
       if (compareVersion(info.version, current) <= 0) {
         return { ok: true, upToDate: true, version: current };
       }
-      const download = await fetch(info.url);
+      const download = await fetch(info.url, { cache: "no-store" });
       if (!download.ok) return { ok: false, reason: "下载失败 " + download.status };
-      const buffer = Buffer.from(await download.arrayBuffer());
-      if (info.sha256) {
-        const actual = createHash("sha256").update(buffer).digest("hex");
-        if (actual.toLowerCase() !== info.sha256.toLowerCase()) {
-          return { ok: false, reason: "安装包校验失败" };
-        }
+      if (!isTrustedGitHubAssetResponseUrl(download.url || info.url)) {
+        return { ok: false, reason: "安装包下载被重定向到非可信地址" };
       }
+      const buffer = Buffer.from(await download.arrayBuffer());
+      if (buffer.byteLength === 0 || buffer.byteLength > 512 * 1024 * 1024) {
+        return { ok: false, reason: "安装包大小无效" };
+      }
+      const actual = createHash("sha256").update(buffer).digest("hex");
+      if (actual.toLowerCase() !== info.sha256.toLowerCase()) {
+        return { ok: false, reason: "安装包 SHA-256 校验失败" };
+      }
+
       const target = path.join(app.getPath("temp"), "WhaleChatSetup-" + info.version + ".exe");
       writeFileSync(target, buffer);
+      try {
+        if (process.platform !== "win32") throw new Error("Authenticode verification is available only on Windows");
+        const escapedPath = target.replace(/'/g, "''");
+        const expectedThumbprint = EXPECTED_WINDOWS_SIGNER_THUMBPRINT;
+        const command =
+          "$signature = Get-AuthenticodeSignature -LiteralPath '" + escapedPath + "'; " +
+          "if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or " +
+          "$signature.SignerCertificate.Thumbprint.ToUpperInvariant() -ne '" + expectedThumbprint + "') { exit 1 }; exit 0";
+        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+          encoding: "utf8",
+          timeout: 20000,
+          windowsHide: true,
+          stdio: "pipe",
+        });
+      } catch {
+        rmSync(target, { force: true });
+        return { ok: false, reason: "安装包 Authenticode 签名或发布者证书验证失败" };
+      }
       quitting = true;
       spawn(target, ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], { detached: true, stdio: "ignore" }).unref();
       setTimeout(() => quitApp(), 800);
