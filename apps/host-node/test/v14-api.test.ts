@@ -199,7 +199,7 @@ describe("API error redaction", () => {
 describe("local log redaction", () => {
   it("redacts authentication secrets and flattens attacker-controlled line breaks", async () => {
     const { host } = await boot();
-    const beforeCount = readFileSync(host.paths.logPath, "utf8").split(/\\r?\\n/).filter(Boolean).length;
+    const beforeCount = readFileSync(host.paths.logPath, "utf8").split(/\r?\n/).filter(Boolean).length;
     log(host.paths, [
       "Authorization: Bearer bearer-secret-material-12345",
       "x-whale-token: local-api-token-secret",
