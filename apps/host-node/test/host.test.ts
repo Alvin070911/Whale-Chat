@@ -1548,7 +1548,7 @@ describe("host-node 与手机端协议互通", () => {
       expect(restored.store.getMedia(media.id)).toMatchObject({ id: media.id, size: mediaBytes.length });
       expect(restored.store.listPhotos().some((photo) => photo.mediaId === media.id)).toBe(true);
       expect(existsSync(path.join(restored.paths.mediaDir, media.id))).toBe(true);
-      expect(statSync(targetDir).mode & 0o077).toBe(0);
+      if (process.platform !== "win32") expect(statSync(targetDir).mode & 0o077).toBe(0);
 
       await restored.dispose();
       restored = null;
