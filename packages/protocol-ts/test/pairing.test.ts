@@ -45,5 +45,8 @@ describe("TLS-bound QR pairing payload", () => {
     expect(() => parsePairing(base + "&h=192.168.1.21")).toThrow(/重复/);
     expect(() => parsePairing(base + "&t=other-token")).toThrow(/重复/);
     expect(() => parsePairing(base + "&k=other-key")).toThrow(/重复/);
+    expect(() => parsePairing(base + "&p=47801")).toThrow(/重复/);
+    expect(() => parsePairing(base.replace("p=47800", "p=047800"))).toThrow(/端口/);
+    expect(() => parsePairing(base.replace("p=47800", "p=%2047800"))).toThrow(/端口/);
   });
 });

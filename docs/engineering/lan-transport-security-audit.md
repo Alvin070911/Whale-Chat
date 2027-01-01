@@ -100,6 +100,7 @@ On Windows, the default host data directory is under the current user's AppData 
 ## Remaining acceptance gates
 
 - The commit under test must pass the Node/Host, protocol, Android unit, Android emulator instrumentation, desktop/UI and dependency-audit jobs. A successful job from an earlier SHA is not a substitute.
+- CI now includes a Windows Host regression job to run the Host suite, bundle the Host runtime on Windows and inspect the private-key ACL beneath the runner's per-user AppData directory. This checks the default Windows storage model; it does not prove arbitrary user-supplied custom data paths are private.
 - Run a packaged Windows host smoke test covering first certificate creation, restart persistence, concurrent start prevention, certificate-file loss, listener binding and explicit re-pair after rotation.
 - Run a physical Android device smoke test covering QR pairing, WSS reconnect, media upload/download, decoration assets, IP change and wrong-certificate rejection. Emulator/unit coverage is useful but does not replace testing on an actual Android device and target Wi-Fi stack.
 - Verify that custom Windows data directories have restrictive ACLs before storing the host private key there.

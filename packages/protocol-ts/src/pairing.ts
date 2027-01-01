@@ -71,8 +71,8 @@ export function parsePairing(raw: string): PairingPayload {
   if (fingerprints.length !== 1 || !/^[a-f0-9]{64}$/.test(fingerprint)) {
     throw new ProtocolError("配对二维码缺少或包含无效的 TLS 证书指纹，请重新扫码", "qr");
   }
-  const port = Number(portText);
-  if (!portText || !Number.isInteger(port) || port <= 0 || port > 65535) {
+  const port = portText && /^[1-9][0-9]{0,4}$/.test(portText) ? Number(portText) : Number.NaN;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new ProtocolError("配对端口不合法", "qr");
   }
   return {

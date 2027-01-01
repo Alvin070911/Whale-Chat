@@ -37,7 +37,8 @@ data class PairingPayload(
             fun single(name: String): String? = parameters[name]?.singleOrNull()
 
             val host = single("h")
-            val port = single("p")?.toIntOrNull()
+            val portText = single("p")
+            val port = portText?.takeIf { it.matches(Regex("^[1-9][0-9]{0,4}$")) }?.toIntOrNull()
             val token = single("t")
             val key = single("k")
             val fingerprint = single("f")?.lowercase(Locale.ROOT)

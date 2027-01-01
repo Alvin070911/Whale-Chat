@@ -44,6 +44,47 @@ jobs:
       - name: Audit npm dependency advisories
         run: npm audit --registry=https://registry.npmjs.org/ --audit-level=high
 
+
+  host-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Use current npm lockfile resolver
+        run: npm install --global npm@11
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build --workspace @whale/protocol
+      - run: npm run build:host
+      - name: Run Host regression suite on Windows
+        run: npm run test --workspace @whale/host
+      - name: Verify default Windows AppData TLS key ACL
+        shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:APPDATA "WhaleChat-TLS-CI-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+          $env:WHALE_DATA_DIR = $testRoot
+          node --input-type=module -e "import { loadOrCreateHostTlsIdentity } from './apps/host-node/dist/tls-identity.js'; await loadOrCreateHostTlsIdentity(process.env.WHALE_DATA_DIR)"
+          $keyFile = Join-Path $testRoot "host-tls.key.pem"
+          $acl = Get-Acl $keyFile
+          $broadSids = @("S-1-1-0", "S-1-5-11", "S-1-5-32-545")
+          $unsafe = @($acl.Access | Where-Object {
+            if ($_.AccessControlType -ne "Allow") { return $false }
+            $sid = $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            return ($sid -in $broadSids) -and ($_.FileSystemRights.ToString() -match "Read|Write|Modify|FullControl")
+          })
+          if ($unsafe.Count -gt 0) {
+            $unsafe | Format-Table IdentityReference, FileSystemRights, AccessControlType
+            throw "Host TLS private key ACL grants access to a broad Windows principal"
+          }
+          Remove-Item -Recurse -Force $testRoot
+      - name: Bundle the Host service on Windows
+        working-directory: apps/desktop-ui
+        run: node scripts/bundle-host.mjs
+
   android:
     # Use the hosted runner's KVM acceleration. Forcing the emulator into TCG
     # caused the API 35 image to remain unbooted until the 15-minute boot timeout.

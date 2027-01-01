@@ -66,4 +66,17 @@ class PairingPayloadTest {
             PairingPayload.parse("$validQr&k=other")
         }
     }
+
+    @Test
+    fun rejectsNonCanonicalPorts() {
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse(validQr.replace("p=47800", "p=047800"))
+        }
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse(validQr.replace("p=47800", "p=%2047800"))
+        }
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse("$validQr&p=47801")
+        }
+    }
 }
