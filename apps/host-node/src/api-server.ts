@@ -190,6 +190,16 @@ export class LocalApiServer {
       return;
     }
 
+    if (request.method === "POST" && route === "/security/api-token/rotate") {
+      try {
+        const token = this.host.rotateApiToken();
+        this.json(response, 200, { ok: true, token });
+      } catch {
+        this.json(response, 500, { error: "无法安全轮换本地 API 令牌" });
+      }
+      return;
+    }
+
     if (request.method === "GET" && (route === "/" || route === "/health")) {
       this.json(response, 200, this.host.health());
       return;
