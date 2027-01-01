@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, appendFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, appendFileSync, existsSync, lstatSync } from "node:fs";
 import { secureWindowsDataDirectory } from "./windows-acl.js";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -47,6 +47,12 @@ export function resolvePaths(root = defaultDataDir()): HostPaths {
   // Chat history, pairing credentials, media and private keys are local user data.
   // Keep the WhaleChat data tree private on POSIX even when the user's umask is permissive.
   mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") {
+    const rootInfo = lstatSync(paths.root);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
+      throw new Error("WhaleChat data directory must be a real directory, not a Windows reparse point");
+    }
+  }
   mkdirSync(paths.mediaDir, { recursive: true, mode: 0o700 });
   mkdirSync(paths.tmpDir, { recursive: true, mode: 0o700 });
   mkdirSync(path.dirname(paths.logPath), { recursive: true, mode: 0o700 });
