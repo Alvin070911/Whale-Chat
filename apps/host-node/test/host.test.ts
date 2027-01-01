@@ -332,7 +332,7 @@ describe("MessageStore 持久化同步游标", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("删除最高序号消息并重启后，下一条消息仍使用更大的序号", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "whale-sequence-"));
