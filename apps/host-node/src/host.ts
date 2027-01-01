@@ -2624,7 +2624,9 @@ export class HostService extends EventEmitter {
 
   /** A paired phone may delete only messages authored by that exact device. */
   private canDeviceDeleteMessage(message: WhaleMessage, deviceId: string): boolean {
-    if (message.sender !== "mobile") return false;
+    // Host/AI messages remain deletable from a paired phone as in the existing
+    // single-account chat model. Isolation applies between independently paired phones.
+    if (message.sender !== "mobile") return true;
     if (message.senderId) return message.senderId === deviceId;
     // Legacy messages predate per-device sender IDs. They are attributable only
     // while exactly one device is paired; once multi-device, fail closed.
