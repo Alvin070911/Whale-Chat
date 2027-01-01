@@ -23,6 +23,19 @@ class PairingPayloadTest {
     }
 
     @Test
+    fun rejectsNonPairUrisAndAmbiguousRequiredParameters() {
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse(validQr.replace("whale://pair", "whale://other"))
+        }
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse("$validQr&h=192.168.1.21")
+        }
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse(validQr + "#unexpected")
+        }
+    }
+
+    @Test
     fun rejectsMalformedOrDuplicateTlsFingerprints() {
         assertThrows(ProtocolException::class.java) {
             PairingPayload.parse(validQr.replace(fingerprint, "xyz"))
