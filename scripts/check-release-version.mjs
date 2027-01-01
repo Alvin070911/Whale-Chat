@@ -4,7 +4,7 @@ import path from "node:path";
 const root = path.resolve(import.meta.dirname, "..");
 const read = (file) => readFileSync(path.join(root, file), "utf8");
 const fail = (message) => {
-  console.error(\`Release version check failed: \${message}\`);
+  console.error("Release version check failed: " + message);
   process.exitCode = 1;
 };
 
@@ -27,7 +27,7 @@ for (const [label, actual] of [
   ["Windows installer", installerVersion],
 ]) {
   if (actual !== expectedVersion) {
-    fail(\`\${label} is \${actual ?? "missing"}, expected \${expectedVersion}\`);
+    fail(label + " is " + (actual ?? "missing") + ", expected " + expectedVersion);
   }
 }
 
@@ -35,20 +35,22 @@ if (!androidVersionCode || Number(androidVersionCode) < 1) {
   fail("Android versionCode must be a positive integer");
 }
 
-if (!releaseNotes.startsWith(\`# 鲸聊 WhaleChat v\${expectedVersion} \`)) {
-  fail(\`RELEASE_NOTES.md heading must identify v\${expectedVersion}\`);
+if (!releaseNotes.startsWith("# 鲸聊 WhaleChat v" + expectedVersion + " ")) {
+  fail("RELEASE_NOTES.md heading must identify v" + expectedVersion);
 }
 
-const platformSummary = \`桌面 / 主机 / 安装包 **\${expectedVersion}**；Android **\${expectedVersion}**（versionCode **\${androidVersionCode}**）\`;
+const platformSummary = "桌面 / 主机 / 安装包 **" + expectedVersion + "**；Android **" +
+  expectedVersion + "**（versionCode **" + androidVersionCode + "**）";
 if (!releaseNotes.includes(platformSummary)) {
   fail("RELEASE_NOTES.md platform/versionCode summary does not match build configuration");
 }
 
-const apkInstructions = \`whalechat-kotlin-\${expectedVersion}.apk\`;
+const apkInstructions = "whalechat-kotlin-" + expectedVersion + ".apk";
 if (!releaseNotes.includes(apkInstructions) ||
-    !releaseNotes.includes(\`versionName \${expectedVersion} / versionCode \${androidVersionCode}\`)) {
+    !releaseNotes.includes("versionName " + expectedVersion + " / versionCode " + androidVersionCode)) {
   fail("RELEASE_NOTES.md Android download instructions do not match build configuration");
 }
 
 if (process.exitCode) process.exit(process.exitCode);
-console.log(\`Release versions are consistent: \${expectedVersion} (Android versionCode \${androidVersionCode}).\`);
+console.log("Release versions are consistent: " + expectedVersion +
+  " (Android versionCode " + androidVersionCode + ").");
