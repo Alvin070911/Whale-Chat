@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const root = mkdtempSync(path.join(tmpdir(), "whalechat-packaged-host-"));
+const activeChildren = new Set();
 const bundle = path.resolve("build/WhaleChat-win32-x64/resources/host.mjs");
 if (!existsSync(bundle)) throw new Error("Packaged Host bundle is missing: " + bundle);
 
@@ -25,6 +26,8 @@ function startHost() {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  activeChildren.add(child);
+  child.once("exit", () => activeChildren.delete(child));
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
@@ -140,7 +143,7 @@ try {
   if (media.status !== 200 || media.body !== "whalechat-media") throw new Error("Packaged HTTPS media listener smoke failed");
   if (denied.status !== 401 || allowed.status !== 200) throw new Error("Packaged loopback API authentication smoke failed");
 
-  const rotatedResponse = await get("http://127.0.0.1:" + first.api + "/security/api-token/rotate", {});
+  const rotatedResponse = await get("http://127.0.0.1:" + first.api + "/security/api-token/rotate", { "x-whale-token": token });
   // Rotation is POST-only; issue the authenticated POST separately below.
   const rotate = await new Promise((resolve, reject) => {
     const request = httpRequest("http://127.0.0.1:" + first.api + "/security/api-token/rotate", {
@@ -184,5 +187,7 @@ try {
   await waitExit(rotatedProcess.child);
   process.stdout.write("Packaged Host smoke passed: WSS/HTTPS, loopback API auth, token rotation, TLS persistence, fail-closed loss and explicit certificate rotation.\n");
 } finally {
+  for (const child of activeChildren) child.kill();
+  await new Promise((resolve) => setTimeout(resolve, 250));
   rmSync(root, { recursive: true, force: true });
 }
