@@ -114,8 +114,18 @@ class AppPrefs(context: Context) {
             .remove("tlsCertSha256Fingerprint")
             .remove("masterKey")
             .remove("masterKey.enc")
+            .remove("hostSyncCursor")
             .commit()
     }
+
+    /** Highest Host cursor fully confirmed by this device, independent of local-only rows. */
+    var hostSyncCursor: Long
+        get() = prefs.getLong("hostSyncCursor", 0L).coerceAtLeast(0L)
+        set(value) {
+            check(prefs.edit().putLong("hostSyncCursor", value.coerceAtLeast(0L)).commit()) {
+                "无法保存主机同步游标"
+            }
+        }
 
     var host: String
         get() = prefs.getString("host", "") ?: ""

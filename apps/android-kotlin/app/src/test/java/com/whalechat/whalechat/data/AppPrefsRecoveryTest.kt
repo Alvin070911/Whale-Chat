@@ -123,6 +123,19 @@ class AppPrefsRecoveryTest {
     }
 
     @Test
+    fun hostSyncCursorPersistsSeparatelyAndIsClearedWhenPairingIsRemoved() {
+        val prefs = prefs()
+        prefs.hostSyncCursor = 7L
+        assertEquals(7L, prefs.hostSyncCursor)
+
+        val reopened = AppPrefs(context)
+        assertEquals(7L, reopened.hostSyncCursor)
+
+        reopened.clearPairing()
+        assertEquals(0L, reopened.hostSyncCursor)
+    }
+
+    @Test
     fun legacyPairingWithoutTlsFingerprintIsNotConsideredPaired() {
         val prefs = prefs()
         prefs.deviceId = "legacy-device"

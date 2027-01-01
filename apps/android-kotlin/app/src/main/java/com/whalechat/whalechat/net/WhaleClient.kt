@@ -1013,6 +1013,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         pendingClientNonce = null
         prefs.host = payload.host
         prefs.port = payload.port
+        prefs.hostSyncCursor = 0L
         prefs.hostPublicKey = payload.publicKeyBase64
         prefs.tlsCertSha256Fingerprint = payload.tlsCertSha256Fingerprint
         replaceHttpClientForPin(payload.tlsCertSha256Fingerprint)
@@ -1114,10 +1115,10 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         name = prefs.deviceName,
                         platform = "android",
                         appVersion = "1.5.0",
-                        since = maxSeq,
+                        since = prefs.hostSyncCursor,
                         clientNonceBase64 = Base64.encode(clientNonce),
                         proofBase64 = Base64.encode(proof),
-                        lastMessageId = store.messageIdAtSeq(maxSeq),
+                        lastMessageId = store.messageIdAtSeq(prefs.hostSyncCursor),
                         deletionGeneration = deletionCheckpoint.generation,
                         deletionCursor = deletionCheckpoint.sequence,
                         fullSyncPending = store.fullSyncPending(),
@@ -1328,8 +1329,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 if (pendingFullSyncReset) {
                     syncPageCursor = 0L
                     send(Wire.syncRequest(syncPageCursor))
-                } else if (cursor > maxSeq) {
-                    syncPageCursor = maxSeq
+                } else if (cursor > prefs.hostSyncCursor) {
+                    syncPageCursor = prefs.hostSyncCursor
                     send(Wire.syncRequest(syncPageCursor))
                 }
                 // A 0.4 host gates ordinary requests until the complete deletion
@@ -1447,6 +1448,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         fullHistoryPagesComplete = true
                         sendFullSyncCompleteIfReady()
                     } else {
+                        // Persist only the Host-confirmed cursor. Local-only rows may
+                        // have larger seq values and must never advance this checkpoint.
+                        prefs.hostSyncCursor = syncTargetCursor
                         // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
                         refreshTranslations(null)
                     }
@@ -1459,6 +1463,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 if (fullSyncInProgress && generation != null &&
                     generation == syncTargetGeneration && cursor == syncTargetCursor) {
                     store.setFullSyncPending(false)
+                    prefs.hostSyncCursor = syncTargetCursor
                     fullSyncInProgress = false
                     syncTargetGeneration = null
                     flushPendingWelcomeServices()
