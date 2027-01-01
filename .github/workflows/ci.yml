@@ -94,8 +94,8 @@ jobs:
               $acl = Get-Acl -LiteralPath $target
               $ownerSid = $acl.Owner
               try { $ownerSid = ([Security.Principal.NTAccount]$ownerSid).Translate([Security.Principal.SecurityIdentifier]).Value } catch {}
-              if ($ownerSid -ne $allowedSids[0]) {
-                throw "Host data tree entry is not owned by the current user: $target"
+              if ($ownerSid -notin $allowedSids) {
+                throw "Host data tree entry is owned by an untrusted principal: $target"
               }
               $entries = @($acl.Access)
               if (-not $acl.AreAccessRulesProtected) {
