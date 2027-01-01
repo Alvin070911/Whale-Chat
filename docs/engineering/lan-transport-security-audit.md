@@ -105,3 +105,41 @@ On Windows, `resolvePaths()` now secures the complete data tree before Host cred
 - Run a packaged Windows host smoke test covering first certificate creation, restart persistence, concurrent start prevention, certificate-file loss, listener binding and explicit re-pair after rotation.
 - Run a physical Android device smoke test covering QR pairing, WSS reconnect, media upload/download, decoration assets, IP change and wrong-certificate rejection. Emulator/unit coverage is useful but does not replace testing on an actual Android device and target Wi-Fi stack.
 - P0 Windows custom-data-directory ACL enforcement and regression coverage are implemented; acceptance depends on the exact Codex commit passing the Windows CI job.
+
+
+## P1/P2/P3 hardening follow-up (2027-01-01)
+
+### P1 — local API media exposure and packaged Host
+
+- The Electron local API remains bound exclusively to `127.0.0.1`. All state/data routes continue to require `x-whale-token`; only GET/HEAD content-addressed media and bundled decoration assets remain public so renderer `<img>` elements can load without custom headers.
+- Local `/media/{id}` accepts only lowercase SHA-256 identifiers and requires a matching media record/file. It retains signature-derived MIME, `nosniff`, sandbox CSP, private/no-store caching and inline display only for verified raster images.
+- Removed wildcard `Access-Control-Allow-Origin: *` from local `/media/{id}` responses. Normal image display does not require CORS, while arbitrary web origins can no longer script-read media responses through wildcard CORS. The media ID is a content address, not an authorization credential; local machine access remains a deliberate renderer compatibility boundary.
+- Regression coverage now checks that an image URL remains usable without an API token, an attacker Origin receives no wildcard CORS permission, malformed IDs return 404, and ordinary API data still requires the token.
+- Added a Windows CI smoke test against the actual bundled `resources/host.mjs`: first startup, WSS and HTTPS listeners, loopback API authentication, API token rotation, certificate fingerprint persistence across restart, refusal of a partial TLS identity, and explicit certificate rotation producing a new fingerprint.
+- Still requires owner-side acceptance on the final Windows installer/package, because CI exercises the bundled Host runtime but does not validate every installed Electron packaging/signing/upgrade path.
+- Still requires a physical Android phone on the target Wi-Fi network for QR pairing, WSS reconnect, upload/download, decoration assets, host IP change, Wi-Fi roaming, wrong-certificate rejection and long-offline recovery. Emulator CI is not a substitute for this device/network acceptance.
+
+### P2 — media and HTTP resource controls
+
+- Media uploads remain capped at 200 MiB. An oversized declared Content-Length is rejected before buffering begins; actual streamed bytes remain independently bounded by `readBody`.
+- At most one media upload is buffered at a time. Additional upload attempts receive HTTP 503 with `Retry-After: 2`; rejected bodies are drained without application-level buffering.
+- The media HTTPS listener now bounds headers to 15 seconds, request-body reception to 120 seconds, keep-alive to 5 seconds and accepted sockets to 32.
+- The loopback API bounds headers to 15 seconds, request-body reception to 120 seconds, keep-alive to 5 seconds and accepted sockets to 64. SSE response streams remain open; requestTimeout governs request-body reception rather than the lifetime of the response stream.
+- Content-addressed media files are written to unique same-directory temporary files and renamed to their final SHA-256 name only after the complete write succeeds. A failed write therefore cannot publish a partially written file under the final content ID.
+- Existing 128 KiB limits on media control JSON routes, response-close stream cancellation, request-abort handling, socket cleanup on shutdown and bounded link-preview fetch deadlines remain enabled.
+- Added regression coverage for early Content-Length rejection and concurrent upload back-pressure. Aggregate media-disk quota and long-duration physical-device throughput/DoS testing remain operational acceptance items; no destructive automatic media eviction or arbitrary lifetime TTL has been introduced.
+
+### P3 — credential lifecycle and recovery
+
+- Added authenticated `POST /security/api-token/rotate`. It writes a new 192-bit random token to a same-directory temporary file, atomically replaces the persisted token file, updates the in-memory token, and returns the new token only to the caller authenticated with the previous token. The previous token is invalid immediately; token values are not logged.
+- Added regression coverage for unauthenticated rotation rejection, new-token format/persistence, old-token rejection and new-token acceptance.
+- DeepSeek API credentials remain in a separate private file, are not included in settings snapshots or health responses, and are represented in UI state only by a last-four-character hint. Existing tests cover restart persistence, replacement and explicit clearing.
+- TLS identity remains persistent and pinned. Missing one half of the certificate/key pair, invalid/expired identity or mismatched key/certificate fails closed; rotation requires deleting both files and re-pairing all Android devices. The documented backup/restore procedure must preserve both TLS files together with the data directory if device pairings are to remain valid.
+- POSIX private-key/API-token permissions and Windows data-tree ACL enforcement remain active. Windows packaged smoke now verifies TLS persistence, partial-loss refusal, explicit rotation and API-token revocation.
+- Remaining P3 acceptance: exercise backup/restore on a clean second host, verify all devices remain paired only when the original TLS identity is restored, verify all devices fail closed and re-pair after explicit certificate rotation, and inspect real support/diagnostic bundles for accidental secret disclosure.
+
+### Current acceptance boundary
+
+- Cloud-side implementation and regression coverage above are committed only to `Codex`; the exact latest commit must pass the full CI matrix before code acceptance.
+- CI cannot prove physical Android Wi-Fi behavior or the final end-user Windows installer upgrade path. Those remain explicit manual device/package acceptance gates; they must not be reported as passed based on emulator or bundle-only tests.
+- PR #7 remains open and unmerged. No changes are made to `main`.
