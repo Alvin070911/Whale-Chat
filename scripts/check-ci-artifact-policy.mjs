@@ -16,9 +16,7 @@ if (uploadMatches.length !== 1) {
 const uploadIndex = uploadMatches[0].index ?? -1;
 const stepStart = workflow.lastIndexOf("      - name:", uploadIndex);
 const nextStep = workflow.indexOf("\n      - name:", uploadIndex + 1);
-const nextJob = workflow.indexOf("\n  ", uploadIndex + 1);
-const ends = [nextStep, nextJob].filter((value) => value >= 0);
-const stepEnd = ends.length ? Math.min(...ends) : workflow.length;
+const stepEnd = nextStep >= 0 ? nextStep : workflow.length;
 if (stepStart < 0) fail("diagnostic upload must have an explicit step name");
 const block = workflow.slice(stepStart, stepEnd);
 if (!/^      - name: Upload Android instrumentation diagnostics$/m.test(block)) {
