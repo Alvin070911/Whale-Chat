@@ -25,6 +25,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -437,6 +438,91 @@ class WhaleClientDeletionSyncInstrumentedTest {
             runCatching { server.shutdown() }
             prefs.clearPairing()
             context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun mediaUploadAndDownloadUsePinnedHttpsAndRejectCorruptedContent() {
+        val payload = ByteArray(96 * 1024) { index -> ((index * 31) % 251).toByte() }
+        val mediaId = MessageDigest.getInstance("SHA-256")
+            .digest(payload)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val corruptedPayload = payload.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 0x7f).toByte() }
+        val master = ByteArray(64) { (it * 7 + 3).toByte() }
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        val server = MockWebServer()
+        val target = java.io.File(context.cacheDir, "media_$mediaId")
+        val temporary = java.io.File(context.cacheDir, "media_$mediaId.part")
+        target.delete()
+        temporary.delete()
+        var client: WhaleClient? = null
+
+        try {
+            server.enqueue(MockResponse().setBody("""{"id":"$mediaId"}"""))
+            server.enqueue(MockResponse().setBody(Buffer().write(corruptedPayload)))
+            server.enqueue(MockResponse().setBody(Buffer().write(payload)))
+            startPinnedTlsServer(server, prefs)
+            prefs.mediaPort = server.port
+            prefs.deviceId = "media-transfer-device"
+            prefs.hostPublicKey = "pinned-test-host-key"
+            prefs.saveMaster(master)
+
+            val whaleClient = WhaleClient(context, prefs, store)
+            client = whaleClient
+            val uploadedId = kotlinx.coroutines.runBlocking {
+                whaleClient.upload(payload, "fixture.bin", "application/octet-stream")
+            }
+            assertEquals(mediaId, uploadedId)
+
+            val uploadRequest = server.takeRequest(10, TimeUnit.SECONDS)
+                ?: error("HTTPS media upload request was not received")
+            assertTrue("media upload must use HTTPS", uploadRequest.requestUrl?.isHttps == true)
+            assertEquals("/upload", uploadRequest.requestUrl?.encodedPath)
+            assertEquals(
+                "Bearer " + Base64.encode(Crypto.deriveMediaToken(master)),
+                uploadRequest.getHeader("Authorization"),
+            )
+            assertArrayEquals(payload, uploadRequest.body.readByteArray())
+
+            val corruptError = kotlinx.coroutines.runBlocking {
+                runCatching { whaleClient.download(mediaId, "fixture.bin") }.exceptionOrNull()
+            }
+            assertTrue(
+                "corrupt media response must fail the SHA-256 check: $corruptError",
+                corruptError?.message.orEmpty().contains("媒体完整性校验失败"),
+            )
+            assertFalse("failed download must remove its temporary file", temporary.exists())
+            assertFalse("failed download must not leave a cache entry", target.exists())
+
+            val downloaded = kotlinx.coroutines.runBlocking {
+                whaleClient.download(mediaId, "fixture.bin")
+            }
+            assertEquals(mediaId, MessageDigest.getInstance("SHA-256")
+                .digest(downloaded.readBytes())
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) })
+            assertArrayEquals(payload, downloaded.readBytes())
+
+            val corruptRequest = server.takeRequest(10, TimeUnit.SECONDS)
+                ?: error("first HTTPS media download request was not received")
+            val validRequest = server.takeRequest(10, TimeUnit.SECONDS)
+                ?: error("retry HTTPS media download request was not received")
+            for (request in listOf(corruptRequest, validRequest)) {
+                assertTrue("media download must use HTTPS", request.requestUrl?.isHttps == true)
+                assertEquals("/media/$mediaId", request.requestUrl?.encodedPath)
+                assertEquals(
+                    "Bearer " + Base64.encode(Crypto.deriveMediaToken(master)),
+                    request.getHeader("Authorization"),
+                )
+            }
+        } finally {
+            client?.dispose()
+            target.delete()
+            temporary.delete()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
         }
     }
 }
