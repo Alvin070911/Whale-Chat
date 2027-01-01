@@ -2187,9 +2187,15 @@ export class HostService extends EventEmitter {
       ? this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0)
       : null;
     const messageCursorAhead = Number.isSafeInteger(hello.since) && hello.since > this.maxSeq;
+    const messageAtClientCursor = Number.isSafeInteger(hello.since) && hello.since > 0
+      ? this.store.messageIdAtSeq(hello.since)
+      : null;
+    const messageCursorIdentityMismatch = Boolean(
+      hello.lastMessageId && messageAtClientCursor && hello.lastMessageId !== messageAtClientCursor,
+    );
     const forgedDeletionCursor =
       validation?.reason === "ahead-of-ack" && hello.deletionGeneration === ledger.generation;
-    if (usesDeletionBarrier && (messageCursorAhead || forgedDeletionCursor)) {
+    if (usesDeletionBarrier && (messageCursorAhead || forgedDeletionCursor || messageCursorIdentityMismatch)) {
       // A host DB restored from an older backup, or a peer claiming a cursor the
       // host never delivered, starts a new epoch. Preserve permanent deleted IDs
       // and force every modern peer through a fresh full snapshot.
@@ -2198,7 +2204,8 @@ export class HostService extends EventEmitter {
       validation = this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0);
     }
     const fullSyncRequired = usesDeletionBarrier && (
-      !validation?.valid || messageCursorAhead || forgedDeletionCursor || hello.fullSyncPending === true
+      !validation?.valid || messageCursorAhead || forgedDeletionCursor ||
+      messageCursorIdentityMismatch || hello.fullSyncPending === true
     );
     const deletionSyncRequired = usesDeletionBarrier && (fullSyncRequired || (hello.deletionCursor ?? 0) < ledger.currentSequence);
     if (usesDeletionBarrier && validation?.valid && hello.deletionGeneration) {
@@ -2246,6 +2253,7 @@ export class HostService extends EventEmitter {
         deletionFence: ledger.compactedThrough,
         deletionSyncRequired,
         fullSyncRequired,
+        preserveLocalHistory: fullSyncRequired,
       } : {}),
     });
     if (usesDeletionBarrier) {

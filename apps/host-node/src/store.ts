@@ -1521,6 +1521,11 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return rows.map((row) => row.id);
   }
 
+  messageIdAtSeq(sequence: number): string | null {
+    const row = this.db.prepare("SELECT id FROM messages WHERE seq = ? ORDER BY rowid DESC LIMIT 1").get(sequence) as { id: string } | undefined;
+    return row?.id ?? null;
+  }
+
   messageById(id: string): WhaleMessage | null {
     const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
     return row ? rowToMessage(row) : null;
