@@ -1,10 +1,16 @@
 package com.whalechat.whalechat.data
 
 import android.content.Context
+import android.os.Build
+import android.security.keystore.KeyInfo
+import android.util.Log
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.protocol.Base64
 import com.whalechat.whalechat.protocol.Crypto
+import java.security.KeyStore
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -99,5 +105,52 @@ class AppPrefsKeyMaterialInstrumentedTest {
         assertNull(raw.getString("masterKey.enc", null))
         assertNull(prefs.master())
         assertArrayEquals(privateKey, prefs.privateKey())
+    }
+
+    @Test
+    fun reportsKeystoreHardwareBackingAndSafelyRePairsAfterWrappingKeyLoss() {
+        val prefs = AppPrefs(context)
+        val originalIdentity = prefs.privateKey()
+        prefs.deviceId = "keystore-loss-device"
+        prefs.hostPublicKey = Base64.encode(ByteArray(32) { 17 })
+        prefs.host = "192.0.2.10"
+        prefs.tlsCertSha256Fingerprint = "ab".repeat(32)
+        prefs.saveMaster(ByteArray(64) { 23 })
+
+        val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+        val wrappingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            ?: error("Android Keystore wrapping key was not created")
+        val keyInfo = SecretKeyFactory.getInstance(wrappingKey.algorithm, ANDROID_KEY_STORE)
+            .getKeySpec(wrappingKey, KeyInfo::class.java)
+        @Suppress("DEPRECATION")
+        val hardwareBacked = keyInfo.isInsideSecureHardware
+        val strongBoxBacked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            keyInfo.isStrongBoxBacked
+        } else {
+            false
+        }
+        Log.i(
+            TAG,
+            "keystore.hardwareBacked=$hardwareBacked strongBoxBacked=$strongBoxBacked sdk=${Build.VERSION.SDK_INT}",
+        )
+
+        // Simulate a lost/invalidated Android Keystore alias. The ciphertext must
+        // not be paired with a newly generated wrapping key or retain stale pairing.
+        keyStore.deleteEntry(KEY_ALIAS)
+
+        val recovered = AppPrefs(context)
+        val replacementIdentity = recovered.privateKey()
+        assertFalse(originalIdentity.contentEquals(replacementIdentity))
+        assertNull(recovered.deviceId)
+        assertNull(recovered.hostPublicKey)
+        assertNull(recovered.tlsCertSha256Fingerprint)
+        assertNull(recovered.masterKey)
+        assertArrayEquals(replacementIdentity, recovered.privateKey())
+    }
+
+    companion object {
+        private const val ANDROID_KEY_STORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "com.whalechat.whalechat.preferences.v1"
+        private const val TAG = "WhaleChatKeyMaterialTest"
     }
 }
