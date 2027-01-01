@@ -32,7 +32,7 @@ async function main(): Promise<void> {
         dataDir: paths.root,
         state: host.state,
         error: host.lastError,
-      }) + "\\n",
+      }) + "\n",
     );
     await host.dispose();
     process.exitCode = 1;
@@ -48,7 +48,7 @@ async function main(): Promise<void> {
       dataDir: paths.root,
       state: host.state,
       error: host.lastError,
-    }) + "\\n",
+    }) + "\n",
   );
   log(paths, "host 进程就绪 api=" + host.apiPort);
 
