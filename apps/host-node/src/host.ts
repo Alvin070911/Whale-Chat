@@ -1350,7 +1350,12 @@ export class HostService extends EventEmitter {
     const typedBase = typeof input.baseUrl === "string" ? input.baseUrl.trim() : "";
     const invalidBase = validateDeepSeekBaseUrl(typedBase);
     if (invalidBase) throw new TranslationError(invalidBase);
-    const baseUrl = normalizeDeepSeekBaseUrl(typedBase || this.prefs.translationDeepseekBaseUrl);
+    const savedBaseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+    const baseUrl = normalizeDeepSeekBaseUrl(typedBase || savedBaseUrl);
+    // Never send the host's saved secret to a caller-selected endpoint.
+    if (!typedKey && this.deepseekApiKey && baseUrl !== savedBaseUrl) {
+      throw new TranslationError("更换 DeepSeek 接口地址必须重新输入 API 密钥", 400);
+    }
     const typedModel = typeof input.model === "string" ? input.model.trim() : "";
     const model = normalizeDeepSeekModel(typedModel || this.prefs.translationDeepseekModel);
     try {
@@ -1914,6 +1919,14 @@ export class HostService extends EventEmitter {
   /** 手机上的空间：一条 space 帧处理所有读写。 */
   private async onSpace(op: string, payload: Record<string, unknown>, socket: WebSocket): Promise<void> {
     log(this.paths, "space op=" + op);
+    if (op === "conversation.delete") {
+      this.sendToSocket(socket, {
+        type: "error",
+        code: "conversation_delete_denied",
+        message: "请在电脑端删除 AI 会话，以便为所有设备写入永久删除记录",
+      });
+      return;
+    }
     if (op === "message.edit") {
       const id = typeof payload.id === "string" ? payload.id : "";
       const body = typeof payload.text === "string" ? payload.text : "";
@@ -1969,7 +1982,12 @@ export class HostService extends EventEmitter {
         deleteConversation: (id: string) => this.deleteConversation(id),
         pushConversations: () => this.pushConversations(),
         prefsJson: () => this.prefsJson(),
-        savePrefs: (patch: Record<string, unknown>) => this.savePrefs(patch),
+        savePrefs: (patch: Record<string, unknown>) => {
+          // The update feed is a desktop-only trust setting.
+          const safePatch = { ...patch };
+          delete safePatch.updateFeed;
+          return this.savePrefs(safePatch as HostPrefs);
+        },
       },
       op,
       payload,
@@ -3083,6 +3101,9 @@ export class HostService extends EventEmitter {
   async deleteConversation(id: string): Promise<void> {
     // 电脑 ↔ 手机这条对话是主对话，默认不允许删；只有 AI 会话能删
     if (!id.startsWith("ai:")) return;
+    // Record a permanent deletion event for every message before dropping the conversation.
+    // Otherwise an offline paired device can replay deleted rows during its next sync.
+    for (const messageId of this.store.messageIdsOf(id)) this.deleteMessage(messageId);
     this.store.deleteConversation(id);
     this.cancelTranslationJobsForChat(id);
     this.conversations = this.conversations.filter((c) => c.id !== id);

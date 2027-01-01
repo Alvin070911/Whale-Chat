@@ -1516,6 +1516,11 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return rows.map(rowToMessage).reverse();
   }
 
+  messageIdsOf(chatId: string): string[] {
+    const rows = this.db.prepare("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq ASC").all(chatId) as { id: string }[];
+    return rows.map((row) => row.id);
+  }
+
   messageById(id: string): WhaleMessage | null {
     const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
     return row ? rowToMessage(row) : null;
