@@ -11,7 +11,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
-  external: ["ws", "bufferutil", "utf-8-validate"],
+  external: ["ws", "bufferutil", "utf-8-validate", "selfsigned"],
   logLevel: "warning",
 });
 // 装扮资源跟着主机走，主机在 host.mjs 同级找 deco/
