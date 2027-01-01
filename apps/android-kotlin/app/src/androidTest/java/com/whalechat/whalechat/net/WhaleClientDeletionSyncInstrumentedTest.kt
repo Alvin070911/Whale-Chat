@@ -48,7 +48,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
         server.start()
 
         val fingerprint = MessageDigest.getInstance("SHA-256")
-            .digest(certificate.certificate().encoded)
+            .digest(certificate.certificate.encoded)
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
         prefs.host = server.hostName
         prefs.port = server.port
