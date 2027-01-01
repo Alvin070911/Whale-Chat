@@ -54,9 +54,8 @@ class WhaleClientDeletionSyncInstrumentedTest {
             .build()
         // Bind explicitly to the same IPv4 loopback address used by the Android client.
         // MockWebServer's platform-selected loopback may otherwise differ (IPv4 vs IPv6).
-        server.inetAddress = InetAddress.getByName("127.0.0.1")
         server.useHttps(serverCertificates.sslSocketFactory(), false)
-        server.start()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
 
         val fingerprint = MessageDigest.getInstance("SHA-256")
             .digest(certificate.certificate.encoded)
