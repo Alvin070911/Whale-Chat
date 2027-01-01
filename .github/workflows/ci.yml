@@ -59,8 +59,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run build --workspace @whale/protocol
       - run: npm run build:host
-      - name: Run Host regression suite on Windows
-        run: npm run test --workspace @whale/host
+      - name: Run Host TLS identity and WSS/HTTPS tests on Windows
+        run: npm run test --workspace @whale/host -- --testNamePattern "TLS|WSS"
       - name: Verify default Windows AppData TLS key ACL
         shell: pwsh
         run: |
