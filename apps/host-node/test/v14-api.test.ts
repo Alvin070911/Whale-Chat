@@ -139,6 +139,29 @@ describe("API token validation", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("rotates the local API token atomically and revokes the previous token", async () => {
+    const { host, base } = await boot();
+    const previous = host.apiToken;
+    const denied = await fetch(base + "/security/api-token/rotate", { method: "POST" });
+    expect(denied.status).toBe(401);
+
+    const rotated = await fetch(base + "/security/api-token/rotate", {
+      method: "POST",
+      headers: { "x-whale-token": previous },
+    });
+    expect(rotated.status).toBe(200);
+    const body = await rotated.json() as { ok: boolean; token: string };
+    expect(body.ok).toBe(true);
+    expect(body.token).toMatch(/^[a-f0-9]{48}$/);
+    expect(body.token).not.toBe(previous);
+    expect(host.apiToken).toBe(body.token);
+
+    expect((await fetch(base + "/devices", { headers: { "x-whale-token": previous } })).status).toBe(401);
+    expect((await fetch(base + "/devices", { headers: { "x-whale-token": body.token } })).status).toBe(200);
+    const { readFileSync } = await import("node:fs");
+    expect(readFileSync(path.join(host.paths.root, "api-token"), "utf8")).toBe(body.token);
+  });
+
   it("rejects missing, duplicate, wrong-length and incorrect tokens", async () => {
     const { host, base } = await boot();
     expect(host.checkToken({})).toBe(false);
