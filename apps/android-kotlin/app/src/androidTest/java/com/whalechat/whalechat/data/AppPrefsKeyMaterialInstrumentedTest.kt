@@ -124,10 +124,15 @@ class AppPrefsKeyMaterialInstrumentedTest {
             .getKeySpec(wrappingKey, KeyInfo::class.java) as KeyInfo
         @Suppress("DEPRECATION")
         val hardwareBacked = keyInfo.isInsideSecureHardware
-        val strongBoxBacked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            keyInfo.isStrongBoxBacked
+        // Some Android SDK stubs/devices do not expose StrongBox status on KeyInfo.
+        // Probe reflectively so the instrumentation test remains API-compatible and
+        // records "null" rather than incorrectly claiming StrongBox is unavailable.
+        val strongBoxBacked: Boolean? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                keyInfo.javaClass.getMethod("isStrongBoxBacked").invoke(keyInfo) as Boolean
+            }.getOrNull()
         } else {
-            false
+            null
         }
         Log.i(
             TAG,
