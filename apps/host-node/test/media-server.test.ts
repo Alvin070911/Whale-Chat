@@ -111,6 +111,60 @@ describe("media request resource limits", () => {
     expect(store.saveMedia).toHaveBeenCalledTimes(2);
   });
 
+  it("counts orphaned and interrupted temporary files against the total media quota", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "whale-media-orphan-quota-"));
+    temporaryDirectories.push(root);
+    const mediaDir = path.join(root, "media");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(mediaDir, { recursive: true });
+    writeFileSync(path.join(mediaDir, "orphaned-media"), Buffer.from("123456"));
+    writeFileSync(path.join(mediaDir, ".interrupted-upload.tmp"), Buffer.from("789"));
+    const tls = await loadOrCreateHostTlsIdentity(root);
+    const store = { saveMedia: vi.fn(), getMedia: vi.fn() } as unknown as MessageStore;
+    const server = new MediaHttpServer({
+      tls, store, mediaDir, mediaMaxBytes: 10,
+      authorize: (request) => request.headers.authorization === "Bearer device-token",
+    });
+    runningMediaServers.push(server);
+    await server.start(0);
+
+    const response = await fetchTls(`https://127.0.0.1:${server.port}/upload`, {
+      method: "POST",
+      headers: { Authorization: "Bearer device-token" },
+      body: Buffer.from("xy"),
+    });
+    expect(response.status).toBe(507);
+    expect(store.saveMedia).not.toHaveBeenCalled();
+    expect(readdirSync(mediaDir).sort()).toEqual([".interrupted-upload.tmp", "orphaned-media"]);
+  });
+
+  it("serializes concurrent saveMedia calls so the total quota cannot be exceeded", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "whale-media-concurrent-quota-"));
+    temporaryDirectories.push(root);
+    const mediaDir = path.join(root, "media");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(mediaDir, { recursive: true });
+    const tls = await loadOrCreateHostTlsIdentity(root);
+    const store = { saveMedia: vi.fn(), getMedia: vi.fn() } as unknown as MessageStore;
+    const server = new MediaHttpServer({
+      tls, store, mediaDir, mediaMaxBytes: 16,
+      authorize: () => true,
+    });
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 10 }, (_, index) => {
+        const bytes = Buffer.from(String(index).padStart(8, "0"));
+        return server.saveMedia(bytes, `concurrent-${index}.bin`, "application/octet-stream");
+      }),
+    );
+    const accepted = results.filter((result) => result.status === "fulfilled");
+    const rejected = results.filter((result) => result.status === "rejected");
+    expect(accepted).toHaveLength(2);
+    expect(rejected).toHaveLength(8);
+    expect(readdirSync(mediaDir)).toHaveLength(2);
+    expect(store.saveMedia).toHaveBeenCalledTimes(2);
+  });
+
   it("serializes large uploads and returns a retryable response while one upload is active", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "whale-media-upload-limit-"));
     temporaryDirectories.push(root);
