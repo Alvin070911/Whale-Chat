@@ -11,6 +11,7 @@ import {
   deepseekKeyHint,
   normalizeDeepSeekBaseUrl,
   normalizeDeepSeekModel,
+  validateDeepSeekBaseUrl,
 } from "../src/translation-deepseek.js";
 
 process.env.WHALE_NO_BRIDGE = "1";
@@ -464,8 +465,8 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     expect(normalizeDeepSeekBaseUrl("not a url")).toBe("https://api.deepseek.com");
     expect(normalizeDeepSeekBaseUrl("ftp://x")).toBe("https://api.deepseek.com");
     expect(normalizeDeepSeekBaseUrl("http://127.0.0.1:8080")).toBe("https://api.deepseek.com");
-    expect((await import("../src/translation-deepseek.js")).validateDeepSeekBaseUrl("http://api.deepseek.com")).toContain("HTTPS");
-    expect((await import("../src/translation-deepseek.js")).validateDeepSeekBaseUrl("https://127.0.0.1:8080")).toContain("内网");
+    expect(validateDeepSeekBaseUrl("http://api.deepseek.com")).toContain("HTTPS");
+    expect(validateDeepSeekBaseUrl("https://127.0.0.1:8080")).toContain("内网");
     expect(normalizeDeepSeekModel(" deepseek-chat ")).toBe("deepseek-chat");
     expect(normalizeDeepSeekModel("")).toBe("deepseek-chat");
     expect(normalizeDeepSeekModel("bad model name")).toBe("deepseek-chat");
