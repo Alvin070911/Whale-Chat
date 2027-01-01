@@ -99,7 +99,7 @@ interface CachedResolution {
 /** 兼容 127.0.0.0/8、10/8、172.16/12、192.168/16、100.64/10、链路本地、组播、保留地址、IPv6 内网。 */
 export function isPrivateIp(address: string): boolean {
   let addr = String(address ?? "").trim().toLowerCase();
-  addr = addr.replace(/^\\[|\\]$/g, "");
+  addr = addr.replace(/^\[|\]$/g, "");
   const zone = addr.indexOf("%");
   if (zone >= 0) addr = addr.slice(0, zone);
   if (!addr) return true;

@@ -52,7 +52,7 @@ export function validateDeepSeekBaseUrl(raw: unknown): string | null {
     if (url.protocol !== "https:") return "DeepSeek 接口地址必须使用 HTTPS";
     if (!url.hostname) return "接口地址缺少主机名";
     if (url.username || url.password || url.search || url.hash) return "接口地址不能包含凭据、查询参数或片段";
-    const hostname = url.hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+    const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
     if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
       return "DeepSeek 接口不能指向本机或本地域名";
     }
