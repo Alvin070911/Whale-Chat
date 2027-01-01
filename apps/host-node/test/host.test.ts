@@ -606,6 +606,7 @@ describe("host-node 与手机端协议互通", () => {
     const pcMessage = await host.sendText("电脑消息仍可由手机删除");
     other.send({ type: "delete", messageId: pcMessage.id, chatId: pcMessage.chatId });
     await sender.waitFor("delete");
+    await other.waitFor("delete");
     expect(host.store.messageById(pcMessage.id)).toBeNull();
     expect(host.store.hasDeletion(pcMessage.id)).toBe(true);
 
