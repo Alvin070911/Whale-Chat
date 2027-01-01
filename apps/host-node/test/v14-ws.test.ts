@@ -254,6 +254,25 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
 
 
 describe("mobile destructive operation boundaries", () => {
+  it("does not allow a paired phone to change the desktop update feed", async () => {
+    const { host, client } = await pairedHost();
+    const officialFeed = "https://github.com/Alvin070911/Whale-Chat/releases/latest/download/latest.json";
+    await host.savePrefs({ updateFeed: officialFeed });
+    expect(host.prefs.updateFeed).toBe(officialFeed);
+    client.received = [];
+
+    client.send({
+      type: "space",
+      op: "prefs.set",
+      payload: { updateFeed: "https://attacker.example/latest.json" },
+    });
+    await client.waitFor(
+      (frame) => frame.type === "space" && frame.op === "prefs.set" ? frame : false,
+      "手机偏好设置拒绝回包",
+    );
+    expect(host.prefs.updateFeed).toBe(officialFeed);
+  });
+
   it("rejects mobile conversation.delete and preserves AI messages and deletion ledger", async () => {
     const { host, client } = await pairedHost();
     const conversation = await host.createConversation("删除权限回归", "");
