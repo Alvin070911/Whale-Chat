@@ -199,6 +199,7 @@ describe("API error redaction", () => {
 describe("local log redaction", () => {
   it("redacts authentication secrets and flattens attacker-controlled line breaks", async () => {
     const { host } = await boot();
+    const beforeCount = readFileSync(host.paths.logPath, "utf8").split(/\\r?\\n/).filter(Boolean).length;
     log(host.paths, [
       "Authorization: Bearer bearer-secret-material-12345",
       "x-whale-token: local-api-token-secret",
@@ -218,7 +219,7 @@ describe("local log redaction", () => {
     expect(last).not.toContain("local-api-token-secret");
     expect(last).not.toContain("sk-deepseek-secret-material-12345");
     expect(last).not.toContain("query-secret-value");
-    expect(lines).toHaveLength(lines.filter((line) => line !== "").length);
+    expect(lines.filter(Boolean)).toHaveLength(beforeCount + 1);
   });
 });
 
