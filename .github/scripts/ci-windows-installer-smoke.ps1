@@ -86,10 +86,16 @@ try {
       throw "Upgrade removed a required application file: $required"
     }
   }
-  $installedProductVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-  Write-Host "Installed WhaleChat executable product version: $installedProductVersion"
-  if ($installedProductVersion -and $installedProductVersion -notmatch "^$([regex]::Escape($version))(\.|$)") {
-    throw "Upgrade left an unexpected executable version: $installedProductVersion"
+  # Electron's embedded EXE ProductVersion is the Electron runtime version,
+  # not the WhaleChat application version. Read the packaged app manifest instead.
+  $installedManifest = Join-Path $installDir "resources/app/package.json"
+  if (-not (Test-Path -LiteralPath $installedManifest -PathType Leaf)) {
+    throw "Upgrade is missing the packaged application manifest: $installedManifest"
+  }
+  $installedAppVersion = (Get-Content -LiteralPath $installedManifest -Raw | ConvertFrom-Json).version
+  Write-Host "Installed WhaleChat application version: $installedAppVersion"
+  if ($installedAppVersion -ne $version) {
+    throw "Upgrade left application manifest version $installedAppVersion; expected $version"
   }
   Assert-UserDataPreserved "Cross-version upgrade"
 
