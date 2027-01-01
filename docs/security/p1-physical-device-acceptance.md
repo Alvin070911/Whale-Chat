@@ -6,6 +6,7 @@ This checklist separates automated regression evidence from checks that require 
 
 - `AppPrefsKeyMaterialInstrumentedTest` now reports Android Keystore hardware-backed / StrongBox status in logcat. It also simulates loss of the wrapping-key alias and verifies that stale pairing identity, host key, TLS pin, and session secret are cleared before a new local identity is persisted.
 - The simulated alias-loss test is not proof of OEM/TEE key invalidation behavior. It is a deterministic recovery regression.
+- `WhaleClientDeletionSyncInstrumentedTest.mediaUploadAndDownloadUsePinnedHttpsAndRejectCorruptedContent` exercises the Android client against a TLS test server: HTTPS upload/download, derived Bearer token, SHA-256 verification, and cleanup of corrupt partial downloads. This is emulator automation, not a physical-device radio/network interruption test.
 - Windows installer CI downloads the published v1.3.0 installer, verifies its SHA-256 against the published asset digest, installs it, upgrades in place to the current branch installer, runs a same-version repair, then uninstalls. It checks external `%APPDATA%\\WhaleChat` data preservation.
 - The Windows test logs Authenticode status for both installers. If either is not signed, the workflow warns and explicitly leaves signed-release verification open; a hash-verified installer is not the same as a signed installer.
 
