@@ -2144,6 +2144,7 @@ export class HostService extends EventEmitter {
         deletionFence: this.store.deletionLedgerState().compactedThrough,
         deletionSyncRequired: true,
         fullSyncRequired: true,
+        preserveLocalHistory: true,
       });
       this.pushDeletionSnapshot(socket);
     }
@@ -2213,7 +2214,7 @@ export class HostService extends EventEmitter {
       ? this.store.messageIdAtSeq(hello.since)
       : null;
     const messageCursorIdentityMismatch = Boolean(
-      hello.lastMessageId && messageAtClientCursor && hello.lastMessageId !== messageAtClientCursor,
+      hello.lastMessageId && hello.lastMessageId !== messageAtClientCursor,
     );
     const forgedDeletionCursor =
       validation?.reason === "ahead-of-ack" && hello.deletionGeneration === ledger.generation;
@@ -2398,6 +2399,7 @@ export class HostService extends EventEmitter {
         deletionFence: ledger.compactedThrough,
         deletionSyncRequired: true,
         fullSyncRequired: true,
+        preserveLocalHistory: true,
       } : {}),
     });
     if (usesDeletionBarrier) this.pushDeletionSnapshot(socket);
