@@ -286,3 +286,38 @@ describe("mobile destructive operation boundaries", () => {
     expect(host.store.hasDeletion(second.id)).toBe(true);
   });
 });
+
+
+describe("host restore cursor identity", () => {
+  it("forces a full sync when the same numeric cursor now points to a different message", async () => {
+    const { host, client } = await pairedHost();
+    const anchor = await host.sendText("备份前的游标消息");
+    const paired = client.received.find((frame) => frame.type === "pair.ok");
+    const welcome = client.received.find((frame) => frame.type === "welcome");
+    if (!paired || paired.type !== "pair.ok" || !welcome || welcome.type !== "welcome") {
+      throw new Error("initial pairing handshake frames missing");
+    }
+
+    const reconnect = await TestClient.connect(host.wsPort);
+    reconnect.identity = client.identity;
+    reconnect.master = client.master;
+    reconnect.send({
+      type: "hello",
+      deviceId: paired.deviceId,
+      deviceName: "测试手机",
+      platform: "android",
+      appVersion: "1.5.0",
+      since: anchor.seq,
+      lastMessageId: "message-from-the-pre-restore-backup",
+      deletionGeneration: welcome.deletionGeneration,
+      deletionCursor: welcome.deletionSequence ?? 0,
+      fullSyncPending: false,
+    });
+    cleanups.push({ host, dir: "", client: reconnect });
+    const restored = await reconnect.waitFor(
+      (frame) => frame.type === "welcome" && frame.fullSyncRequired === true ? frame : false,
+      "回滚后的强制全量同步",
+    );
+    expect(restored.preserveLocalHistory).toBe(true);
+  });
+});

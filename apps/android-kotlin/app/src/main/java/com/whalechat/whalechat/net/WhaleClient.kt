@@ -102,6 +102,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private val deletionSnapshotAccumulator = DeletionSnapshotAccumulator()
     private var pendingFullSyncReset = false
     private var fullSyncInProgress = false
+    private var fullSyncPreserveLocalHistory = false
     private var syncTargetGeneration: String? = null
     private var pendingWelcomeServices = false
 
@@ -1116,6 +1117,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         since = maxSeq,
                         clientNonceBase64 = Base64.encode(clientNonce),
                         proofBase64 = Base64.encode(proof),
+                        lastMessageId = store.messageIdAtSeq(maxSeq),
                         deletionGeneration = deletionCheckpoint.generation,
                         deletionCursor = deletionCheckpoint.sequence,
                         fullSyncPending = store.fullSyncPending(),
@@ -1314,6 +1316,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 syncTargetCursor = cursor
                 syncTargetGeneration = frame.str("deletionGeneration")
                 pendingFullSyncReset = frame.bool("fullSyncRequired") == true
+                fullSyncPreserveLocalHistory = pendingFullSyncReset && (
+                    frame.bool("preserveLocalHistory") == true || cursor < maxSeq
+                )
                 fullSyncInProgress = pendingFullSyncReset
                 if (fullSyncInProgress) store.setFullSyncPending(true)
                 pendingWelcomeServices = frame.bool("deletionSyncRequired") == true
@@ -1410,11 +1415,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             "sync.res" -> {
                 val list = frame.array("messages") ?: return
                 if (pendingFullSyncReset) {
-                    // A generation mismatch or host restore invalidates the incremental cursor.
-                    // Clear once, then rebuild from the authoritative sequence-ordered snapshot.
-                    store.clearMessagesForFullSync()
-                    _messages.value = emptyList()
-                    maxSeq = 0L
+                    if (!fullSyncPreserveLocalHistory) {
+                        // Only clear when the local store is known to have no newer/unique rows.
+                        store.clearMessagesForFullSync()
+                        _messages.value = emptyList()
+                        maxSeq = 0L
+                    } else {
+                        // The phone may be holding the only surviving copy after host restore.
+                        // Merge the host snapshot into local history; never discard that copy.
+                        android.util.Log.w("WhaleSync", "Host full sync requested; preserving local history before merge")
+                    }
                     pendingFullSyncReset = false
                 }
                 list.forEach { applyIncoming(ChatMessage.fromJson(it)) }
