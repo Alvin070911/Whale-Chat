@@ -475,7 +475,7 @@ export class RequestBodyTooLargeError extends Error {
 
 export async function readBody(request: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Buffer> {
   const declaredLength = request.headers["content-length"];
-  if (typeof declaredLength === "string" && /^\\d+$/.test(declaredLength) && Number(declaredLength) > limit) {
+  if (typeof declaredLength === "string" && /^\d+$/.test(declaredLength) && Number(declaredLength) > limit) {
     throw new RequestBodyTooLargeError();
   }
   const chunks: Buffer[] = [];
