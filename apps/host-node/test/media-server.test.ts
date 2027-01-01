@@ -98,6 +98,7 @@ describe("media request resource limits", () => {
     await server.start(0);
     const base = `https://127.0.0.1:${server.port}`;
 
+    let finishFirstUpload: (() => void) | undefined;
     const firstUpload = new Promise<number>((resolve, reject) => {
       const request = httpsRequest(base + "/upload", {
         method: "POST",
@@ -110,10 +111,15 @@ describe("media request resource limits", () => {
       });
       request.once("error", reject);
       request.write(Buffer.from("first-"));
-      setTimeout(() => request.end(Buffer.from("upload")), 40);
+      finishFirstUpload = () => request.end(Buffer.from("upload"));
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Wait until the first request has acquired the upload slot; do not rely
+    // on a fixed sleep around TLS handshake scheduling.
+    for (let attempt = 0; attempt < 200 && (server as any).activeUploads !== 1; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect((server as any).activeUploads).toBe(1);
     const busy = await fetchTls(
       base + "/upload",
       { method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("second") },
@@ -122,6 +128,7 @@ describe("media request resource limits", () => {
     expect(busy.status).toBe(503);
     expect(busy.headers.get("retry-after")).toBe("2");
     expect(await busy.json()).toEqual({ error: "upload_busy" });
+    finishFirstUpload?.();
     await expect(firstUpload).resolves.toBe(200);
     expect(store.saveMedia).toHaveBeenCalledTimes(1);
   });
