@@ -127,8 +127,8 @@ async function pairedHost() {
   cleanups[cleanups.length - 1]!.client = client;
   const payload = parsePairing(host.pairingCode!);
   client.send({ type: "pair.request", token: payload.token, deviceName: "测试手机", devicePublicKey: client.identity.publicKeyBase64 });
-  await client.waitFor((f) => f.type === "pair.ok", "pair.ok");
-  const welcome = await client.waitFor((f) => f.type === "welcome", "welcome");
+  await client.waitFor((f) => f.type === "pair.ok" ? f : false, "pair.ok");
+  const welcome = await client.waitFor((f) => f.type === "welcome" ? f : false, "welcome");
   if (welcome.type !== "welcome") throw new Error("initial welcome frame missing");
   const entry = Array.from((host as any).connections.values())[0] as any;
   if (!entry) throw new Error("paired WebSocket was not registered on Host");
@@ -157,7 +157,7 @@ async function pairedHost() {
     for (;;) {
       const syncStart = client.received.length;
       client.send({ type: "sync.req", after: cursor, limit: 500 });
-      const sync = await client.waitFor((f) => f.type === "sync.res" && client.received.indexOf(f) >= syncStart, "initial sync.res");
+      const sync = await client.waitFor((f) => f.type === "sync.res" && client.received.indexOf(f) >= syncStart ? f : false, "initial sync.res");
       if (sync.type !== "sync.res") throw new Error("initial history sync missing");
       cursor = sync.cursor;
       if (!sync.hasMore) break;
@@ -166,7 +166,7 @@ async function pairedHost() {
     const completeStart = client.received.length;
     client.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
     const ack = await client.waitFor(
-      (f) => f.type === "sync.complete.ack" && client.received.indexOf(f) >= completeStart,
+      (f) => f.type === "sync.complete.ack" && client.received.indexOf(f) >= completeStart ? f : false,
       "initial sync.complete.ack",
     );
     if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
