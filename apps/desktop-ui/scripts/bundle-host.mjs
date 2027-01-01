@@ -11,7 +11,10 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
-  external: ["ws", "bufferutil", "utf-8-validate", "selfsigned"],
+  external: ["ws", "bufferutil", "utf-8-validate"],
+  // CJS dependencies such as selfsigned may call require("node:crypto").
+  // Provide createRequire to the ESM bundle instead of esbuild's throwing shim.
+  banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
   logLevel: "warning",
 });
 // 装扮资源跟着主机走，主机在 host.mjs 同级找 deco/
