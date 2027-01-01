@@ -98,7 +98,7 @@ jobs:
             }
 
             function Sign-And-Verify([string]$FilePath) {
-              & $signtool.FullName sign /fd SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr "http://timestamp.digicert.com" /td SHA256 /v $FilePath
+              & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr "http://timestamp.digicert.com" /td SHA256 /v $FilePath
               if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed: $FilePath" }
               & $signtool.FullName verify /pa /all /v $FilePath
               if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $FilePath" }
