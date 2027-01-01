@@ -121,7 +121,7 @@ class AppPrefsKeyMaterialInstrumentedTest {
         val wrappingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
             ?: error("Android Keystore wrapping key was not created")
         val keyInfo = SecretKeyFactory.getInstance(wrappingKey.algorithm, ANDROID_KEY_STORE)
-            .getKeySpec(wrappingKey, KeyInfo::class.java)
+            .getKeySpec(wrappingKey, KeyInfo::class.java) as KeyInfo
         @Suppress("DEPRECATION")
         val hardwareBacked = keyInfo.isInsideSecureHardware
         val strongBoxBacked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
