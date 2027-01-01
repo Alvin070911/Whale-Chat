@@ -1656,6 +1656,26 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(updatedAt, id);
   }
 
+  /** Delete an AI conversation and persist every message tombstone in one transaction. */
+  deleteConversationAndRecordDeletions(id: string): string[] {
+    return this.transaction(() => {
+      const rows = this.db.prepare("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq ASC").all(id) as { id: string }[];
+      const messageIds = rows.map((row) => row.id);
+      const deletedAt = Date.now();
+      for (const messageId of messageIds) {
+        this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(messageId);
+        this.db.prepare("DELETE FROM messages WHERE id = ?").run(messageId);
+        if (!this.hasDeletion(messageId)) {
+          this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(messageId, deletedAt);
+          this.appendDeletionEvent(messageId, "deleted");
+        }
+        this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(messageId, deletedAt);
+      }
+      this.db.prepare("DELETE FROM conversations WHERE id = ?").run(id);
+      return messageIds;
+    });
+  }
+
   deleteConversation(id: string): void {
     this.db
       .prepare("DELETE FROM message_translations WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)")

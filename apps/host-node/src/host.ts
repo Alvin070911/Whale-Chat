@@ -3114,14 +3114,28 @@ export class HostService extends EventEmitter {
   async deleteConversation(id: string): Promise<void> {
     // 电脑 ↔ 手机这条对话是主对话，默认不允许删；只有 AI 会话能删
     if (!id.startsWith("ai:")) return;
-    // Record a permanent deletion event for every message before dropping the conversation.
-    // Otherwise an offline paired device can replay deleted rows during its next sync.
-    for (const messageId of this.store.messageIdsOf(id)) this.deleteMessage(messageId, undefined, false);
-    this.store.deleteConversation(id);
+    // Conversation rows, translations and every message tombstone commit atomically.
+    const messageIds = this.store.deleteConversationAndRecordDeletions(id);
     this.cancelTranslationJobsForChat(id);
-    this.conversations = this.conversations.filter((c) => c.id !== id);
-    this.messages = this.messages.filter((m) => m.chatId !== id);
+    for (const messageId of messageIds) {
+      const pendingUndo = this.undoBuffer.get(messageId);
+      if (pendingUndo) clearTimeout(pendingUndo.timer);
+      this.undoBuffer.delete(messageId);
+      this.emitTranslation({ chatId: id, messageId, status: "removed" });
+      this.publish("message-delete", { id: messageId });
+    }
+    this.messages = this.messages.filter((message) => message.chatId !== id);
     if (this.activeChatId === id) this.activeChatId = "chat";
+    for (const [socket, entry] of this.connections) {
+      for (const messageId of messageIds) {
+        this.sendToSocket(socket, { type: "delete", messageId, chatId: id });
+      }
+      if (messageIds.length > 0) {
+        entry.deletionSyncRequired = true;
+        this.pushDeletionSnapshot(socket);
+      }
+    }
+    this.conversations = this.conversations.filter((conversation) => conversation.id !== id);
     this.publish("conversations");
     await this.pushConversations();
   }

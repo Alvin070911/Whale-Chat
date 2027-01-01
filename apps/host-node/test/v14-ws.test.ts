@@ -346,7 +346,7 @@ describe("mobile destructive operation boundaries", () => {
     expect(host.store.hasDeletion(message.id)).toBe(false);
   });
 
-  it("desktop AI conversation deletion records tombstones for every message", async () => {
+  it("desktop AI conversation deletion records tombstones for every message atomically", async () => {
     const { host } = await pairedHost();
     const conversation = await host.createConversation("桌面删除账本回归", "");
     const first = await host.sendText("第一条", { chatId: conversation.id });
