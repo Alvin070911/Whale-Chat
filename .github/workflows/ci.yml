@@ -69,6 +69,15 @@ jobs:
             New-Item -ItemType Directory -Path (Join-Path $testRoot "existing") -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $testRoot "existing\preexisting.txt") -Value "pre-existing data"
             icacls $testRoot /grant "*S-1-1-0:(OI)(CI)M" /T | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to seed the intentionally over-permissive ACL test fixture"
+            }
+            $seedAcl = Get-Acl -LiteralPath $testRoot
+            if (-not ($seedAcl.Access | Where-Object {
+              $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq "S-1-1-0"
+            })) {
+              throw "The test fixture did not receive the intentionally broad Everyone ACL"
+            }
             $env:WHALE_DATA_DIR = $testRoot
             node --input-type=module -e "import { resolvePaths } from './apps/host-node/dist/paths.js'; import { loadOrCreateHostTlsIdentity } from './apps/host-node/dist/tls-identity.js'; resolvePaths(process.env.WHALE_DATA_DIR); await loadOrCreateHostTlsIdentity(process.env.WHALE_DATA_DIR)"
             $allowedSids = @(
