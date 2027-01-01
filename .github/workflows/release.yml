@@ -140,16 +140,6 @@ jobs:
           finally {
             Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
           }
-      - name: 生成 latest.json
-        run: node scripts/release.mjs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-setup
-          path: |
-            dist/WhaleChatSetup-*.exe
-            dist/latest.json
-            dist/windows-signing-metadata.json
-
   android:
     runs-on: ubuntu-latest
     steps:
@@ -273,6 +263,7 @@ jobs:
             dist/WhaleChatSetup-*.exe
             dist/latest.json
             dist/windows-signing-metadata.json
+            dist/windows-signing-metadata.json
 
   android:
     runs-on: ubuntu-latest
@@ -369,6 +360,12 @@ jobs:
           mkdir -p dist
           cp artifacts/windows-setup/WhaleChatSetup-*.exe dist/
           cp artifacts/android-apk/*.apk dist/
+          signer_thumbprint="$(node -e "const fs=require('node:fs');const value=JSON.parse(fs.readFileSync('artifacts/windows-setup/windows-signing-metadata.json','utf8'));process.stdout.write(String(value.signerThumbprint||''))")"
+          if [[ ! "$signer_thumbprint" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+            echo "::error::Windows signing metadata is missing or malformed."
+            exit 1
+          fi
+          export WHALECHAT_WINDOWS_SIGNER_THUMBPRINT="${signer_thumbprint^^}"
           node scripts/release.mjs
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
