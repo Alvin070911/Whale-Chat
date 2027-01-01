@@ -268,6 +268,18 @@ class MessageStore(context: Context) : SQLiteOpenHelper(context, "whalechat.db",
         "SELECT * FROM messages ORDER BY seq DESC LIMIT ${safeLimit(limit)}",
     ).reversed()
 
+    /** Message identity at a sync cursor; retained rows let the host detect DB rollback. */
+    fun messageIdAtSeq(sequence: Long): String? {
+        if (sequence <= 0L) return null
+        readableDatabase.rawQuery(
+            "SELECT id FROM messages WHERE seq = ? ORDER BY rowid DESC LIMIT 1",
+            arrayOf(sequence.toString()),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) return cursor.getString(0)
+        }
+        return null
+    }
+
     fun messagesOf(chatId: String, limit: Int = 500): List<ChatMessage> = query(
         "SELECT * FROM messages WHERE chat_id = ? ORDER BY seq ASC LIMIT ${safeLimit(limit)}",
         arrayOf(chatId),
