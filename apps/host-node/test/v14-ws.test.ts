@@ -251,3 +251,38 @@ describe("v1.4 WS：会话新字段与翻译帧", () => {
     expect(await cached.json()).toMatchObject({ ok: true, translation: { messageId: sent.id, text: "今日はとても疲れた" } });
   });
 });
+
+
+describe("mobile destructive operation boundaries", () => {
+  it("rejects mobile conversation.delete and preserves AI messages and deletion ledger", async () => {
+    const { host, client } = await pairedHost();
+    const conversation = await host.createConversation("删除权限回归", "");
+    const message = await host.sendText("必须保留的消息", { chatId: conversation.id });
+    expect(host.store.messageIdsOf(conversation.id)).toContain(message.id);
+    client.received = [];
+
+    client.send({ type: "space", op: "conversation.delete", payload: { id: conversation.id } });
+    const denied = await client.waitFor(
+      (frame) => frame.type === "error" && frame.code === "conversation_delete_denied" ? frame : false,
+      "会话删除权限拒绝",
+    );
+
+    expect(denied.code).toBe("conversation_delete_denied");
+    expect(host.conversations.some((item) => item.id === conversation.id)).toBe(true);
+    expect(host.store.messageById(message.id)).not.toBeNull();
+    expect(host.store.hasDeletion(message.id)).toBe(false);
+  });
+
+  it("desktop AI conversation deletion records tombstones for every message", async () => {
+    const { host } = await pairedHost();
+    const conversation = await host.createConversation("桌面删除账本回归", "");
+    const first = await host.sendText("第一条", { chatId: conversation.id });
+    const second = await host.sendText("第二条", { chatId: conversation.id });
+
+    await host.deleteConversation(conversation.id);
+
+    expect(host.store.messageIdsOf(conversation.id)).toEqual([]);
+    expect(host.store.hasDeletion(first.id)).toBe(true);
+    expect(host.store.hasDeletion(second.id)).toBe(true);
+  });
+});

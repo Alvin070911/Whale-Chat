@@ -334,6 +334,32 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     expect((err3 as TranslationError).status).toBe(503);
     expect((err3 as TranslationError).message).toContain("401");
   });
+
+  it("saved DeepSeek key cannot be sent to a caller-selected base URL", async () => {
+    const { fetchImpl, calls } = makeFetch(() => okResponse("OK", "deepseek-chat"));
+    const { host } = makeHost({ deepseekFetch: fetchImpl });
+    await host.savePrefs({ translationDeepseek: { apiKey: KEY } } as never);
+    const before = calls.length;
+
+    let error: unknown;
+    try {
+      await host.testDeepSeekConnection({ baseUrl: "https://attacker.example" });
+    } catch (cause) {
+      error = cause;
+    }
+    expect(error).toBeInstanceOf(TranslationError);
+    expect((error as TranslationError).status).toBe(400);
+    expect(calls).toHaveLength(before);
+
+    await host.testDeepSeekConnection({
+      apiKey: "sk-explicit-other-endpoint",
+      baseUrl: "https://api.deepseek.com/v1",
+    });
+    expect(calls).toHaveLength(before + 1);
+    expect(calls.at(-1)?.init.headers).toMatchObject({
+      authorization: "Bearer sk-explicit-other-endpoint",
+    });
+  });
 });
 
 describe("v1.4 翻译来源：API / Media / 工具函数", () => {
