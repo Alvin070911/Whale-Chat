@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HostService } from "../src/host.js";
-import { resolvePaths } from "../src/paths.js";
+import { log, resolvePaths } from "../src/paths.js";
 
 process.env.WHALE_NO_BRIDGE = "1";
 process.env.WHALE_WS_PORT = "0";
@@ -193,6 +193,30 @@ describe("API error redaction", () => {
     const body = await response.json();
     expect(body).toEqual({ error: "导入失败，请检查 JSON 格式和文件内容" });
     expect(JSON.stringify(body)).not.toContain("SyntaxError");
+  });
+});
+
+describe("local log redaction", () => {
+  it("redacts authentication secrets and flattens attacker-controlled line breaks", async () => {
+    const { host } = await boot();
+    log(host.paths, [
+      "Authorization: Bearer bearer-secret-material-12345",
+      "x-whale-token: local-api-token-secret",
+      'apiKey: "sk-deepseek-secret-material-12345"',
+      "https://host.example/events?token=query-secret-value&view=compact",
+      "first line\nforged log entry",
+    ].join(" "));
+
+    const lines = readFileSync(host.paths.logPath, "utf8").trimEnd().split(/\r?\n/);
+    const last = lines[lines.length - 1] ?? "";
+    expect(last).toContain("[REDACTED]");
+    expect(last).toContain("[REDACTED_API_KEY]");
+    expect(last).toContain("view=compact");
+    expect(last).not.toContain("bearer-secret-material-12345");
+    expect(last).not.toContain("local-api-token-secret");
+    expect(last).not.toContain("sk-deepseek-secret-material-12345");
+    expect(last).not.toContain("query-secret-value");
+    expect(lines.slice(-1)).toHaveLength(1);
   });
 });
 

@@ -68,9 +68,26 @@ export function resolvePaths(root = defaultDataDir()): HostPaths {
   return paths;
 }
 
+/** Scrub credentials and control characters before writing or forwarding local logs. */
+export function sanitizeLogMessage(message: string): string {
+  return String(message)
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
+    .replace(/(["']?(?:authorization|x-whale-token)["']?\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+    .replace(/(["']?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|secret|password|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+    .replace(/([?&](?:x-whale-token|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|secret|password)=)[^&#\s]*/gi, "$1[REDACTED]")
+    .replace(/\bBearer\s+[^\s,;"']+/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/(https?:\/\/)[^:/\s@]+:[^@/\s]+@/gi, "$1[REDACTED]@")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .slice(0, 4096);
+}
+
 /** 追加一行日志，失败不影响主流程。 */
 export function log(paths: HostPaths, message: string): void {
-  const line = `[${new Date().toISOString()}] ${message}\n`;
+  const safeMessage = sanitizeLogMessage(message);
+  const line = `[${new Date().toISOString()}] ${safeMessage}\n`;
   try {
     appendFileSync(paths.logPath, line, "utf8");
   } catch {
