@@ -29,12 +29,18 @@ $pending = [Collections.Generic.Stack[string]]::new()
 $pending.Push($root)
 while ($pending.Count -gt 0) {
   $entryPath = $pending.Pop()
-  $item = Get-Item -LiteralPath $entryPath -Force
+  $isDirectory = [IO.Directory]::Exists($entryPath)
+  if ($isDirectory) {
+    $item = [IO.DirectoryInfo]::new($entryPath)
+  } else {
+    $item = [IO.FileInfo]::new($entryPath)
+  }
   if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw ('Reparse points are not allowed in the Host data tree: ' + $entryPath)
   }
 
-  $acl = Get-Acl -LiteralPath $entryPath
+  # Use .NET ACL APIs directly so Host does not depend on optional PowerShell modules.
+  $acl = $item.GetAccessControl()
   # The previous owner has implicit permission to rewrite the DACL; transfer ownership too.
   $acl.SetOwner($currentSid)
   $acl.SetAccessRuleProtection($true, $false)
@@ -56,9 +62,9 @@ while ($pending.Count -gt 0) {
     )
     $acl.AddAccessRule($rule)
   }
-  Set-Acl -LiteralPath $entryPath -AclObject $acl
+  $item.SetAccessControl($acl)
 
-  if ($item.PSIsContainer) {
+  if ($isDirectory) {
     foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($entryPath)) {
       $pending.Push($child)
     }
