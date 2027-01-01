@@ -155,14 +155,6 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/ci-windows-installer-smoke.ps1
 
-      - name: Upload Windows CI test installer (unsigned)
-        uses: actions/upload-artifact@v4
-        with:
-          name: whalechat-windows-ci-installer
-          path: dist/WhaleChatSetup-*.exe
-          if-no-files-found: error
-          retention-days: 14
-
   android:
     # Use the hosted runner's KVM acceleration. Forcing the emulator into TCG
     # caused the API 35 image to remain unbooted until the 15-minute boot timeout.
@@ -233,11 +225,4 @@ jobs:
             apps/android-kotlin/app/build/reports/androidTests/connected/debug/
             apps/android-kotlin/app/build/outputs/androidTest-results/connected/debug/
 
-      - name: Upload Android CI test APK (debug-key signed)
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: whalechat-android-ci-apk
-          path: apps/android-kotlin/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-          retention-days: 14
+
