@@ -42,8 +42,8 @@ data class PairingPayload(
             val key = single("k")
             val fingerprint = single("f")?.lowercase(Locale.ROOT)
 
-            if (host.isNullOrEmpty() || port == null || port <= 0 || port > 65535) {
-                throw ProtocolException("配对二维码缺少主机信息")
+            if (host.isNullOrEmpty() || !isCanonicalIpv4(host) || port == null || port <= 0 || port > 65535) {
+                throw ProtocolException("配对二维码缺少主机信息或主机地址不是规范 IPv4 地址")
             }
             if (token.isNullOrEmpty() || key.isNullOrEmpty()) {
                 throw ProtocolException("配对二维码缺少 token 或公钥")
@@ -59,6 +59,18 @@ data class PairingPayload(
                 tlsCertSha256Fingerprint = fingerprint,
                 name = single("n") ?: "",
             )
+        }
+
+        private fun isCanonicalIpv4(host: String): Boolean {
+            val octets = host.split(".")
+            if (octets.size != 4) return false
+            return octets.all { octet ->
+                octet.isNotEmpty() &&
+                    octet.length <= 3 &&
+                    (octet == "0" || !octet.startsWith("0")) &&
+                    octet.all { it in '0'..'9' } &&
+                    octet.toIntOrNull()?.let { it in 0..255 } == true
+            }
         }
 
         private fun parseQuery(rawQuery: String): Map<String, List<String>> {

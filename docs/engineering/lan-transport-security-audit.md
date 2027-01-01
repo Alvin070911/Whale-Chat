@@ -66,3 +66,40 @@ Do not mark transport security complete, disable cleartext globally, or invite m
 - Inspect CI diagnostics and fix every failure without removing or weakening tests.
 - Verify the Windows packaged Host startup and certificate persistence path, including restart and explicit re-pair after certificate loss/expiry.
 - Keep PR #7 open and unmerged; merge remains a manual owner action.
+
+
+## Implementation now present on Codex
+
+- Host TLS identity generation and persistence use the `selfsigned` runtime dependency. The host validates certificate dates, self-signature, CA status and key-pair matching; it refuses incomplete identity files instead of silently rotating them. On POSIX, the private-key file is repaired/enforced to mode 0600 and symlink identity files are rejected.
+- The WebSocket listener is HTTPS-backed (WSS) and the media listener is HTTPS-backed. Both consume the same persisted certificate and require TLS 1.2 or newer.
+- QR pairing now carries the SHA-256 digest of the exact certificate DER. TypeScript and Kotlin reject legacy QR payloads that omit the pin.
+- Android stores the pin with the pairing material and clears it when unpairing. Its OkHttp client uses a dedicated trust manager that checks certificate validity, self-signature, non-CA status, server-auth EKU, digital-signature key usage and exact certificate fingerprint. The hostname verifier repeats the exact pinned-certificate check because the host's LAN IPv4 address may change while its persisted certificate identity remains the same.
+- Android media URLs are centralized through an HTTPS base URL; the WebSocket uses WSS. Android manifest cleartext traffic is disabled. The Electron local API remains a separate loopback-only HTTP service and is intentionally not migrated to LAN TLS.
+- Existing SecureChannel / E2E authentication and replay protection remain in place as an application-layer security boundary in addition to TLS.
+
+## QR parser hardening and added regression coverage
+
+- Pairing QR parsing must accept only the exact `whale://pair` authority, with no user-info, port, path or fragment.
+- The advertised host is currently an IPv4 LAN address. Both protocol implementations reject non-canonical IPv4 values, malformed octets and duplicate identity parameters rather than silently selecting one value.
+- Host tests verify WSS and HTTPS expose the same pinned certificate, wrong pins fail, and cleartext HTTP cannot reach either LAN listener.
+- Certificate identity tests cover persistence, same-process concurrent first startup, incomplete identity pairs, private-key permissions, mismatched key/certificate pairs, expired host certificates and symlink rejection on POSIX.
+- Android pinning tests cover exact-pin acceptance, wrong/malformed pins, expired certificates, single-leaf-only server chains and rejection of client-certificate trust.
+
+## Explicit certificate rotation procedure
+
+There is intentionally no silent certificate replacement. To rotate a host certificate:
+
+1. Stop WhaleChat Host completely.
+2. Back up the application data directory using the normal database/data backup procedure.
+3. Delete **both** `host-tls.key.pem` and `host-tls.cert.pem` from the host data directory. Do not delete only one file; an incomplete pair is designed to fail startup closed.
+4. Start Host again so a new certificate and fingerprint are generated.
+5. Re-pair every Android device by scanning the newly displayed QR code. Existing devices must fail closed until re-paired because their stored fingerprint identifies the previous certificate.
+
+On Windows, the default host data directory is under the current user's AppData and relies on its inherited per-user ACL. A custom `WHALE_DATA_DIR` must likewise be protected by an owner-only Windows ACL; the current implementation does not rewrite arbitrary custom directory ACLs automatically.
+
+## Remaining acceptance gates
+
+- The commit under test must pass the Node/Host, protocol, Android unit, Android emulator instrumentation, desktop/UI and dependency-audit jobs. A successful job from an earlier SHA is not a substitute.
+- Run a packaged Windows host smoke test covering first certificate creation, restart persistence, concurrent start prevention, certificate-file loss, listener binding and explicit re-pair after rotation.
+- Run a physical Android device smoke test covering QR pairing, WSS reconnect, media upload/download, decoration assets, IP change and wrong-certificate rejection. Emulator/unit coverage is useful but does not replace testing on an actual Android device and target Wi-Fi stack.
+- Verify that custom Windows data directories have restrictive ACLs before storing the host private key there.

@@ -44,4 +44,26 @@ class PairingPayloadTest {
             PairingPayload.parse("$validQr&f=$fingerprint")
         }
     }
+ 
+    @Test
+    fun rejectsNonCanonicalIpv4Hosts() {
+        listOf("example.com", "192.168.001.020", "256.168.1.20", "192.168.1.20@evil", "192.168.1.20/path").forEach { host ->
+            assertThrows(ProtocolException::class.java) {
+                PairingPayload.parse(validQr.replace("192.168.1.20", host))
+            }
+        }
+    }
+
+    @Test
+    fun rejectsDuplicateHostTokenAndPublicKeyParameters() {
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse("$validQr&h=192.168.1.21")
+        }
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse("$validQr&t=other")
+        }
+        assertThrows(ProtocolException::class.java) {
+            PairingPayload.parse("$validQr&k=other")
+        }
+    }
 }
