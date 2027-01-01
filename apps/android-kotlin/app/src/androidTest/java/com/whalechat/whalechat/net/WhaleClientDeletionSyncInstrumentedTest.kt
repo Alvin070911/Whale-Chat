@@ -31,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -46,10 +47,14 @@ class WhaleClientDeletionSyncInstrumentedTest {
     private fun startPinnedTlsServer(server: MockWebServer, prefs: AppPrefs) {
         val certificate = HeldCertificate.Builder()
             .addSubjectAlternativeName("localhost")
+            .addSubjectAlternativeName("127.0.0.1")
             .build()
         val serverCertificates = HandshakeCertificates.Builder()
             .heldCertificate(certificate)
             .build()
+        // Bind explicitly to the same IPv4 loopback address used by the Android client.
+        // MockWebServer's platform-selected loopback may otherwise differ (IPv4 vs IPv6).
+        server.inetAddress = InetAddress.getByName("127.0.0.1")
         server.useHttps(serverCertificates.sslSocketFactory(), false)
         server.start()
 
@@ -418,7 +423,11 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 )
             }
 
-            assertTrue("Coil must use the QR-pinned HTTPS client; result=$result; requests=${server.requestCount}", result is SuccessResult)
+            val failure = (result as? coil.request.ErrorResult)?.throwable?.stackTraceToString()
+            assertTrue(
+                "Coil must use the QR-pinned HTTPS client; result=$result; failure=$failure; requests=${server.requestCount}",
+                result is SuccessResult,
+            )
             assertEquals("/private-media", server.takeRequest(10, TimeUnit.SECONDS)?.path)
         } finally {
             client?.dispose()
