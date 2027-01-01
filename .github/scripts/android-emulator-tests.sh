@@ -96,6 +96,10 @@ fi
   echo "abi=$(adb shell getprop ro.product.cpu.abi)"
 } > ../../android-device-info.txt
 
+# Preserve the non-secret Keystore security-level probe even on successful CI runs.
+# The report contains only backing-status booleans/API level, never key material.
+adb logcat -d -v threadtime -s WhaleChatKeyMaterialTest:I > ../../android-keystore-device-report.txt 2>/dev/null || true
+
 if [ "$result" -ne 0 ]; then
   adb logcat -d -v threadtime > ../../android-instrumentation-logcat.txt || true
   adb shell getprop > ../../android-device-props.txt || true
