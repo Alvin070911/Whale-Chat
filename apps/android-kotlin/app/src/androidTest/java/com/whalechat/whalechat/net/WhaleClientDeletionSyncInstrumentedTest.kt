@@ -45,10 +45,13 @@ class WhaleClientDeletionSyncInstrumentedTest {
         get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun startPinnedTlsServer(server: MockWebServer, prefs: AppPrefs) {
-        val certificate = HeldCertificate.Builder()
-            .addSubjectAlternativeName("localhost")
-            .addSubjectAlternativeName("127.0.0.1")
-            .build()
+        // Use a test-only server certificate with the same required EKU, key usage,
+        // SAN and non-CA constraints as the production Host TLS identity.
+        val certificatePem = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("whalechat-android-test-held.pem")
+            .bufferedReader()
+            .use { it.readText() }
+        val certificate = HeldCertificate.decode(certificatePem)
         val serverCertificates = HandshakeCertificates.Builder()
             .heldCertificate(certificate)
             .build()
