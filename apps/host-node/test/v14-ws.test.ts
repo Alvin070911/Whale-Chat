@@ -93,7 +93,11 @@ class TestClient {
         const value = predicate(frame);
         if (value) return value;
       }
-      if (Date.now() - start > timeout) throw new Error("等不到 " + label + "，收到 " + this.received.map((f) => f.type).join(","));
+      if (Date.now() - start > timeout) {
+        const errors = this.received.filter((frame) => frame.type === "error");
+        throw new Error("等不到 " + label + "，收到 " + this.received.map((f) => f.type).join(",") +
+          "；错误帧=" + JSON.stringify(errors));
+      }
       await sleep(15);
     }
   }
@@ -138,7 +142,22 @@ async function pairedHost() {
     const sync = await client.waitFor((f) => f.type === "sync.res", "initial sync.res");
     if (sync.type !== "sync.res") throw new Error("initial history sync missing");
     client.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
-    const ack = await client.waitFor((f) => f.type === "sync.complete.ack", "initial sync.complete.ack");
+    let ack: WireFrame;
+    try {
+      ack = await client.waitFor((f) => f.type === "sync.complete.ack", "initial sync.complete.ack");
+    } catch (error) {
+      const states = Array.from((host as any).connections.values()).map((entry: any) => ({
+        fullSyncRequired: entry.fullSyncRequired,
+        historySyncStarted: entry.historySyncStarted,
+        historySyncReady: entry.historySyncReady,
+        historySyncCursor: entry.historySyncCursor,
+        historySyncTarget: entry.historySyncTarget,
+        deletionSyncRequired: entry.deletionSyncRequired,
+        deletionSnapshotAcked: entry.deletionSnapshotAcked,
+        deletionSnapshotId: entry.deletionSnapshotId,
+      }));
+      throw new Error(String(error) + "；Host 同步状态=" + JSON.stringify(states));
+    }
     if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
   }
   cleanups.push({ host, dir, client });

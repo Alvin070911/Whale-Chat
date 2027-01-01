@@ -752,6 +752,7 @@ describe("host-node 与手机端协议互通", () => {
     // an increase would indicate that another device's request was broadcast here.
     const firstSyncResponseCount = first.take("sync.res").length;
     const firstWelcomeCount = first.take("welcome").length;
+    const firstPongCount = first.take("pong").length;
     const second = await pairNew("设备二");
     expect(first.take("welcome")).toHaveLength(firstWelcomeCount);
 
@@ -766,7 +767,7 @@ describe("host-node 与手机端协议互通", () => {
     second.send({ type: "ping" });
     await second.waitFor("pong");
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(first.take("pong")).toHaveLength(0);
+    expect(first.take("pong")).toHaveLength(firstPongCount);
 
     first.close();
     second.close();
