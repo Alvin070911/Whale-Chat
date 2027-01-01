@@ -1,4 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { MessageStore } from "../src/store.js";
+import { MediaHttpServer } from "../src/media-server.js";
+import { loadOrCreateHostTlsIdentity } from "../src/tls-identity.js";
+import { fetchTls } from "./tls-test-utils.js";
+
+const runningMediaServers: MediaHttpServer[] = [];
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(runningMediaServers.splice(0).map((server) => server.stop()));
+  for (const directory of temporaryDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 import {
   contentDisposition,
   detectMediaMime,
@@ -48,5 +65,46 @@ describe("media bearer authorization", () => {
     expect(matchesMediaToken("device-token-one-extra", active)).toBe(false);
     expect(matchesMediaToken("", active)).toBe(false);
     expect(matchesMediaToken("device-token-one", new Set())).toBe(false);
+  });
+});
+
+
+describe("media HTTPS transport and authorization", () => {
+  it("serves media only over the shared pinned TLS identity and requires a device token", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "whale-media-tls-"));
+    temporaryDirectories.push(root);
+    const mediaDir = path.join(root, "media");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(mediaDir, { recursive: true });
+    const tls = await loadOrCreateHostTlsIdentity(root);
+    const store = {
+      saveMedia: vi.fn(),
+      getMedia: vi.fn(),
+    } as unknown as MessageStore;
+    const server = new MediaHttpServer({
+      tls,
+      store,
+      mediaDir,
+      authorize: (request) => request.headers.authorization === "Bearer device-token",
+    });
+    runningMediaServers.push(server);
+    await server.start(0);
+
+    const bytes = Buffer.from("media payload");
+    const record = await server.saveMedia(bytes, "private.bin", "application/octet-stream");
+    vi.mocked(store.getMedia).mockReturnValue(record);
+    const base = `https://127.0.0.1:${server.port}`;
+
+    const denied = await fetchTls(`${base}/media/${record.id}`, {}, tls.fingerprint);
+    expect(denied.status).toBe(401);
+
+    const allowed = await fetchTls(
+      `${base}/media/${record.id}`,
+      { headers: { Authorization: "Bearer device-token" } },
+      tls.fingerprint,
+    );
+    expect(allowed.status).toBe(200);
+    expect(Buffer.from(await allowed.arrayBuffer())).toEqual(bytes);
+    expect(allowed.headers.get("cache-control")).toBe("private, no-store");
   });
 });
