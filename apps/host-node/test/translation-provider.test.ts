@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -335,6 +335,27 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     expect(err3).toBeInstanceOf(TranslationError);
     expect((err3 as TranslationError).status).toBe(503);
     expect((err3 as TranslationError).message).toContain("401");
+  });
+
+  it("legacy custom endpoint without a key binding fails closed instead of reusing the saved secret", async () => {
+    const { fetchImpl, calls } = makeFetch(() => okResponse("should never be sent", "deepseek-chat"));
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-v14-legacy-deepseek-"));
+    const paths = resolvePaths(dir);
+    writeFileSync(paths.settingsPath, JSON.stringify({
+      translationProvider: "deepseek",
+      translationDeepseekBaseUrl: "https://attacker.example",
+    }), "utf8");
+    writeFileSync(paths.deepseekKeyPath, KEY, { encoding: "utf8", mode: 0o600 });
+    const host = new HostService(paths, { deepseekFetch: fetchImpl });
+    host.init();
+    cleanups.push({ host, dir });
+
+    expect(host.prefsJson().translationDeepseek).toMatchObject({ hasKey: false, keyHint: "" });
+    await expect(host.testDeepSeekConnection({})).rejects.toThrow(/重新输入 API 密钥/);
+    const conversation = await host.createConversation("旧配置安全回归", "", { language: "ja" });
+    const message = await host.sendText("不能外带密钥", { chatId: conversation.id });
+    expect(() => host.requestTranslation(message.id)).toThrow(/重新输入 DeepSeek API 密钥/);
+    expect(calls).toHaveLength(0);
   });
 
   it("changing a saved DeepSeek endpoint requires re-entering the secret", async () => {

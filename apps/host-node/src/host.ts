@@ -301,6 +301,8 @@ export class HostService extends EventEmitter {
   private readonly translationJobs = new Map<string, TranslationJob>();
   /** DeepSeek 直连：密钥只在主机内存/独立文件；进行中的请求可取消。 */
   private deepseekApiKey = "";
+  /** SHA-256-bound endpoint sidecar prevents a legacy prefs URL from redirecting a saved secret. */
+  private deepseekKeyBaseUrl = "";
   private readonly deepseekAborts = new Map<string, AbortController>();
   private readonly deepseekQueue: string[] = [];
   private deepseekRunning = 0;
@@ -1217,14 +1219,57 @@ export class HostService extends EventEmitter {
     this.loadDeepSeekKey();
   }
 
+  private deepseekKeyBindingPath(): string {
+    return this.paths.deepseekKeyPath + ".binding";
+  }
+
+  private deepseekBindingValue(key: string, baseUrl: string): string {
+    return createHash("sha256").update(key, "utf8").digest("hex") + "\n" + normalizeDeepSeekBaseUrl(baseUrl) + "\n";
+  }
+
+  private deepseekKeyIsBoundTo(baseUrl: string): boolean {
+    return Boolean(
+      this.deepseekApiKey && this.deepseekKeyBaseUrl &&
+      this.deepseekKeyBaseUrl === normalizeDeepSeekBaseUrl(baseUrl),
+    );
+  }
+
   private loadDeepSeekKey(): void {
     try {
       this.deepseekApiKey = existsSync(this.paths.deepseekKeyPath)
         ? readFileSync(this.paths.deepseekKeyPath, "utf8").trim()
         : "";
+      this.deepseekKeyBaseUrl = "";
+      if (!this.deepseekApiKey) return;
+      const bindingPath = this.deepseekKeyBindingPath();
+      const configuredBase = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+      if (!existsSync(bindingPath)) {
+        // Legacy keys can be safely migrated only when the old configuration still
+        // points at the official default. Custom historical endpoints require re-entry.
+        if (configuredBase !== DEFAULT_DEEPSEEK_BASE_URL) {
+          log(this.paths, "DeepSeek 旧密钥缺少接口绑定记录；为防止历史 prefs 重定向，要求重新输入 API 密钥");
+          return;
+        }
+        writeFileSync(bindingPath, this.deepseekBindingValue(this.deepseekApiKey, configuredBase), {
+          encoding: "utf8", mode: 0o600,
+        });
+        this.deepseekKeyBaseUrl = configuredBase;
+        return;
+      }
+      const [expectedHash = "", boundBase = ""] = readFileSync(bindingPath, "utf8").trimEnd().split("\\n");
+      const actualHash = createHash("sha256").update(this.deepseekApiKey, "utf8").digest("hex");
+      const validHash = /^[a-f0-9]{64}$/.test(expectedHash) &&
+        timingSafeEqual(Buffer.from(expectedHash, "hex"), Buffer.from(actualHash, "hex"));
+      const invalidBase = validateDeepSeekBaseUrl(boundBase);
+      if (!validHash || invalidBase || !boundBase) {
+        log(this.paths, "DeepSeek 密钥与接口绑定记录无效；为保护密钥，要求重新输入 API 密钥");
+        return;
+      }
+      this.deepseekKeyBaseUrl = normalizeDeepSeekBaseUrl(boundBase);
     } catch (error) {
       this.deepseekApiKey = "";
-      log(this.paths, "读取 DeepSeek 翻译密钥失败：" + String(error));
+      this.deepseekKeyBaseUrl = "";
+      log(this.paths, "读取 DeepSeek 翻译密钥或接口绑定记录失败：" + String(error));
     }
   }
 
@@ -1246,30 +1291,40 @@ export class HostService extends EventEmitter {
     delete raw.translationDeepseekApiKey;
   }
 
-  private saveDeepSeekKey(raw: string): void {
+  private saveDeepSeekKey(raw: string, baseUrl = this.prefs.translationDeepseekBaseUrl): void {
     const key = raw.trim();
+    const bindingPath = this.deepseekKeyBindingPath();
     if (!key) {
-      this.deepseekApiKey = "";
-      if (existsSync(this.paths.deepseekKeyPath)) {
-        try {
-          unlinkSync(this.paths.deepseekKeyPath);
-        } catch (error) {
-          log(this.paths, "清除 DeepSeek 翻译密钥失败：" + String(error));
-          throw new TranslationError("清除 DeepSeek API 密钥失败，请检查数据目录权限");
+      try {
+        for (const file of [this.paths.deepseekKeyPath, bindingPath]) {
+          if (existsSync(file)) unlinkSync(file);
         }
+      } catch (error) {
+        log(this.paths, "清除 DeepSeek 翻译密钥失败：" + String(error));
+        throw new TranslationError("清除 DeepSeek API 密钥失败，请检查数据目录权限");
       }
+      this.deepseekApiKey = "";
+      this.deepseekKeyBaseUrl = "";
       log(this.paths, "DeepSeek 翻译密钥已清除");
       return;
     }
     if (key.length > 512) throw new TranslationError("DeepSeek API 密钥太长");
+    const normalizedBase = normalizeDeepSeekBaseUrl(baseUrl);
+    const invalidBase = validateDeepSeekBaseUrl(normalizedBase);
+    if (invalidBase) throw new TranslationError(invalidBase, 400);
     try {
+      // The sidecar includes the key digest. A partial update/crash therefore fails
+      // closed instead of pairing an old endpoint with a newly written secret.
       writeFileSync(this.paths.deepseekKeyPath, key, { encoding: "utf8", mode: 0o600 });
+      writeFileSync(bindingPath, this.deepseekBindingValue(key, normalizedBase), { encoding: "utf8", mode: 0o600 });
     } catch (error) {
-      log(this.paths, "保存 DeepSeek 翻译密钥失败：" + String(error));
+      this.deepseekKeyBaseUrl = "";
+      log(this.paths, "保存 DeepSeek 翻译密钥或接口绑定失败：" + String(error));
       throw new TranslationError("保存 DeepSeek API 密钥失败，请检查数据目录权限");
     }
     this.deepseekApiKey = key;
-    log(this.paths, "DeepSeek 翻译密钥已更新");
+    this.deepseekKeyBaseUrl = normalizedBase;
+    log(this.paths, "DeepSeek 翻译密钥已更新并绑定到当前接口地址");
   }
 
   async savePrefs(patch: HostPrefs): Promise<HostPrefs> {
@@ -1301,7 +1356,7 @@ export class HostService extends EventEmitter {
     if (this.deepseekApiKey && nextBaseUrl !== currentBaseUrl && !apiKey && !clearKey) {
       throw new TranslationError("更换 DeepSeek 接口地址必须重新输入 API 密钥", 400);
     }
-    if (apiKey) this.saveDeepSeekKey(apiKey);
+    if (apiKey) this.saveDeepSeekKey(apiKey, nextBaseUrl);
     else if (clearKey) this.saveDeepSeekKey("");
     if (typeof ds?.baseUrl === "string") incoming.translationDeepseekBaseUrl = ds.baseUrl;
     if (typeof ds?.model === "string") incoming.translationDeepseekModel = ds.model;
@@ -1338,9 +1393,10 @@ export class HostService extends EventEmitter {
 
   /** 给界面/手机看的 DeepSeek 配置状态（不含密钥，只露末 4 位）。 */
   private deepseekPublicView(): NonNullable<HostPrefs["translationDeepseek"]> {
+    const keyIsUsable = this.deepseekKeyIsBoundTo(this.prefs.translationDeepseekBaseUrl);
     return {
-      hasKey: this.deepseekApiKey.length > 0,
-      keyHint: deepseekKeyHint(this.deepseekApiKey),
+      hasKey: keyIsUsable,
+      keyHint: keyIsUsable ? deepseekKeyHint(this.deepseekApiKey) : "",
       baseUrl: normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl),
       model: normalizeDeepSeekModel(this.prefs.translationDeepseekModel),
     };
@@ -1351,9 +1407,10 @@ export class HostService extends EventEmitter {
   }
 
   private deepseekConfig(): { apiKey: string; baseUrl: string; model: string } {
+    const baseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
     return {
-      apiKey: this.deepseekApiKey,
-      baseUrl: normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl),
+      apiKey: this.deepseekKeyIsBoundTo(baseUrl) ? this.deepseekApiKey : "",
+      baseUrl,
       model: normalizeDeepSeekModel(this.prefs.translationDeepseekModel),
     };
   }
@@ -1372,8 +1429,9 @@ export class HostService extends EventEmitter {
     const savedBaseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
     const baseUrl = normalizeDeepSeekBaseUrl(typedBase || savedBaseUrl);
     // Never send the host's saved secret to a caller-selected endpoint.
-    if (!typedKey && this.deepseekApiKey && baseUrl !== savedBaseUrl) {
-      throw new TranslationError("更换 DeepSeek 接口地址必须重新输入 API 密钥", 400);
+    if (!typedKey && this.deepseekApiKey &&
+        (baseUrl !== savedBaseUrl || !this.deepseekKeyIsBoundTo(baseUrl))) {
+      throw new TranslationError("当前 DeepSeek 密钥未绑定到该接口地址，请重新输入 API 密钥", 400);
     }
     const typedModel = typeof input.model === "string" ? input.model.trim() : "";
     const model = normalizeDeepSeekModel(typedModel || this.prefs.translationDeepseekModel);
@@ -3039,7 +3097,9 @@ export class HostService extends EventEmitter {
     }
     if (this.hasPendingTranslation(message.id)) return { ok: true, pending: true };
     if (this.translationProvider === "deepseek") {
-      if (!this.deepseekApiKey) throw new TranslationError("请先在设置中填写 DeepSeek API 密钥", 503);
+      if (!this.deepseekKeyIsBoundTo(this.prefs.translationDeepseekBaseUrl)) {
+        throw new TranslationError("请重新输入 DeepSeek API 密钥并确认接口地址", 503);
+      }
     } else if (!this.pluginOnline) {
       throw new TranslationError("翻译需要 DSH 插件在线", 503);
     }
@@ -3052,7 +3112,7 @@ export class HostService extends EventEmitter {
     const chat = this.findConversation(message.chatId);
     if (!chat || !autoTranslationEnabled(chat)) return;
     if (this.translationProvider === "deepseek") {
-      if (!this.deepseekApiKey) return;
+      if (!this.deepseekKeyIsBoundTo(this.prefs.translationDeepseekBaseUrl)) return;
     } else if (!this.pluginOnline) {
       return;
     }
