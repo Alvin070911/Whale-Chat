@@ -328,6 +328,32 @@ class MessageStoreOfflineSyncTest {
     }
 
     @Test
+    fun fullSyncSnapshotMergeCanPreserveLocalOnlyRowsAndTheHighWaterCursor() {
+        val store = MessageStore(context)
+        try {
+            store.upsert(message("phone-only-last-copy", 12))
+            store.upsert(message("shared-before-restore", 9))
+            assertEquals("phone-only-last-copy", store.messageIdAtSeq(12L))
+            assertEquals(12L, store.maxSeq())
+
+            // A restored host snapshot is merged, not preceded by clearMessagesForFullSync().
+            store.upsert(message("host-restored-first", 1))
+            store.upsert(message("host-restored-cursor", 9))
+            store.upsert(message("host-restored-tail", 10))
+
+            val rows = store.recent(50)
+            assertTrue(rows.any { it.id == "phone-only-last-copy" })
+            assertTrue(rows.any { it.id == "shared-before-restore" })
+            assertTrue(rows.any { it.id == "host-restored-first" })
+            assertTrue(rows.any { it.id == "host-restored-tail" })
+            assertEquals("phone-only-last-copy", store.messageIdAtSeq(12L))
+            assertEquals(12L, store.maxSeq())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun fullHistoryResetClearsRowsAndCursorBeforeAuthoritativeResync() {
         val store = MessageStore(context)
         try {

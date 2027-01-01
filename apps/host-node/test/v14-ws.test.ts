@@ -313,7 +313,6 @@ describe("host restore cursor identity", () => {
       deletionCursor: welcome.deletionSequence ?? 0,
       fullSyncPending: false,
     });
-    cleanups.push({ host, dir: "", client: reconnect });
     const restored = await reconnect.waitFor(
       (frame) => frame.type === "welcome" && frame.fullSyncRequired === true ? frame : false,
       "回滚后的强制全量同步",
