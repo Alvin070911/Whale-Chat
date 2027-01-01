@@ -648,6 +648,8 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("消息删除发生在异步媒体增强期间时，不会被迟到的消息重新插入", async () => {
+    const client = await pairNew("异步删除竞态设备", "1.5.0");
+    if (!client.deviceId) throw new Error("paired device ID missing");
     const service = host as unknown as {
       onIncomingMessage: (message: WhaleMessage, deviceId?: string) => Promise<void>;
       enrichPayloads: (payload: WhaleMessage["payload"]) => Promise<WhaleMessage["payload"][]>;
@@ -665,7 +667,7 @@ describe("host-node 与手机端协议互通", () => {
       payload: { type: "text", text: "并发删除测试" },
     };
     try {
-      const pending = service.onIncomingMessage(message, "device-race");
+      const pending = service.onIncomingMessage(message, client.deviceId);
       await Promise.resolve();
       host.deleteMessage(message.id);
       release([message.payload]);
@@ -674,6 +676,42 @@ describe("host-node 与手机端协议互通", () => {
       expect(host.store.hasDeletion(message.id)).toBe(true);
     } finally {
       service.enrichPayloads = original;
+      client.close();
+    }
+  });
+
+  it("设备撤销配对后，异步媒体增强中的旧消息不能再写入数据库", async () => {
+    const client = await pairNew("撤销竞态设备", "1.5.0");
+    if (!client.deviceId) throw new Error("paired device ID missing");
+    const deviceId = client.deviceId;
+    const service = host as unknown as {
+      onIncomingMessage: (message: WhaleMessage, deviceId?: string) => Promise<void>;
+      enrichPayloads: (payload: WhaleMessage["payload"]) => Promise<WhaleMessage["payload"][]>;
+    };
+    const original = service.enrichPayloads;
+    let release!: (payloads: WhaleMessage["payload"][]) => void;
+    service.enrichPayloads = () => new Promise((resolve) => { release = resolve; });
+    const message: WhaleMessage = {
+      id: "m_revoked_during_enrichment",
+      chatId: "chat",
+      sender: "mobile",
+      ts: Date.now(),
+      seq: 0,
+      status: "sending",
+      payload: { type: "text", text: "撤销配对竞态测试" },
+    };
+    try {
+      const pending = service.onIncomingMessage(message, deviceId);
+      await Promise.resolve();
+      await host.unpair(deviceId);
+      release([message.payload]);
+      await pending;
+      expect(host.store.findPeer(deviceId)).toBeNull();
+      expect(host.store.messageById(message.id)).toBeNull();
+      expect(host.store.hasDeletion(message.id)).toBe(false);
+    } finally {
+      service.enrichPayloads = original;
+      client.close();
     }
   });
 
