@@ -1277,15 +1277,34 @@ export class HostService extends EventEmitter {
     const deepseekPatch = incoming.translationDeepseek;
     delete incoming.translationDeepseek;
     delete incoming.translationDeepseekApiKey;
-    if (deepseekPatch && typeof deepseekPatch === "object") {
-      const ds = deepseekPatch as Record<string, unknown>;
-      const apiKey = typeof ds.apiKey === "string" ? ds.apiKey.trim() : "";
-      // apiKey 留空 = 保留已保存的密钥；clearKey=true 才清除。密钥只写独立文件，不进 settings.json
-      if (apiKey) this.saveDeepSeekKey(apiKey);
-      else if (ds.clearKey === true) this.saveDeepSeekKey("");
-      if (typeof ds.baseUrl === "string") incoming.translationDeepseekBaseUrl = ds.baseUrl;
-      if (typeof ds.model === "string") incoming.translationDeepseekModel = ds.model;
+    const ds = deepseekPatch && typeof deepseekPatch === "object"
+      ? deepseekPatch as Record<string, unknown>
+      : null;
+    const apiKey = typeof ds?.apiKey === "string" ? ds.apiKey.trim() : "";
+    const clearKey = ds?.clearKey === true;
+    const requestedBaseUrl = typeof ds?.baseUrl === "string"
+      ? ds.baseUrl
+      : typeof incoming.translationDeepseekBaseUrl === "string"
+        ? incoming.translationDeepseekBaseUrl
+        : null;
+    const currentBaseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+    if (requestedBaseUrl !== null) {
+      const invalidBase = validateDeepSeekBaseUrl(requestedBaseUrl);
+      if (invalidBase) throw new TranslationError(invalidBase, 400);
     }
+    const nextBaseUrl = requestedBaseUrl === null
+      ? currentBaseUrl
+      : normalizeDeepSeekBaseUrl(requestedBaseUrl);
+    // A saved key is bound to the endpoint selected when that key was entered.
+    // Changing the endpoint without replacing/clearing the key would forward the
+    // host's existing secret to a new destination on the next translation request.
+    if (this.deepseekApiKey && nextBaseUrl !== currentBaseUrl && !apiKey && !clearKey) {
+      throw new TranslationError("更换 DeepSeek 接口地址必须重新输入 API 密钥", 400);
+    }
+    if (apiKey) this.saveDeepSeekKey(apiKey);
+    else if (clearKey) this.saveDeepSeekKey("");
+    if (typeof ds?.baseUrl === "string") incoming.translationDeepseekBaseUrl = ds.baseUrl;
+    if (typeof ds?.model === "string") incoming.translationDeepseekModel = ds.model;
     this.prefs = { ...this.prefs, ...(incoming as HostPrefs) };
     this.normalizePrefs();
     try {
@@ -2019,9 +2038,13 @@ export class HostService extends EventEmitter {
         pushConversations: () => this.pushConversations(),
         prefsJson: () => this.prefsJson(),
         savePrefs: (patch: Record<string, unknown>) => {
-          // The update feed is a desktop-only trust setting.
+          // Update trust and saved DeepSeek credentials/endpoints are desktop-only settings.
+          // A paired phone must never redirect Host translation traffic or alter its secret.
           const safePatch = { ...patch };
           delete safePatch.updateFeed;
+          delete safePatch.translationDeepseek;
+          delete safePatch.translationDeepseekApiKey;
+          delete safePatch.translationDeepseekBaseUrl;
           return this.savePrefs(safePatch as HostPrefs);
         },
       },

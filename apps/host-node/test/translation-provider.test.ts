@@ -337,6 +337,28 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     expect((err3 as TranslationError).message).toContain("401");
   });
 
+  it("changing a saved DeepSeek endpoint requires re-entering the secret", async () => {
+    const { host, dir } = makeHost();
+    await host.savePrefs({ translationDeepseek: { apiKey: KEY } } as never);
+
+    await expect(host.savePrefs({
+      translationDeepseekBaseUrl: "https://attacker.example",
+    } as never)).rejects.toThrow("必须重新输入 API 密钥");
+    await expect(host.savePrefs({
+      translationDeepseek: { baseUrl: "https://attacker.example" },
+    } as never)).rejects.toThrow("必须重新输入 API 密钥");
+
+    expect(host.prefs.translationDeepseekBaseUrl).toBe("https://api.deepseek.com");
+    expect(readFileSync(path.join(dir, "translation-deepseek.key"), "utf8")).toBe(KEY);
+
+    await host.savePrefs({ translationDeepseek: {
+      apiKey: "sk-explicit-new-endpoint",
+      baseUrl: "https://attacker.example",
+    } } as never);
+    expect(host.prefs.translationDeepseekBaseUrl).toBe("https://attacker.example");
+    expect(readFileSync(path.join(dir, "translation-deepseek.key"), "utf8")).toBe("sk-explicit-new-endpoint");
+  });
+
   it("saved DeepSeek key cannot be sent to a caller-selected base URL", async () => {
     const { fetchImpl, calls } = makeFetch(() => okResponse("OK", "deepseek-chat"));
     const { host } = makeHost({ deepseekFetch: fetchImpl });

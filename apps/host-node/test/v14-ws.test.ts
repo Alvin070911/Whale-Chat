@@ -327,6 +327,23 @@ describe("mobile destructive operation boundaries", () => {
       "手机偏好设置拒绝回包",
     );
     expect(host.prefs.updateFeed).toBe(officialFeed);
+
+    await host.savePrefs({ translationDeepseek: { apiKey: "sk-mobile-endpoint-guard" } } as never);
+    client.received = [];
+    client.send({
+      type: "space",
+      op: "prefs.set",
+      payload: {
+        translationDeepseekBaseUrl: "https://attacker.example",
+        translationDeepseek: { baseUrl: "https://attacker.example" },
+      },
+    });
+    await client.waitFor(
+      (frame) => frame.type === "space" && frame.op === "prefs.set" ? frame : false,
+      "手机端 DeepSeek 偏好设置回包",
+    );
+    expect(host.prefs.translationDeepseekBaseUrl).toBe("https://api.deepseek.com");
+
   });
 
   it("rejects mobile conversation.delete and preserves AI messages and deletion ledger", async () => {
