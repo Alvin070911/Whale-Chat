@@ -235,7 +235,7 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     let mode: "fail" | "ok" = "fail";
     const { fetchImpl, calls } = makeFetch(() =>
       mode === "fail"
-        ? jsonResponse(401, { error: { message: "Authentication Fails" } })
+        ? jsonResponse(401, { error: { message: "Authentication Fails: " + KEY } })
         : okResponse("今日はとても疲れた"),
     );
     const { host, events } = makeHost({ deepseekFetch: fetchImpl });
@@ -245,6 +245,7 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     const err = await waitFor(() => translations(events).find((t) => t.status === "error" && t.messageId === sent.id), "错误事件");
     expect(err.error).toContain("401");
     expect(err.error).toContain("密钥无效");
+    expect(err.error).not.toContain(KEY);
     expect(host.pendingTranslationCount).toBe(0);
     expect(host.translationsForChat(chat.id)).toEqual([]);
     mode = "ok";
