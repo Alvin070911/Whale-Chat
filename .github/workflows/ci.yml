@@ -83,6 +83,11 @@ jobs:
             )
             foreach ($target in $targets) {
               $acl = Get-Acl -LiteralPath $target
+              $ownerSid = $acl.Owner
+              try { $ownerSid = ([Security.Principal.NTAccount]$ownerSid).Translate([Security.Principal.SecurityIdentifier]).Value } catch {}
+              if ($ownerSid -ne $allowedSids[0]) {
+                throw "Host data tree entry is not owned by the current user: $target"
+              }
               if (-not $acl.AreAccessRulesProtected) {
                 throw "ACL inheritance is still enabled for $target"
               }
