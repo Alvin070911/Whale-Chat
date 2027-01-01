@@ -582,6 +582,55 @@ describe("host-node 与手机端协议互通", () => {
     other.close();
   });
 
+  it("手机只能删除自己发送的消息，不能删除其他设备或电脑的消息", async () => {
+    const sender = await pairNew("消息所有者设备");
+    const other = await pairNew("删除请求设备");
+    const message: WhaleMessage = {
+      id: "m_delete_owner_guard",
+      chatId: "chat",
+      sender: "mobile",
+      ts: Date.now(),
+      seq: 0,
+      status: "sending",
+      payload: { type: "text", text: "只能由发送设备删除" },
+    };
+    sender.send({ type: "msg", message });
+    await waitForMessage(sender, message.id);
+
+    other.send({ type: "delete", messageId: message.id, chatId: message.chatId });
+    const denied = await other.waitFor("error");
+    expect(denied.type === "error" && denied.code).toBe("message_delete_denied");
+    expect(host.store.messageById(message.id)).not.toBeNull();
+    expect(host.store.hasDeletion(message.id)).toBe(false);
+
+    const pcMessage = await host.sendText("电脑消息不可由手机删除");
+    other.send({ type: "delete", messageId: pcMessage.id, chatId: pcMessage.chatId });
+    const pcDenied = await other.waitFor("error");
+    expect(pcDenied.type === "error" && pcDenied.code).toBe("message_delete_denied");
+    expect(host.store.messageById(pcMessage.id)).not.toBeNull();
+    expect(host.store.hasDeletion(pcMessage.id)).toBe(false);
+
+    sender.send({ type: "delete", messageId: message.id, chatId: message.chatId });
+    await other.waitFor("delete");
+    expect(host.store.messageById(message.id)).toBeNull();
+    expect(host.store.hasDeletion(message.id)).toBe(true);
+
+    // A repeated delete for an existing tombstone is harmless and does not create
+    // a second deletion event or grant another device undo ownership.
+    const before = host.store.deletionLedgerState().currentSequence;
+    sender.send({ type: "delete", messageId: message.id, chatId: message.chatId });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(host.store.deletionLedgerState().currentSequence).toBe(before);
+
+    other.send({ type: "delete", messageId: "m_unknown_delete_target", chatId: "chat" });
+    const unknownDenied = await other.waitFor("error");
+    expect(unknownDenied.type === "error" && unknownDenied.code).toBe("message_delete_not_found");
+    expect(host.store.hasDeletion("m_unknown_delete_target")).toBe(false);
+
+    sender.close();
+    other.close();
+  });
+
   it("手机只能撤销自己发起的删除，拒绝其他设备的撤销请求", async () => {
     const owner = await pairNew("删除发起设备");
     const other = await pairNew("其他配对设备");
