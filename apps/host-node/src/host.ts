@@ -1786,6 +1786,11 @@ export class HostService extends EventEmitter {
       frame.type !== "sync.complete" &&
       frame.type !== "ping"
     ) {
+      log(this.paths, "删除同步屏障拒绝帧 type=" + frame.type +
+        " fullSyncRequired=" + String(connection?.fullSyncRequired ?? false) +
+        " deletionSyncRequired=" + String(connection?.deletionSyncRequired ?? false) +
+        " snapshotAcked=" + String(connection?.deletionSnapshotAcked ?? false) +
+        " snapshotPending=" + String(connection?.deletionSnapshotId !== null));
       this.sendToSocket(socket, {
         type: "error",
         code: "deletion_sync_required",
@@ -1869,9 +1874,11 @@ export class HostService extends EventEmitter {
         entry.historySyncStarted = false;
         entry.historySyncReady = false;
         entry.historySyncCursor = 0;
-        if (entry.deletionSnapshotAcked && entry.deletionSnapshotId === null) {
-          entry.deletionSyncRequired = false;
-        }
+        // This completion is accepted only after the current snapshot ACK and the
+        // final contiguous history page. Close the complete barrier as one transition.
+        entry.deletionSnapshotId = null;
+        entry.deletionSnapshotAcked = true;
+        entry.deletionSyncRequired = false;
         this.sendToSocket(socket, {
           type: "sync.complete.ack",
           generation: frame.generation,

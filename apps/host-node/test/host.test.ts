@@ -748,9 +748,9 @@ describe("host-node 与手机端协议互通", () => {
 
   it("sync.res 只返回给发起同步请求的设备，welcome 也不串发给已连接设备", async () => {
     const first = await pairNew("设备一");
-    // Discard the sync response from this client's own initial full sync; only
-    // responses emitted by the subsequent request are relevant to isolation.
-    first.take("sync.res");
+    // Remember the response count from this client's own initial full sync; only
+    // an increase would indicate that another device's request was broadcast here.
+    const firstSyncResponseCount = first.take("sync.res").length;
     const firstWelcomeCount = first.take("welcome").length;
     const second = await pairNew("设备二");
     expect(first.take("welcome")).toHaveLength(firstWelcomeCount);
@@ -761,7 +761,7 @@ describe("host-node 与手机端协议互通", () => {
     const response = await second.waitForNext("sync.res", syncStart);
     expect(response.type === "sync.res" && response.messages.some((item) => item.id === message.id)).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(first.take("sync.res")).toHaveLength(0);
+    expect(first.take("sync.res")).toHaveLength(firstSyncResponseCount);
 
     second.send({ type: "ping" });
     await second.waitFor("pong");
