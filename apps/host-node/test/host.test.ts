@@ -25,6 +25,7 @@ import {
 } from "@whale/protocol";
 
 import { HostService } from "../src/host.js";
+import { MediaStorageQuotaExceededError } from "../src/media-server.js";
 import { MessageStore } from "../src/store.js";
 import { resolvePaths } from "../src/paths.js";
 import { fetchTls } from "./tls-test-utils.js";
@@ -1497,6 +1498,25 @@ describe("host-node 与手机端协议互通", () => {
     expect(options.defaults.rvc).toBe("vu01");
     expect(options.defaults.gpt).toBeNull();
     expect(options.updatedAt).toBeGreaterThan(0);
+  });
+
+  it("内部生成媒体与 HTTP 上传共用同一总配额，不能绕过限制", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "whale-host-media-quota-"));
+    const host2 = new HostService(resolvePaths(dir2), { mediaMaxBytes: 5 });
+    try {
+      const first = await host2.saveMedia(Buffer.from("12345"), "first.bin", "application/octet-stream");
+      expect(first.size).toBe(5);
+      await expect(host2.saveMedia(Buffer.from("x"), "overflow.bin", "application/octet-stream"))
+        .rejects.toBeInstanceOf(MediaStorageQuotaExceededError);
+      // Identical content-addressed data is already on disk and does not consume quota twice.
+      const duplicate = await host2.saveMedia(Buffer.from("12345"), "duplicate.bin", "application/octet-stream");
+      expect(duplicate.id).toBe(first.id);
+      expect(host2.store.listMediaIds().map((row) => row.id)).toEqual([first.id]);
+      expect(readdirSync(host2.paths.mediaDir)).toEqual([first.id]);
+    } finally {
+      await host2.dispose();
+      rmSync(dir2, { recursive: true, force: true });
+    }
   });
 
   it("孤儿媒体清理必须保留日记、空间相册、表情包、照片和两类头像引用", async () => {

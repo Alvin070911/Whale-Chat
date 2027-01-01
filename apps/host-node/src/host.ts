@@ -129,6 +129,7 @@ export function conversationFieldsFrom(raw: Record<string, unknown>): Conversati
 }
 import { loadIdentity } from "./identity.js";
 import { MediaHttpServer, detectMediaMime, matchesMediaToken, sanitizeMediaName } from "./media-server.js";
+import { MediaStorage } from "./media-storage.js";
 import { LocalApiServer } from "./api-server.js";
 import { loadOrCreateHostTlsIdentity, type HostTlsIdentity } from "./tls-identity.js";
 
@@ -241,6 +242,8 @@ export interface HostServiceOptions {
   holidayNow?: () => number;
   holidayAutoRefresh?: boolean;
   holidayUpdateIntervalMs?: number;
+  /** Test/config override for the shared media storage quota. */
+  mediaMaxBytes?: number;
 }
 
 export interface ConversationExtra {
@@ -368,6 +371,7 @@ export class HostService extends EventEmitter {
   private wss: WebSocketServer | null = null;
   private tlsIdentity: HostTlsIdentity | null = null;
   private mediaServer: MediaHttpServer | null = null;
+  private readonly mediaStorage: MediaStorage;
   private apiServer: LocalApiServer | null = null;
 
   constructor(paths: HostPaths, options: HostServiceOptions = {}) {
@@ -375,6 +379,7 @@ export class HostService extends EventEmitter {
     this.paths = paths;
     this.store = MessageStore.open(paths.dbPath);
     try {
+    this.mediaStorage = new MediaStorage({ store: this.store, mediaDir: this.paths.mediaDir, mediaMaxBytes: options.mediaMaxBytes });
     this.loadApiToken();
     this.identity = loadIdentity(paths);
     this.decoDir = resolveDecoDir();
@@ -1442,6 +1447,7 @@ export class HostService extends EventEmitter {
         tls: this.requireTlsIdentity(),
         store: this.store,
         mediaDir: this.paths.mediaDir,
+        storage: this.mediaStorage,
       listStickers: () => this.store.listStickers(),
       removeCustom: (id) => this.removeCustom(id),
       addSticker: (name, mediaId) => this.addSticker(name, mediaId),
@@ -2446,14 +2452,9 @@ export class HostService extends EventEmitter {
     return first!;
   }
 
-  /** 媒体文件落盘（内容寻址，同内容只存一份）。 */
+  /** All internal media producers share the same quota/atomic writer as HTTP uploads. */
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
-    const id = sha256Hex(bytes);
-    const file = path.join(this.paths.mediaDir, id);
-    if (!existsSync(file)) writeFileSync(file, bytes);
-    const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
-    this.store.saveMedia(record);
-    return record;
+    return this.mediaStorage.saveMedia(bytes, name, mime);
   }
 
   mediaPathFor(mediaId: string): string {

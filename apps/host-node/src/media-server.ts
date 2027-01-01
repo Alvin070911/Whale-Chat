@@ -1,10 +1,11 @@
 import { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, createReadStream, existsSync, openSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
+import { closeSync, createReadStream, existsSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
 import type { Duplex } from "node:stream";
+import { MediaStorage } from "./media-storage.js";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
   PersonaQuizError,
@@ -36,6 +37,8 @@ export interface MediaOptions {
   testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
   /** Total on-disk media budget, including orphan and temporary files. Defaults to 10 GiB. */
   mediaMaxBytes?: number;
+  /** Shared writer also used by HostService internal media producers. */
+  storage?: MediaStorage;
 }
 
 export function matchesMediaToken(candidate: string, tokens: ReadonlySet<string>): boolean {
@@ -92,15 +95,16 @@ export function isValidMediaId(id: string): boolean {
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
   private server: HttpsServer | null = null;
-  private mediaWriteQueue: Promise<void> = Promise.resolve();
   private readonly sockets = new Set<Duplex>();
   private readonly options: MediaOptions;
+  private readonly storage: MediaStorage;
   /** Buffering uploads is intentionally serialized: each accepted body may be up to 200 MiB. */
   private activeUploads = 0;
   private readonly maxConcurrentUploads = 1;
 
   constructor(options: MediaOptions) {
     this.options = options;
+    this.storage = options.storage ?? new MediaStorage(options);
   }
 
   port = 0;
@@ -166,48 +170,8 @@ export class MediaHttpServer {
     this.sockets.clear();
   }
 
-  private currentMediaBytes(): number {
-    let total = 0;
-    for (const entry of readdirSync(this.options.mediaDir, { withFileTypes: true })) {
-      // Count regular files, including orphaned content and interrupted-upload
-      // temporaries. Never follow symlinks while enforcing a storage budget.
-      if (!entry.isFile()) continue;
-      total += statSync(path.join(this.options.mediaDir, entry.name)).size;
-    }
-    return total;
-  }
-
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
-    // Serialize all writers (including link previews) so concurrent requests
-    // cannot race the quota check and exceed the configured on-disk budget.
-    const previous = this.mediaWriteQueue;
-    let release!: () => void;
-    this.mediaWriteQueue = new Promise<void>((resolve) => { release = resolve; });
-    await previous;
-    try {
-      const id = createHash("sha256").update(bytes).digest("hex");
-      const file = path.join(this.options.mediaDir, id);
-      if (!existsSync(file)) {
-        const configured = this.options.mediaMaxBytes ?? Number(process.env.WHALE_MEDIA_MAX_BYTES ?? 10 * 1024 * 1024 * 1024);
-        const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 10 * 1024 * 1024 * 1024;
-        const used = this.currentMediaBytes();
-        if (bytes.length > limit - used) throw new MediaStorageQuotaExceededError();
-        // Publish only complete content-addressed files. A disk-full/process crash
-        // must not leave a partial file under the final SHA-256 name.
-        const temporary = path.join(this.options.mediaDir, "." + id + "." + randomUUID() + ".tmp");
-        try {
-          writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
-          renameSync(temporary, file);
-        } finally {
-          try { unlinkSync(temporary); } catch { /* renamed or already cleaned */ }
-        }
-      }
-      const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
-      this.options.store.saveMedia(record);
-      return record;
-    } finally {
-      release();
-    }
+    return this.storage.saveMedia(bytes, name, mime);
   }
 
   /** 某个媒体 id 是否已经存过（校验用户上传的装饰）。 */
@@ -493,10 +457,6 @@ export function contentDisposition(name: string, disposition: "inline" | "attach
   const safeName = sanitizeMediaName(name);
   const ascii = safeName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
   return disposition + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(safeName);
-}
-
-export class MediaStorageQuotaExceededError extends Error {
-  constructor() { super("Media storage quota exceeded"); this.name = "MediaStorageQuotaExceededError"; }
 }
 
 export class RequestBodyTooLargeError extends Error {
