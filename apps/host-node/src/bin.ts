@@ -21,7 +21,23 @@ async function main(): Promise<void> {
     }
   });
   await host.start();
-  const health = host.health();
+  if (host.state !== "running") {
+    process.stdout.write(
+      JSON.stringify({
+        ready: false,
+        ws: host.wsPort,
+        media: host.mediaPort,
+        api: host.apiPort,
+        lan: lanAddress(),
+        dataDir: paths.root,
+        state: host.state,
+        error: host.lastError,
+      }) + "\\n",
+    );
+    await host.dispose();
+    process.exitCode = 1;
+    return;
+  }
   process.stdout.write(
     JSON.stringify({
       ready: true,
@@ -32,7 +48,7 @@ async function main(): Promise<void> {
       dataDir: paths.root,
       state: host.state,
       error: host.lastError,
-    }) + "\n",
+    }) + "\\n",
   );
   log(paths, "host 进程就绪 api=" + host.apiPort);
 
