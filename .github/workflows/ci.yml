@@ -134,6 +134,13 @@ jobs:
         run: node .github/scripts/ci-windows-host-smoke.mjs
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
+      - name: Ensure Electron runtime is downloaded
+        shell: pwsh
+        run: |
+          node node_modules/electron/install.js
+          if (-not (Test-Path -LiteralPath "node_modules/electron/dist/electron.exe" -PathType Leaf)) {
+            throw "Electron runtime did not install correctly"
+          }
       - name: Build Windows installer
         shell: pwsh
         run: |
