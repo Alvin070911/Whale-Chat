@@ -141,12 +141,13 @@ export interface FrameBase { frameId?: string }
 export interface HelloFrame extends FrameBase {
   type: "hello"; deviceId: string; deviceName: string; platform: string;
   appVersion: string; since: number; clientNonce?: string; proof?: string;
+  lastMessageId?: string;
   deletionGeneration?: string; deletionCursor?: number; fullSyncPending?: boolean;
 }
 export interface WelcomeFrame extends FrameBase {
   type: "welcome"; serverName: string; cursor: number; paired: boolean;
   deletionGeneration?: string; deletionSequence?: number; deletionFence?: number;
-  deletionSyncRequired?: boolean; fullSyncRequired?: boolean;
+  deletionSyncRequired?: boolean; fullSyncRequired?: boolean; preserveLocalHistory?: boolean;
 }
 export interface PairRequestFrame extends FrameBase {
   type: "pair.request"; token: string; deviceName: string; devicePublicKey: string; appVersion?: string; clientNonce?: string;
@@ -257,6 +258,7 @@ function bodyToJson(frame: WireFrame): Json {
         appVersion: frame.appVersion, since: frame.since,
         ...(frame.clientNonce !== undefined ? { clientNonce: frame.clientNonce } : {}),
         ...(frame.proof !== undefined ? { proof: frame.proof } : {}),
+        ...(frame.lastMessageId !== undefined ? { lastMessageId: frame.lastMessageId } : {}),
         ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
         ...(frame.deletionCursor !== undefined ? { deletionCursor: frame.deletionCursor } : {}),
         ...(frame.fullSyncPending !== undefined ? { fullSyncPending: frame.fullSyncPending } : {}),
@@ -269,6 +271,7 @@ function bodyToJson(frame: WireFrame): Json {
         ...(frame.deletionFence !== undefined ? { deletionFence: frame.deletionFence } : {}),
         ...(frame.deletionSyncRequired !== undefined ? { deletionSyncRequired: frame.deletionSyncRequired } : {}),
         ...(frame.fullSyncRequired !== undefined ? { fullSyncRequired: frame.fullSyncRequired } : {}),
+        ...(frame.preserveLocalHistory !== undefined ? { preserveLocalHistory: frame.preserveLocalHistory } : {}),
       };
     case "pair.request":
       return {
@@ -367,6 +370,7 @@ export function frameFromJson(json: Json): WireFrame {
         since: optInt(body, "since") ?? 0,
         clientNonce: reqNonEmptyString(body, "clientNonce"),
         proof: reqNonEmptyString(body, "proof"),
+        lastMessageId: optString(body, "lastMessageId"),
         deletionGeneration: optString(body, "deletionGeneration"),
         deletionCursor: optInt(body, "deletionCursor"),
         fullSyncPending: optBool(body, "fullSyncPending"),
@@ -382,6 +386,7 @@ export function frameFromJson(json: Json): WireFrame {
         deletionFence: optInt(body, "deletionFence"),
         deletionSyncRequired: optBool(body, "deletionSyncRequired"),
         fullSyncRequired: optBool(body, "fullSyncRequired"),
+        preserveLocalHistory: optBool(body, "preserveLocalHistory"),
       };
     case "pair.request":
       return {
