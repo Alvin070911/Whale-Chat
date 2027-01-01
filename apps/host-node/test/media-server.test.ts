@@ -80,6 +80,37 @@ describe("media request resource limits", () => {
     await expect(readBody(request, 10)).rejects.toBeInstanceOf(RequestBodyTooLargeError);
   });
 
+  it("enforces a total media-directory quota across distinct uploads", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "whale-media-quota-"));
+    temporaryDirectories.push(root);
+    const mediaDir = path.join(root, "media");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(mediaDir, { recursive: true });
+    const tls = await loadOrCreateHostTlsIdentity(root);
+    const store = { saveMedia: vi.fn(), getMedia: vi.fn() } as unknown as MessageStore;
+    const server = new MediaHttpServer({
+      tls, store, mediaDir, mediaMaxBytes: 5,
+      authorize: (request) => request.headers.authorization === "Bearer device-token",
+    });
+    runningMediaServers.push(server);
+    await server.start(0);
+    const base = "https://127.0.0.1:" + server.port;
+    const first = await fetchTls(base + "/upload", {
+      method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("12345"),
+    });
+    expect(first.status).toBe(200);
+    const second = await fetchTls(base + "/upload", {
+      method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("x"),
+    });
+    expect(second.status).toBe(507);
+    expect(store.saveMedia).toHaveBeenCalledTimes(1);
+    const duplicate = await fetchTls(base + "/upload", {
+      method: "POST", headers: { Authorization: "Bearer device-token" }, body: Buffer.from("12345"),
+    });
+    expect(duplicate.status).toBe(200);
+    expect(store.saveMedia).toHaveBeenCalledTimes(2);
+  });
+
   it("serializes large uploads and returns a retryable response while one upload is active", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "whale-media-upload-limit-"));
     temporaryDirectories.push(root);

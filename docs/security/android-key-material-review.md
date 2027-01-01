@@ -75,3 +75,12 @@ Limitations:
 | PR merge | PR #7 remains open; no automatic merge |
 
 PR #7 remains open. All code changes must stay on `Codex`; do not modify `main` or auto-merge.
+
+
+## 状态校正（2027-01-01）
+
+本文最初记录的“媒体 HTTP 明文传输”是历史发现，不代表当前 Codex 状态。当前实现已将 LAN WebSocket 和媒体服务迁移至 WSS/HTTPS，配对时分发证书 SHA-256 指纹，客户端固定验证证书，Android cleartext 已关闭。桌面 Local API 仍是仅监听 127.0.0.1 的独立本机接口。
+
+Android Keystore 当前仍未强制生物识别/设备凭据认证，也未对所有 OEM 设备证明硬件-backed 状态。该项需要真实设备实测并明确产品策略，不能仅凭 Emulator 关闭。
+
+未完成验收仍包括真机网络切换/Doze、最终签名 Windows 安装包、异机全量备份恢复、诊断/崩溃/导出脱敏、媒体磁盘压力和删除账本安全压缩。

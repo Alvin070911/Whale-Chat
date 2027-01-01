@@ -56,3 +56,12 @@
 依赖漏洞、Node/桌面构建与测试、Android CI 单元/构建/模拟器 instrumentation 已有最新完整成功证据。API/媒体鉴权、媒体内容与路径安全、设备撤销、SSRF、异常信息保护及 Android Keystore 加密也已落实代码与回归测试。
 
 **本审计不能标记为 100% 或安全发布通过。** 媒体 HTTP 明文传输是仍未关闭的 P0；真实物理设备验收也无法由云端 CI 代替。PR #7 保持 Open，所有修改仅进入 Codex，合并由仓库所有者手动执行。
+
+
+## 2027-01-01 当前状态覆盖说明
+
+本文上方有关“媒体 HTTP 明文传输”的段落是历史审计快照，已被后续实现覆盖，不能作为当前分支状态。当前 Codex 的 MediaHttpServer 使用 HTTPS、Host 使用 WSS，Android LAN URL 使用 HTTPS/WSS，且 Android cleartext 已关闭；配对指纹固定与客户端验证已经实现。桌面 Local API 仍为仅绑定 127.0.0.1 的 HTTP，这是独立 loopback 边界。
+
+本轮新增媒体总目录配额（默认 10 GiB，可由 WHALE_MEDIA_MAX_BYTES 配置）及 507 超额响应，另有串行化写入和覆盖孤儿/临时文件的磁盘占用计算。Android Gradle CI 增加最多三次重试，但不会跳过任何测试。
+
+仍未关闭：物理 Android 设备与真实 Wi-Fi/Doze 验收、签名 Windows 安装包端到端升级/卸载测试、异机全量备份恢复演练、诊断/崩溃/导出数据脱敏审查、媒体压力与磁盘耗尽测试，以及删除账本安全压缩协议。永久删除 ID 账本不得按时间清理。

@@ -143,3 +143,33 @@ On Windows, `resolvePaths()` now secures the complete data tree before Host cred
 - Cloud-side implementation and regression coverage above are committed only to `Codex`; the exact latest commit must pass the full CI matrix before code acceptance.
 - CI cannot prove physical Android Wi-Fi behavior or the final end-user Windows installer upgrade path. Those remain explicit manual device/package acceptance gates; they must not be reported as passed based on emulator or bundle-only tests.
 - PR #7 remains open and unmerged. No changes are made to `main`.
+
+
+## 状态校正与第二轮剩余验收（2027-01-01，Codex 当前实现复核）
+
+本节优先于本文早期迁移计划中的旧状态描述。早期段落记录的是迁移前风险，不应再当作当前代码状态。
+
+### 已实现的传输控制
+
+- Host WebSocket 使用 HTTPS-backed WSS；媒体服务使用 HTTPS；两者共享持久化 TLS 身份，最低 TLS 1.2。
+- 配对数据携带证书 SHA-256 指纹；Android 与桌面端 LAN 客户端验证固定证书；Android cleartext traffic 已关闭。
+- Windows 数据目录 ACL、Host TLS 身份持久化、Token 轮换、媒体单并发上传、单文件 200 MiB 上限、请求超时、连接数限制和原子文件发布已在 Codex 实现。
+- 桌面本地 API 仅绑定 127.0.0.1；它是本机边界，不应与 LAN 媒体 TLS 混为一谈。
+
+### 本轮新增
+
+- 媒体目录总容量配额：默认 10 GiB，可通过 WHALE_MEDIA_MAX_BYTES 配置；写入队列串行化，配额检查覆盖孤儿文件和临时文件；超额返回 HTTP 507。重复内容寻址上传不重复占用磁盘。
+- Android Gradle 验证对临时依赖下载失败最多重试 3 次；最终失败仍使 Job 失败，不跳过测试。
+
+### 仍未验收的发布门槛
+
+1. Android 真机配对、证书拒绝、Doze、Wi-Fi/蜂窝切换和长时间断线恢复；CI Emulator 不能代替。
+2. 最终签名 Windows 安装包的安装、升级、卸载、重启和数据保留/迁移测试。
+3. 第二台实体主机的完整备份/恢复演练，必须验证 DB、WAL 状态、媒体目录、TLS 身份、API Token 与设备重新配对语义。
+4. 诊断包、崩溃报告、日志与用户导出数据的端到端密钥脱敏审查。
+5. 媒体配额在磁盘空间不足、并发写入、进程崩溃和清理任务交错时的压力测试。
+6. 删除账本压缩协议尚未实现；在设备同步屏障设计完成前不得按时间清理永久删除 ID。
+
+### 验收纪律
+
+代码存在不等于验收通过。每个项目只有在对应测试/实机证据附于当前提交后才可关闭。PR #7 保持 Open；所有改动仅提交到 Codex；不修改 main、不自动合并。

@@ -150,9 +150,23 @@ jobs:
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
-      - name: Run Android unit tests and debug build
+      - name: Run Android unit tests and debug build (retry transient dependency throttling)
         working-directory: apps/android-kotlin
-        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+        shell: bash
+        run: |
+          set -o pipefail
+          attempt=1
+          until ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace; do
+            status=$?
+            if [ "$attempt" -ge 3 ]; then
+              echo "::error::Android Gradle verification failed after $attempt attempts; tests were not skipped."
+              exit "$status"
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::Gradle verification failed (attempt $attempt); retrying in $delay seconds. No test tasks are skipped."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
       - name: Grant runner access to KVM
         run: |
           if [ ! -e /dev/kvm ]; then

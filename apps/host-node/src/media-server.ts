@@ -1,7 +1,7 @@
 import { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, createReadStream, existsSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, openSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
 import type { Duplex } from "node:stream";
@@ -34,6 +34,8 @@ export interface MediaOptions {
   translate?: (messageId: unknown, options?: { force?: boolean }) => unknown;
   /** v1.4：翻译来源连接测试（DeepSeek API）；手机设置页经 47801 调用。 */
   testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
+  /** Total on-disk media budget, including orphan and temporary files. Defaults to 10 GiB. */
+  mediaMaxBytes?: number;
 }
 
 export function matchesMediaToken(candidate: string, tokens: ReadonlySet<string>): boolean {
@@ -90,6 +92,7 @@ export function isValidMediaId(id: string): boolean {
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
   private server: HttpsServer | null = null;
+  private mediaWriteQueue: Promise<void> = Promise.resolve();
   private readonly sockets = new Set<Duplex>();
   private readonly options: MediaOptions;
   /** Buffering uploads is intentionally serialized: each accepted body may be up to 200 MiB. */
@@ -113,9 +116,10 @@ export class MediaHttpServer {
           }
           const tooLarge = error instanceof RequestBodyTooLargeError;
           const malformed = error instanceof SyntaxError;
-          const status = tooLarge ? 413 : malformed ? 400 : 500;
-          response.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
-          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : "服务器内部错误");
+          const quotaExceeded = error instanceof MediaStorageQuotaExceededError;
+          const status = tooLarge ? 413 : malformed ? 400 : quotaExceeded ? 507 : 500;
+          response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : quotaExceeded ? "媒体存储空间已达上限" : "服务器内部错误");
         } catch {
           // 连接已断
         }
@@ -162,23 +166,48 @@ export class MediaHttpServer {
     this.sockets.clear();
   }
 
-  async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
-    const id = createHash("sha256").update(bytes).digest("hex");
-    const file = path.join(this.options.mediaDir, id);
-    if (!existsSync(file)) {
-      // Publish only complete content-addressed files. A disk-full/process crash
-      // must not leave a partial file under the final SHA-256 name.
-      const temporary = path.join(this.options.mediaDir, "." + id + "." + randomUUID() + ".tmp");
-      try {
-        writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
-        renameSync(temporary, file);
-      } finally {
-        try { unlinkSync(temporary); } catch { /* renamed or already cleaned */ }
-      }
+  private currentMediaBytes(): number {
+    let total = 0;
+    for (const entry of readdirSync(this.options.mediaDir, { withFileTypes: true })) {
+      // Count regular files, including orphaned content and interrupted-upload
+      // temporaries. Never follow symlinks while enforcing a storage budget.
+      if (!entry.isFile()) continue;
+      total += statSync(path.join(this.options.mediaDir, entry.name)).size;
     }
-    const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
-    this.options.store.saveMedia(record);
-    return record;
+    return total;
+  }
+
+  async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
+    // Serialize all writers (including link previews) so concurrent requests
+    // cannot race the quota check and exceed the configured on-disk budget.
+    const previous = this.mediaWriteQueue;
+    let release!: () => void;
+    this.mediaWriteQueue = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      const id = createHash("sha256").update(bytes).digest("hex");
+      const file = path.join(this.options.mediaDir, id);
+      if (!existsSync(file)) {
+        const configured = this.options.mediaMaxBytes ?? Number(process.env.WHALE_MEDIA_MAX_BYTES ?? 10 * 1024 * 1024 * 1024);
+        const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 10 * 1024 * 1024 * 1024;
+        const used = this.currentMediaBytes();
+        if (bytes.length > limit - used) throw new MediaStorageQuotaExceededError();
+        // Publish only complete content-addressed files. A disk-full/process crash
+        // must not leave a partial file under the final SHA-256 name.
+        const temporary = path.join(this.options.mediaDir, "." + id + "." + randomUUID() + ".tmp");
+        try {
+          writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
+          renameSync(temporary, file);
+        } finally {
+          try { unlinkSync(temporary); } catch { /* renamed or already cleaned */ }
+        }
+      }
+      const record: MediaRecord = { id, name: sanitizeMediaName(name), mime: detectMediaMime(bytes), size: bytes.length };
+      this.options.store.saveMedia(record);
+      return record;
+    } finally {
+      release();
+    }
   }
 
   /** 某个媒体 id 是否已经存过（校验用户上传的装饰）。 */
@@ -464,6 +493,10 @@ export function contentDisposition(name: string, disposition: "inline" | "attach
   const safeName = sanitizeMediaName(name);
   const ascii = safeName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
   return disposition + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(safeName);
+}
+
+export class MediaStorageQuotaExceededError extends Error {
+  constructor() { super("Media storage quota exceeded"); this.name = "MediaStorageQuotaExceededError"; }
 }
 
 export class RequestBodyTooLargeError extends Error {
