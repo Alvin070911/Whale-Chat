@@ -1731,6 +1731,27 @@ export class HostService extends EventEmitter {
         await this.onFrame(socket, frameFromJson(clear));
         return;
       }
+      const rawType = typeof json.type === "string" ? json.type : "";
+      const rawBody = json.body && typeof json.body === "object" && !Array.isArray(json.body)
+        ? json.body as Record<string, unknown>
+        : {};
+      const helloMissingProof = rawType === "hello" &&
+        (typeof rawBody.clientNonce !== "string" || !rawBody.clientNonce ||
+          typeof rawBody.proof !== "string" || !rawBody.proof);
+      const pairingMissingNonce = rawType === "pair.request" &&
+        (typeof rawBody.clientNonce !== "string" || !rawBody.clientNonce);
+      if (helloMissingProof || pairingMissingNonce) {
+        this.rawSend(socket, {
+          v: 1,
+          type: "error",
+          body: {
+            code: "client_upgrade_required",
+            message: "客户端版本过旧。请同时升级 Windows 主机与 Android 到 v1.5.0，再重新扫描二维码配对。",
+          },
+        });
+        socket.close(4001, "client_upgrade_required");
+        return;
+      }
       const frame = frameFromJson(json);
       // Only hello / pair.request are allowed in clear text. Every operational frame
       // must be authenticated by this socket's own paired SecureChannel.

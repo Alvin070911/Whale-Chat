@@ -126,6 +126,43 @@ async function pairedHost() {
   return { host, client };
 }
 
+describe("v1.5 client upgrade boundary", () => {
+  it("returns an actionable upgrade error for legacy hello and pair.request frames", async () => {
+    const { host } = await pairedHost();
+    const legacyHello = await TestClient.connect(host.wsPort);
+    legacyHello.socket.send(JSON.stringify({
+      v: 1,
+      type: "hello",
+      body: {
+        deviceId: "legacy-device",
+        deviceName: "旧版 Android",
+        platform: "android",
+        appVersion: "1.4.0",
+        since: 0,
+      },
+    }));
+    const helloError = await legacyHello.waitFor(
+      (frame) => frame.type === "error" && frame.code === "client_upgrade_required" ? frame : false,
+      "旧 hello 升级提示",
+    );
+    expect(helloError.message).toContain("同时升级 Windows 主机与 Android");
+    legacyHello.close();
+
+    const legacyPair = await TestClient.connect(host.wsPort);
+    legacyPair.socket.send(JSON.stringify({
+      v: 1,
+      type: "pair.request",
+      body: { token: "old-token", deviceName: "旧版 Android", devicePublicKey: "old-key" },
+    }));
+    const pairError = await legacyPair.waitFor(
+      (frame) => frame.type === "error" && frame.code === "client_upgrade_required" ? frame : false,
+      "旧 pair.request 升级提示",
+    );
+    expect(pairError.message).toContain("重新扫描二维码配对");
+    legacyPair.close();
+  });
+});
+
 describe("v1.4 WS：会话新字段与翻译帧", () => {
   it("space conversation.create/update 带新字段并广播 conversations", async () => {
     const { host, client } = await pairedHost();
