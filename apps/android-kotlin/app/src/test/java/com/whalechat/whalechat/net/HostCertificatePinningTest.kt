@@ -77,4 +77,11 @@ class HostCertificatePinningTest {
         val differentCertificateSession = session(certificate("/whalechat-host-expired-test-cert.pem"))
         assertFalse(verifier.verify("192.168.1.20", differentCertificateSession))
     }
+
+    @Test
+    fun aTrustedLookingHostNameStillRequiresTheExactQrCertificatePin() {
+        val verifier = HostCertificatePinning.hostnameVerifier(fingerprint, "whalechat.local")
+        val expiredButMatchingHostName = session(certificate("/whalechat-host-expired-test-cert.pem"))
+        assertFalse(verifier.verify("whalechat.local", expiredButMatchingHostName))
+    }
 }

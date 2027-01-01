@@ -104,14 +104,17 @@ internal object HostCertificatePinning {
             val isPinnedHostCertificate = runCatching {
                 hasFingerprint(certificate, expectedFingerprint)
             }.getOrDefault(false)
-            if (isPinnedHostCertificate) {
-                runCatching { verifyCertificate(certificate, expectedFingerprint) }.isSuccess &&
-                    hostname.equals(
-                        pairedHost.trim().removePrefix("[").removeSuffix("]"),
-                        ignoreCase = true,
-                    )
+            val expectedHost = pairedHost.trim().removePrefix("[").removeSuffix("]")
+            val isPairedHost = hostname.equals(expectedHost, ignoreCase = true)
+            if (isPairedHost) {
+                // Never fall back to public CA trust for the paired host: that would
+                // let a different publicly trusted certificate bypass the QR pin.
+                isPinnedHostCertificate &&
+                    runCatching { verifyCertificate(certificate, expectedFingerprint) }.isSuccess
             } else {
-                HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)
+                // Do not let the pinned host certificate authenticate any other origin.
+                !isPinnedHostCertificate &&
+                    HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)
             }
         }
 }
