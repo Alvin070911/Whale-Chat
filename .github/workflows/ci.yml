@@ -132,6 +132,19 @@ jobs:
         run: node scripts/bundle-host.mjs
       - name: Smoke-test bundled Host TLS, API credentials and restart lifecycle
         run: node .github/scripts/ci-windows-host-smoke.mjs
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $iscc) { throw "Inno Setup compiler was not installed" }
+          $env:WHALE_ISCC = $iscc.FullName
+          npm run package
+      - name: Smoke-test installer install, in-place repair and uninstall
+        shell: pwsh
+        run: ./.github/scripts/ci-windows-installer-smoke.ps1
 
   android:
     # Use the hosted runner's KVM acceleration. Forcing the emulator into TCG
