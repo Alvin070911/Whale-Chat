@@ -1,5 +1,6 @@
 package com.whalechat.whalechat.net
 
+import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import org.junit.Assert.assertThrows
