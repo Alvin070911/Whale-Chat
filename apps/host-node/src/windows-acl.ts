@@ -49,7 +49,7 @@ while ($pending.Count -gt 0) {
   }
 
   $inheritance = [Security.AccessControl.InheritanceFlags]::None
-  if ($item.PSIsContainer) {
+  if ($isDirectory) {
     $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
   }
   foreach ($sid in $principals) {
