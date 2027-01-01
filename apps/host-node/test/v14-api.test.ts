@@ -178,8 +178,13 @@ describe("public media serving safety", () => {
     const { host, base } = await boot();
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const image = await host.saveMedia(png, "../photo.png", "text/html");
-    const imageResponse = await fetch(base + "/media/" + image.id);
+    // A renderer can use a normal <img> URL without exposing the API token.
+    // Arbitrary websites must not receive wildcard CORS read access to chat media.
+    const imageResponse = await fetch(base + "/media/" + image.id, {
+      headers: { Origin: "https://attacker.example" },
+    });
     expect(imageResponse.status).toBe(200);
+    expect(imageResponse.headers.get("access-control-allow-origin")).toBeNull();
     expect(imageResponse.headers.get("content-type")).toBe("image/png");
     expect(imageResponse.headers.get("x-content-type-options")).toBe("nosniff");
     expect(imageResponse.headers.get("content-disposition")).toContain("inline;");
