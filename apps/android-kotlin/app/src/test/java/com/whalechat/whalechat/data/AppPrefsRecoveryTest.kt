@@ -80,6 +80,49 @@ class AppPrefsRecoveryTest {
         assertNull(reopened.masterKey)
     }
     @Test
+    fun startupMigrationMovesLegacyIdentityAndMasterIntoEncryptedPreferences() {
+        val raw = context.getSharedPreferences("whalechat", 0)
+        val identity = Base64.encode(ByteArray(32) { (it + 3).toByte() })
+        val master = Base64.encode(ByteArray(64) { (it + 5).toByte() })
+        raw.edit().putString("identity", identity).putString("masterKey", master).commit()
+
+        val prefs = prefs()
+        prefs.migrateLegacySecrets()
+
+        assertNull(raw.getString("identity", null))
+        assertNull(raw.getString("masterKey", null))
+        assertTrue(!raw.getString("identity.enc", null).isNullOrBlank())
+        assertTrue(!raw.getString("masterKey.enc", null).isNullOrBlank())
+        assertArrayEquals(ByteArray(64) { (it + 5).toByte() }, prefs.master())
+    }
+
+    @Test
+    fun invalidatedIdentityCiphertextIsRemovedBeforeANewPairingCanBeSaved() {
+        val raw = context.getSharedPreferences("whalechat", 0)
+        raw.edit()
+            .putString("identity.enc", "not-valid-ciphertext")
+            .putString("deviceId", "old-device")
+            .putString("hostPublicKey", "old-host")
+            .putString("tlsCertSha256Fingerprint", "a".repeat(64))
+            .commit()
+
+        val prefs = prefs()
+        prefs.migrateLegacySecrets()
+        assertNull(raw.getString("identity.enc", null))
+        assertNull(raw.getString("deviceId", null))
+
+        val nextIdentity = prefs.privateKey()
+        prefs.host = "192.168.1.20"
+        prefs.hostPublicKey = "new-host"
+        prefs.tlsCertSha256Fingerprint = "b".repeat(64)
+        assertEquals(32, nextIdentity.size)
+        assertEquals("new-host", prefs.hostPublicKey)
+        assertEquals("b".repeat(64), prefs.tlsCertSha256Fingerprint)
+        assertArrayEquals(nextIdentity, prefs.privateKey())
+        assertEquals("new-host", prefs.hostPublicKey)
+    }
+
+    @Test
     fun legacyPairingWithoutTlsFingerprintIsNotConsideredPaired() {
         val prefs = prefs()
         prefs.deviceId = "legacy-device"
