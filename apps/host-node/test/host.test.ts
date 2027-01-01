@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1498,6 +1498,80 @@ describe("host-node 与手机端协议互通", () => {
     expect(options.defaults.rvc).toBe("vu01");
     expect(options.defaults.gpt).toBeNull();
     expect(options.updatedAt).toBeGreaterThan(0);
+  });
+
+  it("完整数据目录恢复到第二个主机时保留 DB、媒体、设备身份和 TLS 指纹；显式轮换会改变指纹", async () => {
+    const sourceDir = mkdtempSync(path.join(tmpdir(), "whale-full-backup-source-"));
+    const targetParent = mkdtempSync(path.join(tmpdir(), "whale-full-backup-target-"));
+    const targetDir = path.join(targetParent, "restored-host");
+    let source: HostService | null = null;
+    let restored: HostService | null = null;
+    let rotated: HostService | null = null;
+    try {
+      source = new HostService(resolvePaths(sourceDir));
+      source.init();
+      await source.start();
+      source.beginPairing();
+      const sourcePairing = parsePairing(source.pairingCode!);
+      const sourceToken = source.apiToken;
+      const sourcePublicKey = source.identity.publicKeyBase64;
+      const peer = {
+        deviceId: "backup-restore-device",
+        name: "备份恢复设备",
+        publicKeyBase64: "backup-restore-public-key",
+        pairedAt: Date.now(),
+      };
+      source.store.savePeer(peer);
+      source.store.recordDeletion("backup-restore-deleted-id");
+      const mediaBytes = Buffer.from("backup-media-payload");
+      const media = await source.saveMedia(mediaBytes, "backup-media.bin", "application/octet-stream");
+      source.store.addPhoto({ mediaId: media.id, caption: "restored photo" });
+      const deletionState = source.store.deletionLedgerState();
+
+      // A complete stopped-host backup is the entire private data directory,
+      // not just the automatic database-only .db snapshot in backups/.
+      await source.dispose();
+      source = null;
+      cpSync(sourceDir, targetDir, { recursive: true });
+
+      restored = new HostService(resolvePaths(targetDir));
+      restored.init();
+      await restored.start();
+      restored.beginPairing();
+      const restoredPairing = parsePairing(restored.pairingCode!);
+      expect(restoredPairing.tlsCertSha256Fingerprint).toBe(sourcePairing.tlsCertSha256Fingerprint);
+      expect(restored.apiToken).toBe(sourceToken);
+      expect(restored.identity.publicKeyBase64).toBe(sourcePublicKey);
+      expect(restored.store.findPeer(peer.deviceId)).toMatchObject({ deviceId: peer.deviceId, publicKeyBase64: peer.publicKeyBase64 });
+      expect(restored.store.deletionLedgerState()).toEqual(deletionState);
+      expect(restored.store.hasDeletion("backup-restore-deleted-id")).toBe(true);
+      expect(restored.store.getMedia(media.id)).toMatchObject({ id: media.id, size: mediaBytes.length });
+      expect(restored.store.listPhotos().some((photo) => photo.mediaId === media.id)).toBe(true);
+      expect(existsSync(path.join(restored.paths.mediaDir, media.id))).toBe(true);
+      expect(statSync(targetDir).mode & 0o077).toBe(0);
+
+      await restored.dispose();
+      restored = null;
+      rmSync(path.join(targetDir, "host-tls.key.pem"), { force: true });
+      rmSync(path.join(targetDir, "host-tls.cert.pem"), { force: true });
+
+      rotated = new HostService(resolvePaths(targetDir));
+      rotated.init();
+      await rotated.start();
+      rotated.beginPairing();
+      const rotatedPairing = parsePairing(rotated.pairingCode!);
+      expect(rotatedPairing.tlsCertSha256Fingerprint).not.toBe(sourcePairing.tlsCertSha256Fingerprint);
+      // Explicit TLS rotation keeps app data but invalidates every existing client pin.
+      expect(rotated.apiToken).toBe(sourceToken);
+      expect(rotated.store.getMedia(media.id)).not.toBeNull();
+      expect(rotated.identity.publicKeyBase64).toBe(sourcePublicKey);
+    } finally {
+      await source?.dispose();
+      await restored?.dispose();
+      await rotated?.dispose();
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetParent, { recursive: true, force: true });
+    }
   });
 
   it("内部生成媒体与 HTTP 上传共用同一总配额，不能绕过限制", async () => {
