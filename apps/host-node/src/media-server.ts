@@ -4,7 +4,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
-import type { Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
   PersonaQuizError,
@@ -90,7 +90,7 @@ export function isValidMediaId(id: string): boolean {
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
   private server: HttpsServer | null = null;
-  private readonly sockets = new Set<Socket>();
+  private readonly sockets = new Set<Duplex>();
   private readonly options: MediaOptions;
 
   constructor(options: MediaOptions) {
