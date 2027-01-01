@@ -7,16 +7,30 @@ if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
   throw "Installer artifact does not exist: $setup"
 }
 
+# Pin the published v1.3.0 asset digest so the upgrade test never runs an unverified binary.
+$legacyVersion = "1.3.0"
+$legacySha256 = "5314eaf57f061c45404c58d9619cb5617d09def8199c7ce1773cb60a35e67d85"
+if ([version]$version -le [version]$legacyVersion) {
+  throw "Current installer version $version must be newer than legacy upgrade fixture $legacyVersion"
+}
+
 $testRoot = Join-Path $env:RUNNER_TEMP "WhaleChat-Installer-Smoke-$env:GITHUB_RUN_ID"
 $installDir = Join-Path $testRoot "installed-app"
+$legacyDir = Join-Path $testRoot "legacy"
+$legacySetup = Join-Path $legacyDir "WhaleChatSetup-$legacyVersion.exe"
 $dataDir = Join-Path $env:APPDATA "WhaleChat"
 $sentinel = Join-Path $dataDir "installer-smoke-$env:GITHUB_RUN_ID.txt"
 $createdDataDir = -not (Test-Path -LiteralPath $dataDir)
-New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+New-Item -ItemType Directory -Path $installDir, $legacyDir, $dataDir -Force | Out-Null
 Set-Content -LiteralPath $sentinel -Value "user data must survive installer lifecycle" -NoNewline
 
-function Invoke-Installer([string]$LogPath) {
+function Assert-UserDataPreserved([string]$Stage) {
+  if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
+    throw "$Stage removed user data outside the application directory."
+  }
+}
+
+function Invoke-Installer([string]$InstallerPath, [string]$LogPath) {
   $arguments = @(
     "/VERYSILENT",
     "/SUPPRESSMSGBOXES",
@@ -24,15 +38,34 @@ function Invoke-Installer([string]$LogPath) {
     "/DIR=$installDir",
     "/LOG=$LogPath"
   )
-  $process = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+  $process = Start-Process -FilePath $InstallerPath -ArgumentList $arguments -Wait -PassThru
   if ($process.ExitCode -ne 0) {
-    throw "Installer exited with code $($process.ExitCode); log: $LogPath"
+    throw "Installer $InstallerPath exited with code $($process.ExitCode); log: $LogPath"
   }
 }
 
 try {
-  Write-Host "Installing $version into isolated directory: $installDir"
-  Invoke-Installer (Join-Path $testRoot "install-first.log")
+  Write-Host "Downloading the published WhaleChat $legacyVersion installer."
+  Invoke-WebRequest -Uri "https://github.com/Alvin070911/Whale-Chat/releases/download/v$legacyVersion/WhaleChatSetup-$legacyVersion.exe" -OutFile $legacySetup -UseBasicParsing
+
+  $actualLegacySha256 = (Get-FileHash -LiteralPath $legacySetup -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actualLegacySha256 -ne $legacySha256) {
+    throw "Published WhaleChat $legacyVersion installer digest mismatch: $actualLegacySha256"
+  }
+
+  $legacySignature = Get-AuthenticodeSignature -FilePath $legacySetup
+  $currentSignature = Get-AuthenticodeSignature -FilePath $setup
+  Write-Host "Legacy installer Authenticode status: $($legacySignature.Status)"
+  Write-Host "Current installer Authenticode status: $($currentSignature.Status)"
+  if ($legacySignature.Status -eq "HashMismatch" -or $currentSignature.Status -eq "HashMismatch") {
+    throw "An installer has an invalid Authenticode signature."
+  }
+  if ($legacySignature.Status -ne "Valid" -or $currentSignature.Status -ne "Valid") {
+    Write-Warning "One or both installers are not Authenticode-signed. Upgrade behavior is tested, but signed-release verification remains outstanding."
+  }
+
+  Write-Host "Installing published WhaleChat $legacyVersion before upgrading to $version."
+  Invoke-Installer $legacySetup (Join-Path $testRoot "install-legacy-$legacyVersion.log")
 
   $exe = Join-Path $installDir "WhaleChat.exe"
   $hostBundle = Join-Path $installDir "resources/host.mjs"
@@ -40,25 +73,35 @@ try {
   $uninstaller = Join-Path $installDir "unins000.exe"
   foreach ($required in @($exe, $hostBundle, $uiEntry, $uninstaller)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-      throw "Installed application is missing required file: $required"
+      throw "Legacy installation is missing required file: $required"
     }
   }
-  if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
-    throw "Installer modified the user's external WhaleChat data directory."
-  }
+  Assert-UserDataPreserved "Legacy installation"
 
-  # Re-running the same AppId installer exercises the in-place overwrite /
-  # repair path without requiring signing keys or a previous public release.
-  Write-Host "Running an in-place reinstall/repair pass for the same AppId."
-  Invoke-Installer (Join-Path $testRoot "install-repair.log")
+  # Upgrade in place using the current AppId and the same installation path.
+  Write-Host "Upgrading in place from $legacyVersion to $version."
+  Invoke-Installer $setup (Join-Path $testRoot "upgrade-current-$version.log")
   foreach ($required in @($exe, $hostBundle, $uiEntry, $uninstaller)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-      throw "In-place reinstall removed a required application file: $required"
+      throw "Upgrade removed a required application file: $required"
     }
   }
-  if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
-    throw "In-place reinstall removed user data outside the application directory."
+  $installedProductVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+  Write-Host "Installed WhaleChat executable product version: $installedProductVersion"
+  if ($installedProductVersion -and $installedProductVersion -notmatch "^$([regex]::Escape($version))(\.|$)") {
+    throw "Upgrade left an unexpected executable version: $installedProductVersion"
   }
+  Assert-UserDataPreserved "Cross-version upgrade"
+
+  # A second install at the current version still exercises the repair path.
+  Write-Host "Running a same-version repair pass for $version."
+  Invoke-Installer $setup (Join-Path $testRoot "install-repair-$version.log")
+  foreach ($required in @($exe, $hostBundle, $uiEntry, $uninstaller)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+      throw "Same-version repair removed a required application file: $required"
+    }
+  }
+  Assert-UserDataPreserved "Same-version repair"
 
   Write-Host "Uninstalling the test installation."
   $uninstallLog = Join-Path $testRoot "uninstall.log"
@@ -74,11 +117,9 @@ try {
   if (Test-Path -LiteralPath $exe) {
     throw "Uninstall left the installed WhaleChat.exe behind."
   }
-  if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
-    throw "Uninstall removed user data outside the application directory."
-  }
+  Assert-UserDataPreserved "Uninstall"
 
-  Write-Host "Installer install, same-version repair, uninstall and external user-data preservation passed."
+  Write-Host "Installer legacy $legacyVersion -> current $version upgrade, same-version repair, uninstall and external user-data preservation passed."
 }
 finally {
   Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
