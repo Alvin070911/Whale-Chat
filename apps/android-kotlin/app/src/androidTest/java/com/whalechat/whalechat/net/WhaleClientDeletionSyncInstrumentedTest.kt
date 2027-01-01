@@ -9,6 +9,7 @@ import com.whalechat.whalechat.data.MessageStore
 import com.whalechat.whalechat.protocol.Base64
 import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.Crypto
+import com.whalechat.whalechat.protocol.PairingPayload
 import com.whalechat.whalechat.protocol.SecureChannel
 import com.whalechat.whalechat.protocol.Wire
 import coil.Coil
@@ -332,6 +333,88 @@ class WhaleClientDeletionSyncInstrumentedTest {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             while (server.requestCount < 2 && System.nanoTime() < deadline) Thread.sleep(50)
             assertEquals("explicit reconnect after disconnect should create one fresh socket", 2, server.requestCount)
+        } finally {
+            clientToDispose?.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
+
+    @Test
+    fun unpairAndHostIdentityMismatchBothAllowASecondPairingAttempt() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val firstPairRequest = CountDownLatch(1)
+        val secondPairRequest = CountDownLatch(1)
+        val requestCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        var clientToDispose: WhaleClient? = null
+
+        try {
+            repeat(2) { attempt ->
+                server.enqueue(
+                    MockResponse().withWebSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                val type = runCatching { JSONObject(text).optString("type") }.getOrDefault("")
+                                if (type != "pair.request") return
+                                val number = requestCount.incrementAndGet()
+                                if (number == 1) {
+                                    firstPairRequest.countDown()
+                                    val wrongHostKey = Base64.encode(ByteArray(32) { (it + 9).toByte() })
+                                    webSocket.send(
+                                        frame(
+                                            "pair.ok",
+                                            JSONObject()
+                                                .put("deviceId", "wrong-host-device")
+                                                .put("serverPublicKey", wrongHostKey)
+                                                .toString(),
+                                        ),
+                                    )
+                                } else if (number == 2) {
+                                    secondPairRequest.countDown()
+                                }
+                            }
+                        },
+                    ),
+                )
+            }
+            startPinnedTlsServer(server, prefs)
+            val client = WhaleClient(context, prefs, store)
+            clientToDispose = client
+
+            // Explicit unpair closes the previous connection state. A valid QR must
+            // still be able to open a fresh WebSocket and send pair.request.
+            client.unpair()
+            val qrHostKey = Base64.encode(ByteArray(32) { (it + 1).toByte() })
+            val payload = PairingPayload(
+                host = "127.0.0.1",
+                port = server.port,
+                token = "first-pair-token",
+                publicKeyBase64 = qrHostKey,
+                tlsCertSha256Fingerprint = prefs.tlsCertSha256Fingerprint ?: "",
+                name = "Test Host",
+            )
+            client.pair(payload)
+            assertTrue("pair after unpair did not send pair.request", firstPairRequest.await(20, TimeUnit.SECONDS))
+
+            val mismatchDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (client.error.value?.contains("公钥与配对二维码不一致") != true &&
+                System.nanoTime() < mismatchDeadline
+            ) {
+                Thread.sleep(25)
+            }
+            assertTrue("host identity mismatch should be surfaced", client.error.value?.contains("公钥与配对二维码不一致") == true)
+
+            // The mismatch path also closes the previous socket. Scanning a correct
+            // QR afterwards must not be blocked by the stale closing flag.
+            client.pair(payload.copy(token = "second-pair-token"))
+            assertTrue("pair after host-key mismatch did not send a new pair.request", secondPairRequest.await(20, TimeUnit.SECONDS))
+            assertEquals(2, requestCount.get())
         } finally {
             clientToDispose?.dispose()
             store.close()
