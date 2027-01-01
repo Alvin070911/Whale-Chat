@@ -38,6 +38,7 @@ await build({
   format: "esm",
   target: "node22",
   external: ["ws", "bufferutil", "utf-8-validate"],
+  banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
   logLevel: "warning",
 });
 // ws 是 CJS 包，动态 require 不能内联，跟着主机一起放
