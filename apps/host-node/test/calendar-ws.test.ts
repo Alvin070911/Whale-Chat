@@ -139,6 +139,8 @@ class TestClient {
         generation: snapshot.generation,
         through: snapshot.through,
       });
+      this.send({ type: "ping" });
+      await this.waitFor("pong");
       this.send({ type: "sync.req", after: 0, limit: 500 });
       const sync = await this.waitFor("sync.res");
       if (sync.type !== "sync.res") throw new Error("initial history sync missing");

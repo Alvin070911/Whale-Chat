@@ -132,6 +132,8 @@ async function pairedHost() {
       generation: snapshot.generation,
       through: snapshot.through,
     });
+    client.send({ type: "ping" });
+    await client.waitFor((f) => f.type === "pong", "deletion snapshot ACK processed");
     client.send({ type: "sync.req", after: 0, limit: 500 });
     const sync = await client.waitFor((f) => f.type === "sync.res", "initial sync.res");
     if (sync.type !== "sync.res") throw new Error("initial history sync missing");
