@@ -1,6 +1,7 @@
 package com.whalechat.whalechat.net
 
 import android.content.Context
+import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.whalechat.whalechat.data.AppPrefs
@@ -10,9 +11,13 @@ import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.Crypto
 import com.whalechat.whalechat.protocol.SecureChannel
 import com.whalechat.whalechat.protocol.Wire
+import coil.Coil
+import coil.request.ImageRequest
+import coil.request.SuccessResult
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import okio.Buffer
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
@@ -25,6 +30,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -368,4 +374,46 @@ class WhaleClientDeletionSyncInstrumentedTest {
         }
     }
 
+
+    @Test
+    fun coilLoadsPinnedHostMediaThroughTheSharedImageLoader() {
+        context.deleteDatabase("whalechat.db")
+        val server = MockWebServer()
+        val prefs = AppPrefs(context)
+        prefs.clearPairing()
+        val store = MessageStore(context)
+        var client: WhaleClient? = null
+
+        try {
+            startPinnedTlsServer(server, prefs)
+            client = WhaleClient(context, prefs, store)
+
+            val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            val png = ByteArrayOutputStream().use { output ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+                output.toByteArray()
+            }
+            bitmap.recycle()
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "image/png")
+                    .setBody(Buffer().write(png)),
+            )
+
+            val result = Coil.imageLoader(context).execute(
+                ImageRequest.Builder(context)
+                    .data(server.url("/private-media").toString())
+                    .build(),
+            )
+
+            assertTrue("Coil must use the QR-pinned HTTP client", result is SuccessResult)
+            assertEquals("/private-media", server.takeRequest(10, TimeUnit.SECONDS)?.path)
+        } finally {
+            client?.dispose()
+            store.close()
+            runCatching { server.shutdown() }
+            prefs.clearPairing()
+            context.deleteDatabase("whalechat.db")
+        }
+    }
 }

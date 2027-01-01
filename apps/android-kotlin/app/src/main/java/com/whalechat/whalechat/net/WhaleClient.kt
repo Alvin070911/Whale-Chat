@@ -1,6 +1,8 @@
 package com.whalechat.whalechat.net
 
 import android.content.Context
+import coil.Coil
+import coil.ImageLoader
 import com.whalechat.whalechat.data.AppPrefs
 import com.whalechat.whalechat.data.MessageStore
 import com.whalechat.whalechat.protocol.Base64
@@ -81,6 +83,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private val scope = CoroutineScope(rootJob + Dispatchers.IO)
     private val disposed = AtomicBoolean(false)
     private var http = createHttpClient(prefs.tlsCertSha256Fingerprint)
+    private var imageLoader = installImageLoader(http)
 
     private var socket: WebSocket? = null
     private var channel: SecureChannel? = null
@@ -117,17 +120,32 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             builder.sslSocketFactory(sslContext.socketFactory, trustManager)
             // The QR-pinned certificate is the host identity; LAN IP changes do not rotate it.
             // This verifier independently rechecks validity and the exact DER fingerprint.
-            builder.hostnameVerifier(HostCertificatePinning.hostnameVerifier(pin))
+            builder.hostnameVerifier(HostCertificatePinning.hostnameVerifier(pin, prefs.host))
         }
         return builder.build()
     }
 
-    private fun replaceHttpClientForPin(fingerprint: String) {
-        val previous = http
-        http = createHttpClient(fingerprint)
-        previous.dispatcher.cancelAll()
-        previous.connectionPool.evictAll()
-        previous.dispatcher.executorService.shutdown()
+    private fun installImageLoader(client: OkHttpClient): ImageLoader {
+        val loader = ImageLoader.Builder(context.applicationContext)
+            .okHttpClient(client)
+            .build()
+        // Every Coil AsyncImage/rememberAsyncImagePainter request must share the same
+        // TLS pinning policy as media downloads and WSS/HTTPS API calls.
+        Coil.setImageLoader(loader)
+        return loader
+    }
+
+    private fun replaceHttpClientForPin(fingerprint: String?) {
+        val previousHttp = http
+        val previousImageLoader = imageLoader
+        val nextHttp = createHttpClient(fingerprint)
+        val nextImageLoader = installImageLoader(nextHttp)
+        http = nextHttp
+        imageLoader = nextImageLoader
+        previousImageLoader.shutdown()
+        previousHttp.dispatcher.cancelAll()
+        previousHttp.connectionPool.evictAll()
+        previousHttp.dispatcher.executorService.shutdown()
     }
 
     private fun urlHost(): String {
@@ -930,6 +948,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             } else if (wasPaired) {
                 // A missing/corrupt session key cannot authenticate encrypted host frames.
                 prefs.clearPairing()
+                replaceHttpClientForPin(null)
                 _status.value = ClientStatus.Error
                 _error.value = "本机会话密钥无效，请重新扫描电脑二维码配对"
                 return@launch
@@ -978,6 +997,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     fun unpair() {
         disconnect()
         prefs.clearPairing()
+        replaceHttpClientForPin(null)
         master = null
         channel = null
         _translations.value = emptyMap()
@@ -1223,6 +1243,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     pendingPairToken = null
                     closing = true
                     prefs.clearPairing()
+                    replaceHttpClientForPin(null)
                     master = null
                     channel = null
                     _status.value = ClientStatus.Error
@@ -1900,6 +1921,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         _status.value = ClientStatus.Idle
         onCalendarDisconnected()
         rootJob.cancel()
+        imageLoader.shutdown()
         http.dispatcher.cancelAll()
         http.dispatcher.executorService.shutdown()
         http.connectionPool.evictAll()

@@ -1,18 +1,35 @@
 package com.whalechat.whalechat.net
 
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
-/** Strict trust for the exact self-signed host certificate carried by the pairing QR. */
+/**
+ * Trusts the QR-pinned self-signed certificate only for the paired LAN host.
+ * Other HTTPS hosts continue through Android's normal system CA and hostname validation,
+ * so the shared Coil image loader can safely render both private WhaleChat media and
+ * ordinary public HTTPS artwork.
+ */
 internal object HostCertificatePinning {
     private const val SERVER_AUTH_OID = "1.3.6.1.5.5.7.3.1"
     private val fingerprintPattern = Regex("^[a-fA-F0-9]{64}$")
 
     fun isValidFingerprint(value: String?): Boolean =
         value != null && fingerprintPattern.matches(value)
+
+    private fun hasFingerprint(certificate: X509Certificate, expectedFingerprint: String): Boolean {
+        if (!isValidFingerprint(expectedFingerprint)) return false
+        val expected = ByteArray(32) { index ->
+            expectedFingerprint.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+        val actual = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+        return MessageDigest.isEqual(expected, actual)
+    }
 
     fun verifyCertificate(certificate: X509Certificate, expectedFingerprint: String) {
         if (!isValidFingerprint(expectedFingerprint)) {
@@ -35,12 +52,7 @@ internal object HostCertificatePinning {
                 throw CertificateException("主机 TLS 证书缺少 digitalSignature 用途")
             }
             certificate.verify(certificate.publicKey)
-
-            val expected = ByteArray(32) { index ->
-                expectedFingerprint.substring(index * 2, index * 2 + 2).toInt(16).toByte()
-            }
-            val actual = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
-            if (!MessageDigest.isEqual(expected, actual)) {
+            if (!hasFingerprint(certificate, expectedFingerprint)) {
                 throw CertificateException("主机 TLS 证书指纹不匹配")
             }
         } catch (error: CertificateException) {
@@ -50,32 +62,56 @@ internal object HostCertificatePinning {
         }
     }
 
+    private fun platformTrustManager(): X509TrustManager {
+        val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        factory.init(null as KeyStore?)
+        return factory.trustManagers.filterIsInstance<X509TrustManager>().singleOrNull()
+            ?: throw IllegalStateException("Android platform X.509 trust manager is unavailable")
+    }
+
     fun trustManager(expectedFingerprint: String): X509TrustManager {
         if (!isValidFingerprint(expectedFingerprint)) {
-            throw IllegalArgumentException("主机 TLS 指纹格式无效")
+            throw IllegalArgumentException("主机 TLS 指纹无效")
         }
+        val platform = platformTrustManager()
         return object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {
                 throw CertificateException("不接受未经请求的客户端证书")
             }
 
             override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
-                if (chain.size != 1) throw CertificateException("主机 TLS 证书链长度无效")
-                verifyCertificate(chain[0], expectedFingerprint)
+                val leaf = chain.firstOrNull()
+                    ?: throw CertificateException("服务器未提供 TLS 证书")
+                if (hasFingerprint(leaf, expectedFingerprint)) {
+                    if (chain.size != 1) throw CertificateException("主机 TLS 证书链长度无效")
+                    verifyCertificate(leaf, expectedFingerprint)
+                } else {
+                    // Preserve Android's normal public-CA trust for non-WhaleChat HTTPS hosts.
+                    // A wrong self-signed certificate still fails this platform validation.
+                    platform.checkServerTrusted(chain, authType)
+                }
             }
 
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun getAcceptedIssuers(): Array<X509Certificate> = platform.acceptedIssuers
         }
     }
 
-    fun hostnameVerifier(expectedFingerprint: String): HostnameVerifier =
-        HostnameVerifier { _, session ->
+    fun hostnameVerifier(expectedFingerprint: String, pairedHost: String): HostnameVerifier =
+        HostnameVerifier { hostname, session ->
             val certificate = runCatching {
-                session.peerCertificates.singleOrNull() as? X509Certificate
+                session.peerCertificates.firstOrNull() as? X509Certificate
             }.getOrNull() ?: return@HostnameVerifier false
-            runCatching {
-                verifyCertificate(certificate, expectedFingerprint)
-                true
+            val isPinnedHostCertificate = runCatching {
+                hasFingerprint(certificate, expectedFingerprint)
             }.getOrDefault(false)
+            if (isPinnedHostCertificate) {
+                runCatching { verifyCertificate(certificate, expectedFingerprint) }.isSuccess &&
+                    hostname.equals(
+                        pairedHost.trim().removePrefix("[").removeSuffix("]"),
+                        ignoreCase = true,
+                    )
+            } else {
+                HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)
+            }
         }
 }

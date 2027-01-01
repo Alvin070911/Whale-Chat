@@ -3,6 +3,10 @@ package com.whalechat.whalechat.net
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.lang.reflect.Proxy
+import javax.net.ssl.SSLSession
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -45,5 +49,32 @@ class HostCertificatePinningTest {
         assertThrows(java.security.cert.CertificateExpiredException::class.java) {
             HostCertificatePinning.verifyCertificate(expired, pin)
         }
+    }
+
+    private fun session(certificate: X509Certificate): SSLSession =
+        Proxy.newProxyInstance(
+            SSLSession::class.java.classLoader,
+            arrayOf(SSLSession::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPeerCertificates" -> arrayOf(certificate)
+                else -> null
+            }
+        } as SSLSession
+
+    @Test
+    fun pinnedCertificateIsAcceptedOnlyForThePairedHost() {
+        val verifier = HostCertificatePinning.hostnameVerifier(fingerprint, "192.168.1.20")
+        val sslSession = session(certificate())
+        assertTrue(verifier.verify("192.168.1.20", sslSession))
+        assertFalse(verifier.verify("192.168.1.21", sslSession))
+        assertFalse(verifier.verify("attacker.example", sslSession))
+    }
+
+    @Test
+    fun aDifferentCertificateCannotUseThePairedHostOverride() {
+        val verifier = HostCertificatePinning.hostnameVerifier(fingerprint, "192.168.1.20")
+        val differentCertificateSession = session(certificate("/whalechat-host-expired-test-cert.pem"))
+        assertFalse(verifier.verify("192.168.1.20", differentCertificateSession))
     }
 }
