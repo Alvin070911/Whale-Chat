@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
@@ -157,6 +157,7 @@ describe("media HTTPS transport and authorization", () => {
 
     const bytes = Buffer.from("media payload");
     const record = await server.saveMedia(bytes, "private.bin", "application/octet-stream");
+    expect(readdirSync(mediaDir)).toEqual([record.id]);
     vi.mocked(store.getMedia).mockReturnValue(record);
     const base = `https://127.0.0.1:${server.port}`;
 
