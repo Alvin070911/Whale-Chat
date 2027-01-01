@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -109,6 +109,36 @@ function simpleAnswers(meta: any): Record<string, { selected: string[] }> {
 }
 
 describe("API token validation", () => {
+  it("keeps local API credentials and private data directories owner-only on POSIX", async () => {
+    const { host } = await boot();
+    if (process.platform === "win32") return;
+
+    const privatePaths = [
+      host.paths.root,
+      host.paths.mediaDir,
+      host.paths.tmpDir,
+      path.dirname(host.paths.logPath),
+      path.join(host.paths.root, "api-token"),
+    ];
+    for (const target of privatePaths) {
+      expect(statSync(target).mode & 0o077, target + " must not be accessible by group/other").toBe(0);
+    }
+  });
+
+  it("rejects a symlink in place of the local API token file", async () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-api-token-symlink-"));
+    const paths = resolvePaths(dir);
+    const tokenPath = path.join(paths.root, "api-token");
+    const target = path.join(dir, "outside-token");
+    await import("node:fs").then(({ writeFileSync, symlinkSync }) => {
+      writeFileSync(target, "a".repeat(48), { mode: 0o600 });
+      symlinkSync(target, tokenPath);
+    });
+    expect(() => new HostService(paths)).toThrow(/普通文件|符号链接/);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it("rejects missing, duplicate, wrong-length and incorrect tokens", async () => {
     const { host, base } = await boot();
     expect(host.checkToken({})).toBe(false);
