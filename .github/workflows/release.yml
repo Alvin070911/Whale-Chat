@@ -224,13 +224,24 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Assemble and validate combined release manifest
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./apps/desktop-ui/package.json').version")"
+          test "$RELEASE_TAG" = "v$version"
+          mkdir -p dist
+          cp artifacts/windows-setup/WhaleChatSetup-*.exe dist/
+          cp artifacts/android-apk/*.apk dist/
+          node scripts/release.mjs
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2
         with:
           name: 鲸聊 WhaleChat ${{ github.ref_name }}
           files: |
             artifacts/windows-setup/WhaleChatSetup-*.exe
-            artifacts/windows-setup/latest.json
+            dist/latest.json
             artifacts/android-apk/*.apk
           body_path: RELEASE_NOTES.md
           # 第一次发布，简介是手写的，不用自动生成的 changelog
