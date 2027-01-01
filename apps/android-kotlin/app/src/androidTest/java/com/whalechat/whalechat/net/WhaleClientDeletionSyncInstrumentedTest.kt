@@ -464,7 +464,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
             server.enqueue(MockResponse().setBody(Buffer().write(corruptedPayload)))
             server.enqueue(MockResponse().setBody(Buffer().write(payload)))
             startPinnedTlsServer(server, prefs)
-            prefs.mediaPort = server.port
+            prefs.port = server.port - 1
             prefs.deviceId = "media-transfer-device"
             prefs.hostPublicKey = "pinned-test-host-key"
             prefs.saveMaster(master)
