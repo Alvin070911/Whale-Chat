@@ -3,7 +3,7 @@ import path from "node:path";
 
 const workflowPath = path.resolve(import.meta.dirname, "..", ".github", "workflows", "ci.yml");
 const workflow = readFileSync(workflowPath, "utf8");
-const uploadMatches = [...workflow.matchAll(/^\s*- uses:\s*actions\/upload-artifact@[^\n]+/gm)];
+const uploadMatches = [...workflow.matchAll(/^\s+uses:\s*actions\/upload-artifact@[^\n]+/gm)];
 
 function fail(message) {
   console.error("CI artifact policy failed: " + message);
