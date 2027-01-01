@@ -58,6 +58,8 @@ A false hardware-backed result is not silently accepted as hardware-backed; reco
 Then test a real device key-loss / restore scenario using a dedicated test device and disposable test account. Confirm the app fails closed, clears stale pairing state, and requires a fresh QR pairing. Do not reset or clear keys on a user's primary device. The automated alias-deletion test only simulates loss and does not replace this physical test.
 
 ## P1-05 — Windows production installer upgrade and signing
+See [production release signing requirements](release-signing.md). The Release workflow now requires Windows PFX and Android production keystore secrets, signs the staged Windows app executable and installer, and verifies the APK certificate against the configured Android keystore. The release-signing workflow itself remains unverified until the repository owner configures those secrets and executes a trusted Release run.
+
 
 - CI verifies the published v1.3.0 installer SHA-256 and exercises v1.3.0 -> current branch upgrade, current-version repair, uninstall, and external user-data preservation.
 - Inspect the same run's Authenticode output. A result other than `Valid` means the signed-production-installer portion remains open.
