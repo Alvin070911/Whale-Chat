@@ -168,6 +168,10 @@ export function deepseekHttpErrorMessage(status: number, apiMessage = ""): strin
   return "DeepSeek 请求失败（" + status + "）" + detail;
 }
 
+function redactSecret(value: string, secret: string): string {
+  return secret ? value.split(secret).join("[REDACTED]") : value;
+}
+
 function describeNetworkError(error: unknown): string {
   const err = error as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
   const parts: string[] = [];
@@ -236,7 +240,8 @@ export async function deepseekChat(messages: DeepSeekMessage[], options: DeepSee
     let data: { error?: { message?: unknown }; model?: unknown; choices?: { message?: { content?: unknown } }[] } | null = null;
     try { data = rawText ? JSON.parse(rawText) : null; } catch { data = null; }
     if (!response.ok) {
-      const apiMessage = typeof data?.error?.message === "string" ? data.error.message.trim().slice(0, 160) : "";
+      const apiMessageRaw = typeof data?.error?.message === "string" ? data.error.message.trim().slice(0, 160) : "";
+      const apiMessage = redactSecret(apiMessageRaw, apiKey);
       throw new DeepSeekError(deepseekHttpErrorMessage(response.status, apiMessage), response.status);
     }
     if (!data) throw new DeepSeekError("DeepSeek 返回的不是 JSON，请检查接口地址", 502);
@@ -247,7 +252,7 @@ export async function deepseekChat(messages: DeepSeekMessage[], options: DeepSee
     if (error instanceof DeepSeekError) throw error;
     if (timedOut) throw new DeepSeekError("DeepSeek 请求超时（" + Math.round(timeoutMs / 1000) + " 秒）", 504, true);
     if (outer?.aborted) throw new DeepSeekError("翻译已取消", 502);
-    throw new DeepSeekError("无法连接 DeepSeek：" + describeNetworkError(error), 502);
+    throw new DeepSeekError("无法连接 DeepSeek：" + redactSecret(describeNetworkError(error), apiKey), 502);
   } finally {
     clearTimeout(timer);
     if (outer) outer.removeEventListener("abort", onAbort);
