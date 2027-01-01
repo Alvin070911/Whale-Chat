@@ -82,12 +82,19 @@ async function expectStartupFailure(processInfo, timeoutMs = 15_000) {
   const { child } = processInfo;
   await new Promise((resolve, reject) => {
     let observedFailedState = false;
+    const hasFailedState = () => processInfo.stdout.split("\\n").some((line) => {
+      try {
+        const value = JSON.parse(line);
+        return value.ready === true && value.state === "failed" && Boolean(value.error);
+      } catch { return false; }
+    });
     const timer = setTimeout(() => {
       child.kill();
       reject(new Error("Host did not fail closed with an incomplete TLS identity"));
     }, timeoutMs);
     child.once("exit", (code) => {
       clearTimeout(timer);
+      observedFailedState ||= hasFailedState();
       if (observedFailedState || code !== 0) resolve(undefined);
       else reject(new Error("Host accepted an incomplete TLS identity"));
     });
@@ -104,7 +111,9 @@ async function expectStartupFailure(processInfo, timeoutMs = 15_000) {
           }
           if (value.ready === true && value.state === "failed" && value.error) {
             observedFailedState = true;
-            child.kill("SIGTERM");
+            // A failed Host may naturally exit with code 0 because no listeners
+            // were opened; if it remains alive, terminate it cleanly.
+            if (child.exitCode === null) child.kill("SIGTERM");
             return;
           }
         } catch { /* ignore non-JSON output */ }
