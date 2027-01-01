@@ -371,7 +371,7 @@ export class HostService extends EventEmitter {
   private wss: WebSocketServer | null = null;
   private tlsIdentity: HostTlsIdentity | null = null;
   private mediaServer: MediaHttpServer | null = null;
-  private readonly mediaStorage: MediaStorage;
+  private readonly mediaStorage!: MediaStorage;
   private apiServer: LocalApiServer | null = null;
 
   constructor(paths: HostPaths, options: HostServiceOptions = {}) {

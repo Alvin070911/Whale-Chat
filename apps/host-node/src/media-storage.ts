@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { MessageStore, MediaRecord } from "./store.js";
-import { detectMediaMime, sanitizeMediaName } from "./media-server.js";
+import { detectMediaMime, sanitizeMediaName } from "./media-utils.js";
 
 export class MediaStorageQuotaExceededError extends Error {
   constructor() { super("Media storage quota exceeded"); this.name = "MediaStorageQuotaExceededError"; }
