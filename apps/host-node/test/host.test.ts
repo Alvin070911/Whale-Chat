@@ -144,30 +144,35 @@ class TestClient {
       appVersion,
     });
     const welcome = await this.waitFor("welcome");
-    if (completeInitialSync && welcome.type === "welcome" && welcome.fullSyncRequired) {
-      const pages = await this.waitForSnapshotPages();
-      const snapshot = pages[pages.length - 1]!;
-      this.send({
-        type: "deletion.snapshot.ack",
-        snapshotId: snapshot.snapshotId,
-        generation: snapshot.generation,
-        through: snapshot.through,
-      });
-      let cursor = 0;
-      while (true) {
-        const start = this.received.length;
-        this.send({ type: "sync.req", after: cursor, limit: 500 });
-        const page = await this.waitForNext("sync.res", start);
-        if (page.type !== "sync.res") throw new Error("initial full sync page missing");
-        cursor = page.cursor;
-        if (!page.hasMore) break;
-      }
-      const ackStart = this.received.length;
-      this.send({ type: "sync.complete", generation: snapshot.generation, cursor });
-      const ack = await this.waitForNext("sync.complete.ack", ackStart);
-      if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
-      if (cursor < welcome.cursor) throw new Error("initial full sync cursor is behind welcome cursor");
+    if (completeInitialSync && welcome.type === "welcome") {
+      await this.completeInitialSync(welcome);
     }
+  }
+
+  async completeInitialSync(welcome: Extract<WireFrame, { type: "welcome" }>): Promise<void> {
+    if (!welcome.fullSyncRequired) return;
+    const pages = await this.waitForSnapshotPages();
+    const snapshot = pages[pages.length - 1]!;
+    this.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: snapshot.snapshotId,
+      generation: snapshot.generation,
+      through: snapshot.through,
+    });
+    let cursor = 0;
+    while (true) {
+      const start = this.received.length;
+      this.send({ type: "sync.req", after: cursor, limit: 500 });
+      const page = await this.waitForNext("sync.res", start);
+      if (page.type !== "sync.res") throw new Error("initial full sync page missing");
+      cursor = page.cursor;
+      if (!page.hasMore) break;
+    }
+    const ackStart = this.received.length;
+    this.send({ type: "sync.complete", generation: snapshot.generation, cursor });
+    const ack = await this.waitForNext("sync.complete.ack", ackStart);
+    if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
+    if (cursor < welcome.cursor) throw new Error("initial full sync cursor is behind welcome cursor");
   }
 
   async waitFor(type: string, timeoutMs = 4000): Promise<WireFrame> {
@@ -477,7 +482,8 @@ describe("host-node 与手机端协议互通", () => {
       appVersion: "1.5.0",
       since: 0,
     });
-    await reconnected.waitFor("welcome");
+    const reconnectedWelcome = await reconnected.waitFor("welcome");
+    if (reconnectedWelcome.type === "welcome") await reconnected.completeInitialSync(reconnectedWelcome);
 
     const nextChannel = reconnected.channel;
     if (!nextChannel) throw new Error("reconnect did not establish a secure channel");
@@ -901,14 +907,34 @@ describe("host-node 与手机端协议互通", () => {
     expect(seqs.every((seq) => seq > 0 && seq <= host.cursor)).toBe(true);
   });
 
-  it("Android 协议客户端离线期间发生删除，使用原身份重连后收到历史删除并可 ACK", async () => {
-    const original = await pairNew("离线重连测试手机");
+  it("Android 协议客户端离线期间发生删除，使用原身份重连后收到删除快照并 ACK", async () => {
+    const original = await pairNew("离线重连测试手机", "1.5.0", false);
     const paired = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
     expect(paired?.type).toBe("pair.ok");
     if (!paired || paired.type !== "pair.ok") throw new Error("配对响应缺少设备身份");
+    const initialSnapshot = await original.waitFor("deletion.snapshot");
+    if (initialSnapshot.type !== "deletion.snapshot") throw new Error("初始删除快照缺失");
+    original.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: initialSnapshot.snapshotId,
+      generation: initialSnapshot.generation,
+      through: initialSnapshot.through,
+    });
+    const initialSyncStart = original.received.length;
+    original.send({ type: "sync.req", after: 0, limit: 100 });
+    const initialSync = await original.waitForNext("sync.res", initialSyncStart);
+    if (initialSync.type !== "sync.res") throw new Error("初始历史同步缺失");
+    const initialCompleteStart = original.received.length;
+    original.send({
+      type: "sync.complete",
+      generation: initialSnapshot.generation,
+      cursor: initialSync.cursor,
+    });
+    await original.waitForNext("sync.complete.ack", initialCompleteStart);
 
     const message = await host.sendText("手机离线期间将被删除");
     const previousCursor = message.seq - 1;
+    const previousMessageId = host.store.messageIdAtSeq(previousCursor);
     original.close();
     await new Promise((resolve) => setTimeout(resolve, 80));
 
@@ -925,27 +951,31 @@ describe("host-node 与手机端协议互通", () => {
       deviceId: paired.deviceId,
       deviceName: "离线重连测试手机",
       platform: "android",
-      appVersion: "0.3.0",
+      appVersion: "1.5.0",
       since: previousCursor,
+      lastMessageId: previousMessageId ?? undefined,
+      deletionGeneration: initialSnapshot.generation,
+      deletionCursor: initialSnapshot.through,
+      fullSyncPending: false,
     });
-    await resumed.waitFor("welcome");
+    const resumedWelcome = await resumed.waitFor("welcome");
+    expect(resumedWelcome.type === "welcome" && resumedWelcome.fullSyncRequired).toBe(false);
 
-    const deadline = Date.now() + 4000;
-    let deletionReceived = false;
-    while (Date.now() < deadline && !deletionReceived) {
-      deletionReceived = resumed.take("deletions").some((frame) =>
-        frame.type === "deletions" && frame.ids.includes(message.id),
-      );
-      if (!deletionReceived) await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    expect(deletionReceived).toBe(true);
-
-    resumed.send({ type: "deletions.ack", ids: [message.id] });
+    const snapshot = await resumed.waitFor("deletion.snapshot");
+    if (snapshot.type !== "deletion.snapshot") throw new Error("离线删除快照缺失");
+    expect(snapshot.ids).toContain(message.id);
+    resumed.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: snapshot.snapshotId,
+      generation: snapshot.generation,
+      through: snapshot.through,
+    });
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(host.store.deletedMessageIds(paired.deviceId)).not.toContain(message.id);
 
+    const syncStart = resumed.received.length;
     resumed.send({ type: "sync.req", after: previousCursor, limit: 100 });
-    const sync = await resumed.waitFor("sync.res");
+    const sync = await resumed.waitForNext("sync.res", syncStart);
     expect(sync.type === "sync.res" && sync.messages.some((item) => item.id === message.id)).toBe(false);
     expect(host.store.hasDeletion(message.id)).toBe(true);
     resumed.close();
@@ -1843,7 +1873,7 @@ describe("HostService WebSocket lifecycle", () => {
       const oldMessage = await host2.sendText("重配对后仍须保持删除");
       host2.beginPairing();
       original = await TestClient.connect(host2.wsPort);
-      await original.pair(host2.pairingCode!, "长期离线设备", "0.4.0");
+      await original.pair(host2.pairingCode!, "长期离线设备", "1.5.0", false);
       const firstSnapshot = await original.waitFor("deletion.snapshot");
       if (firstSnapshot.type !== "deletion.snapshot") throw new Error("initial snapshot missing");
       original.send({
@@ -1882,7 +1912,7 @@ describe("HostService WebSocket lifecycle", () => {
       host2.beginPairing();
       renewed = await TestClient.connect(host2.wsPort);
       renewed.identity = original.identity;
-      await renewed.pair(host2.pairingCode!, "长期离线设备重新配对", "0.4.0");
+      await renewed.pair(host2.pairingCode!, "长期离线设备重新配对", "1.5.0", false);
       const newPair = renewed.take("pair.ok").find((frame) => frame.type === "pair.ok");
       expect(newPair?.type).toBe("pair.ok");
       if (!newPair || newPair.type !== "pair.ok") throw new Error("new pair identity missing");
