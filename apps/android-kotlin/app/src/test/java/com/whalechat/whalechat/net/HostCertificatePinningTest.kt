@@ -79,6 +79,31 @@ class HostCertificatePinningTest {
     }
 
     @Test
+    fun trustManagerAcceptsOnlyTheExactPinnedLeafCertificate() {
+        val trustManager = HostCertificatePinning.trustManager(fingerprint)
+        trustManager.checkServerTrusted(arrayOf(certificate()), "EC")
+    }
+
+    @Test
+    fun trustManagerRejectsAnUnexpectedCertificateChain() {
+        val trustManager = HostCertificatePinning.trustManager(fingerprint)
+        assertThrows(java.security.cert.CertificateException::class.java) {
+            trustManager.checkServerTrusted(arrayOf(certificate(), certificate()), "EC")
+        }
+    }
+
+    @Test
+    fun trustManagerDoesNotTreatAnUnpinnedSelfSignedCertificateAsTrusted() {
+        val trustManager = HostCertificatePinning.trustManager(fingerprint)
+        assertThrows(java.security.cert.CertificateException::class.java) {
+            trustManager.checkServerTrusted(
+                arrayOf(certificate("/whalechat-host-expired-test-cert.pem")),
+                "EC",
+            )
+        }
+    }
+
+    @Test
     fun aTrustedLookingHostNameStillRequiresTheExactQrCertificatePin() {
         val verifier = HostCertificatePinning.hostnameVerifier(fingerprint, "whalechat.local")
         val expiredButMatchingHostName = session(certificate("/whalechat-host-expired-test-cert.pem"))
