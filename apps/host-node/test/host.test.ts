@@ -159,6 +159,9 @@ class TestClient {
       generation: snapshot.generation,
       through: snapshot.through,
     });
+    const snapshotAckPongStart = this.received.length;
+    this.send({ type: "ping" });
+    await this.waitForNext("pong", snapshotAckPongStart);
     let cursor = 0;
     while (true) {
       const start = this.received.length;
@@ -194,8 +197,8 @@ class TestClient {
     throw new Error("等不到新帧: " + type + "，收到 " + this.received.map((f) => f.type).join(","));
   }
 
-  async waitForSnapshotPages(): Promise<Array<Extract<WireFrame, { type: "deletion.snapshot" }>>> {
-    const first = await this.waitFor("deletion.snapshot");
+  async waitForSnapshotPages(afterIndex = 0): Promise<Array<Extract<WireFrame, { type: "deletion.snapshot" }>>> {
+    const first = await this.waitForNext("deletion.snapshot", afterIndex);
     if (first.type !== "deletion.snapshot") throw new Error("deletion snapshot frame missing");
     const result = [first];
     while (result.length < first.pages) {
@@ -209,6 +212,20 @@ class TestClient {
       result.push(next);
     }
     return result;
+  }
+
+  async acknowledgeDeletionSnapshot(afterIndex: number): Promise<void> {
+    const pages = await this.waitForSnapshotPages(afterIndex);
+    const snapshot = pages[pages.length - 1]!;
+    this.send({
+      type: "deletion.snapshot.ack",
+      snapshotId: snapshot.snapshotId,
+      generation: snapshot.generation,
+      through: snapshot.through,
+    });
+    const pongStart = this.received.length;
+    this.send({ type: "ping" });
+    await this.waitForNext("pong", pongStart);
   }
 
   take(type: string): WireFrame[] {
@@ -665,12 +682,21 @@ describe("host-node 与手机端协议互通", () => {
     other.send({ type: "delete", messageId: pcMessage.id, chatId: pcMessage.chatId });
     await sender.waitForNext("delete", senderBeforePcDelete);
     await other.waitForNext("delete", otherBeforePcDelete);
+    await Promise.all([
+      sender.acknowledgeDeletionSnapshot(senderBeforePcDelete),
+      other.acknowledgeDeletionSnapshot(otherBeforePcDelete),
+    ]);
     expect(host.store.messageById(pcMessage.id)).toBeNull();
     expect(host.store.hasDeletion(pcMessage.id)).toBe(true);
 
+    const senderBeforeOwnDelete = sender.received.length;
     const otherBeforeOwnDelete = other.received.length;
     sender.send({ type: "delete", messageId: message.id, chatId: message.chatId });
     await other.waitForNext("delete", otherBeforeOwnDelete);
+    await Promise.all([
+      sender.acknowledgeDeletionSnapshot(senderBeforeOwnDelete),
+      other.acknowledgeDeletionSnapshot(otherBeforeOwnDelete),
+    ]);
     expect(host.store.messageById(message.id)).toBeNull();
     expect(host.store.hasDeletion(message.id)).toBe(true);
 
@@ -696,9 +722,15 @@ describe("host-node 与手机端协议互通", () => {
     const other = await pairNew("其他配对设备");
     const message = await host.sendText("撤销权限隔离测试");
 
+    const ownerDeleteStart = owner.received.length;
+    const otherDeleteStart = other.received.length;
     owner.send({ type: "delete", messageId: message.id, chatId: message.chatId });
-    await other.waitFor("delete");
+    await other.waitForNext("delete", otherDeleteStart);
     expect(host.store.messageById(message.id)).toBeNull();
+    await Promise.all([
+      owner.acknowledgeDeletionSnapshot(ownerDeleteStart),
+      other.acknowledgeDeletionSnapshot(otherDeleteStart),
+    ]);
 
     other.send({ type: "space", op: "message.undo", payload: { ids: [message.id] } });
     const denied = await other.waitFor("error");
@@ -721,8 +753,9 @@ describe("host-node 与手机端协议互通", () => {
     expect(first.take("welcome")).toHaveLength(firstWelcomeCount);
 
     const message = await host.sendText("仅用于同步响应隔离");
+    const syncStart = second.received.length;
     second.send({ type: "sync.req", after: message.seq - 1, limit: 100 });
-    const response = await second.waitFor("sync.res");
+    const response = await second.waitForNext("sync.res", syncStart);
     expect(response.type === "sync.res" && response.messages.some((item) => item.id === message.id)).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(first.take("sync.res")).toHaveLength(0);
@@ -846,12 +879,14 @@ describe("host-node 与手机端协议互通", () => {
   it("同步响应之后发生的删除按 WebSocket 顺序应用，设备最终保持删除状态", async () => {
     const client = await pairNew("同步删除竞态设备");
     const message = await host.sendText("同步期间将被删除");
+    const syncStart = client.received.length;
     client.send({ type: "sync.req", after: message.seq - 1, limit: 100 });
-    const response = await client.waitFor("sync.res");
+    const response = await client.waitForNext("sync.res", syncStart);
     expect(response.type === "sync.res" && response.messages.some((item) => item.id === message.id)).toBe(true);
 
+    const deleteStart = client.received.length;
     host.deleteMessage(message.id);
-    await client.waitFor("delete");
+    await client.waitForNext("delete", deleteStart);
     const syncIndex = client.received.findIndex((frame) => frame.type === "sync.res");
     const deleteIndex = client.received.findIndex((frame) => frame.type === "delete" && frame.messageId === message.id);
     expect(syncIndex).toBeGreaterThanOrEqual(0);
@@ -944,6 +979,7 @@ describe("host-node 与手机端协议互通", () => {
     expect(host.store.hasDeletion(message.id)).toBe(true);
 
     const resumed = await newClient();
+    const resumedFrameStart = resumed.received.length;
     resumed.identity = original.identity;
     resumed.master = deriveSessionSecret(resumed.identity, fromB64(host.publicKeyBase64));
     resumed.channel = SecureChannel.forClient(resumed.master);
@@ -962,16 +998,18 @@ describe("host-node 与手机端协议互通", () => {
     const resumedWelcome = await resumed.waitFor("welcome");
     expect(resumedWelcome.type === "welcome" && resumedWelcome.fullSyncRequired).toBe(false);
 
-    const snapshot = await resumed.waitFor("deletion.snapshot");
-    if (snapshot.type !== "deletion.snapshot") throw new Error("离线删除快照缺失");
-    expect(snapshot.ids).toContain(message.id);
+    const snapshotPages = await resumed.waitForSnapshotPages(resumedFrameStart);
+    const snapshot = snapshotPages[snapshotPages.length - 1]!;
+    expect(snapshotPages.some((page) => page.ids.includes(message.id))).toBe(true);
     resumed.send({
       type: "deletion.snapshot.ack",
       snapshotId: snapshot.snapshotId,
       generation: snapshot.generation,
       through: snapshot.through,
     });
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    const snapshotPongStart = resumed.received.length;
+    resumed.send({ type: "ping" });
+    await resumed.waitForNext("pong", snapshotPongStart);
     expect(host.store.deletedMessageIds(paired.deviceId)).not.toContain(message.id);
 
     const syncStart = resumed.received.length;
