@@ -1,4 +1,4 @@
-import { mkdirSync, appendFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, appendFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -43,9 +43,17 @@ export function resolvePaths(root = defaultDataDir()): HostPaths {
     tmpDir: path.join(dir, "tmp"),
     logPath: path.join(dir, "logs", "host.log"),
   };
-  mkdirSync(paths.mediaDir, { recursive: true });
-  mkdirSync(paths.tmpDir, { recursive: true });
-  mkdirSync(path.dirname(paths.logPath), { recursive: true });
+  // Chat history, pairing credentials, media and private keys are local user data.
+  // Keep the WhaleChat data tree private on POSIX even when the user's umask is permissive.
+  mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.mediaDir, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.tmpDir, { recursive: true, mode: 0o700 });
+  mkdirSync(path.dirname(paths.logPath), { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    for (const directory of [paths.root, paths.mediaDir, paths.tmpDir, path.dirname(paths.logPath)]) {
+      chmodSync(directory, 0o700);
+    }
+  }
   return paths;
 }
 
