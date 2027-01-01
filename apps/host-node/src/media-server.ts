@@ -92,6 +92,9 @@ export class MediaHttpServer {
   private server: HttpsServer | null = null;
   private readonly sockets = new Set<Duplex>();
   private readonly options: MediaOptions;
+  /** Buffering uploads is intentionally serialized: each accepted body may be up to 200 MiB. */
+  private activeUploads = 0;
+  private readonly maxConcurrentUploads = 1;
 
   constructor(options: MediaOptions) {
     this.options = options;
@@ -118,6 +121,13 @@ export class MediaHttpServer {
         }
       });
     });
+    // Bound slow headers, stalled bodies and total sockets so LAN clients cannot
+    // keep unbounded TLS/HTTP resources alive. A 200 MiB upload must complete
+    // within two minutes; the body-size limit remains independently enforced.
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 120_000;
+    server.keepAliveTimeout = 5_000;
+    server.maxConnections = 32;
     // Track raw TCP sockets as well as HTTP requests. Destroying these on stop
     // also aborts stalled TLS handshakes and incomplete upload bodies.
     server.on("connection", (socket) => {
@@ -375,12 +385,29 @@ export class MediaHttpServer {
       return;
     }
     if (request.method === "POST" && url.pathname === "/upload") {
-      const name = url.searchParams.get("name") ?? "file";
-      const mime = url.searchParams.get("mime") ?? "application/octet-stream";
-      const bytes = await readBody(request, 200 * 1024 * 1024);
-      const record = await this.saveMedia(bytes, name, mime);
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ id: record.id, size: record.size, name: record.name }));
+      if (this.activeUploads >= this.maxConcurrentUploads) {
+        response.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": "2",
+        });
+        response.end('{"error":"upload_busy"}');
+        // Drain without buffering so a rejected request cannot hold the socket
+        // open indefinitely or consume application memory.
+        request.resume();
+        return;
+      }
+      this.activeUploads += 1;
+      try {
+        const name = url.searchParams.get("name") ?? "file";
+        const mime = url.searchParams.get("mime") ?? "application/octet-stream";
+        const bytes = await readBody(request, 200 * 1024 * 1024);
+        const record = await this.saveMedia(bytes, name, mime);
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ id: record.id, size: record.size, name: record.name }));
+      } finally {
+        this.activeUploads -= 1;
+      }
       return;
     }
     if (request.method === "GET" && url.pathname.startsWith("/media/")) {
@@ -437,6 +464,10 @@ export class RequestBodyTooLargeError extends Error {
 }
 
 export async function readBody(request: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Buffer> {
+  const declaredLength = request.headers["content-length"];
+  if (typeof declaredLength === "string" && /^\\d+$/.test(declaredLength) && Number(declaredLength) > limit) {
+    throw new RequestBodyTooLargeError();
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of request) {
