@@ -764,8 +764,9 @@ describe("host-node 与手机端协议互通", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(first.take("sync.res")).toHaveLength(firstSyncResponseCount);
 
+    const secondPongStart = second.received.length;
     second.send({ type: "ping" });
-    await second.waitFor("pong");
+    await second.waitForNext("pong", secondPongStart);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(first.take("pong")).toHaveLength(firstPongCount);
 

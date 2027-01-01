@@ -119,15 +119,28 @@ afterEach(async () => {
 async function pairedHost() {
   const dir = mkdtempSync(path.join(tmpdir(), "whale-v14-ws-"));
   const host = new HostService(resolvePaths(dir), { translationTimeoutMs: 1500 });
+  cleanups.push({ host, dir });
   host.init();
   await host.start();
   host.beginPairing();
   const client = await TestClient.connect(host.wsPort);
+  cleanups[cleanups.length - 1]!.client = client;
   const payload = parsePairing(host.pairingCode!);
   client.send({ type: "pair.request", token: payload.token, deviceName: "测试手机", devicePublicKey: client.identity.publicKeyBase64 });
   await client.waitFor((f) => f.type === "pair.ok", "pair.ok");
   const welcome = await client.waitFor((f) => f.type === "welcome", "welcome");
-  if (welcome.type === "welcome" && welcome.fullSyncRequired) {
+  if (welcome.type !== "welcome") throw new Error("initial welcome frame missing");
+  const entry = Array.from((host as any).connections.values())[0] as any;
+  if (!entry) throw new Error("paired WebSocket was not registered on Host");
+  if (entry.fullSyncRequired || entry.deletionSyncRequired) {
+    if (!welcome.fullSyncRequired || !welcome.deletionSyncRequired) {
+      throw new Error("Host sync barrier disagrees with welcome: " + JSON.stringify({
+        fullSyncRequired: entry.fullSyncRequired,
+        deletionSyncRequired: entry.deletionSyncRequired,
+        welcomeFullSyncRequired: welcome.fullSyncRequired,
+        welcomeDeletionSyncRequired: welcome.deletionSyncRequired,
+      }));
+    }
     const snapshot = await client.waitFor((f) => f.type === "deletion.snapshot", "deletion.snapshot");
     if (snapshot.type !== "deletion.snapshot") throw new Error("initial deletion snapshot missing");
     client.send({
@@ -136,31 +149,38 @@ async function pairedHost() {
       generation: snapshot.generation,
       through: snapshot.through,
     });
+    const pongStart = client.received.length;
     client.send({ type: "ping" });
-    await client.waitFor((f) => f.type === "pong", "deletion snapshot ACK processed");
-    client.send({ type: "sync.req", after: 0, limit: 500 });
-    const sync = await client.waitFor((f) => f.type === "sync.res", "initial sync.res");
-    if (sync.type !== "sync.res") throw new Error("initial history sync missing");
-    client.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
-    let ack: WireFrame;
-    try {
-      ack = await client.waitFor((f) => f.type === "sync.complete.ack", "initial sync.complete.ack");
-    } catch (error) {
-      const states = Array.from((host as any).connections.values()).map((entry: any) => ({
-        fullSyncRequired: entry.fullSyncRequired,
-        historySyncStarted: entry.historySyncStarted,
-        historySyncReady: entry.historySyncReady,
-        historySyncCursor: entry.historySyncCursor,
-        historySyncTarget: entry.historySyncTarget,
-        deletionSyncRequired: entry.deletionSyncRequired,
-        deletionSnapshotAcked: entry.deletionSnapshotAcked,
-        deletionSnapshotId: entry.deletionSnapshotId,
-      }));
-      throw new Error(String(error) + "；Host 同步状态=" + JSON.stringify(states));
+    await client.waitFor((f) => f.type === "pong" && client.received.indexOf(f) >= pongStart, "deletion snapshot ACK processed");
+
+    let cursor = 0;
+    for (;;) {
+      const syncStart = client.received.length;
+      client.send({ type: "sync.req", after: cursor, limit: 500 });
+      const sync = await client.waitFor((f) => f.type === "sync.res" && client.received.indexOf(f) >= syncStart, "initial sync.res");
+      if (sync.type !== "sync.res") throw new Error("initial history sync missing");
+      cursor = sync.cursor;
+      if (!sync.hasMore) break;
     }
+
+    const completeStart = client.received.length;
+    client.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
+    const ack = await client.waitFor(
+      (f) => f.type === "sync.complete.ack" && client.received.indexOf(f) >= completeStart,
+      "initial sync.complete.ack",
+    );
     if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
   }
-  cleanups.push({ host, dir, client });
+  const finalEntry = Array.from((host as any).connections.values())[0] as any;
+  if (finalEntry?.fullSyncRequired || finalEntry?.deletionSyncRequired ||
+      !finalEntry?.deletionSnapshotAcked || finalEntry?.deletionSnapshotId !== null) {
+    throw new Error("pairedHost returned before the Host sync barrier closed: " + JSON.stringify({
+      fullSyncRequired: finalEntry?.fullSyncRequired,
+      deletionSyncRequired: finalEntry?.deletionSyncRequired,
+      deletionSnapshotAcked: finalEntry?.deletionSnapshotAcked,
+      deletionSnapshotId: finalEntry?.deletionSnapshotId,
+    }));
+  }
   return { host, client };
 }
 
