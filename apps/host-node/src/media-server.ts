@@ -4,6 +4,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
+import type { Socket } from "node:net";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
   PersonaQuizError,
@@ -89,6 +90,7 @@ export function isValidMediaId(id: string): boolean {
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
   private server: HttpsServer | null = null;
+  private readonly sockets = new Set<Socket>();
   private readonly options: MediaOptions;
 
   constructor(options: MediaOptions) {
@@ -116,6 +118,12 @@ export class MediaHttpServer {
         }
       });
     });
+    // Track raw TCP sockets as well as HTTP requests. Destroying these on stop
+    // also aborts stalled TLS handshakes and incomplete upload bodies.
+    server.on("connection", (socket) => {
+      this.sockets.add(socket);
+      socket.once("close", () => this.sockets.delete(socket));
+    });
     await new Promise<void>((resolve, reject) => {
       server.once("error", (error) => {
         server.close();
@@ -135,9 +143,13 @@ export class MediaHttpServer {
     this.server = null;
     if (!server) return;
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-    // Abort slow uploads and abandoned keep-alive requests during shutdown.
+    // Abort slow uploads, abandoned keep-alive requests and sockets still in a
+    // TLS handshake. closeAllConnections alone does not cover every raw socket
+    // state, so destroy the tracked transport sockets explicitly as well.
     server.closeAllConnections();
+    for (const socket of this.sockets) socket.destroy();
     await closed;
+    this.sockets.clear();
   }
 
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
