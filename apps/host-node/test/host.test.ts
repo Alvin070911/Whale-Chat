@@ -1499,13 +1499,14 @@ describe("host-node 与手机端协议互通", () => {
     expect(options.updatedAt).toBeGreaterThan(0);
   });
 
-  it("孤儿媒体清理必须保留日记、空间相册、表情包和照片引用", async () => {
+  it("孤儿媒体清理必须保留日记、空间相册、表情包、照片和两类头像引用", async () => {
     const dir2 = mkdtempSync(path.join(tmpdir(), "whale-media-references-"));
     const host2 = new HostService(resolvePaths(dir2));
     try {
       const save = (name: string) => host2.saveMedia(Buffer.from("media:" + name), name + ".png", "image/png");
-      const [diary, moment, sticker, photo, orphan] = await Promise.all([
-        save("diary"), save("moment"), save("sticker"), save("photo"), save("orphan"),
+      const [diary, moment, sticker, photo, conversationAvatar, userAvatar, orphan] = await Promise.all([
+        save("diary"), save("moment"), save("sticker"), save("photo"),
+        save("conversation-avatar"), save("user-avatar"), save("orphan"),
       ]);
 
       host2.store.addDiary({
@@ -1519,6 +1520,15 @@ describe("host-node 与手机端协议互通", () => {
       host2.store.addMoment({ author: "pc", text: "空间动态", images: [moment.id] });
       host2.store.addSticker({ id: "sticker-media-reference", name: "测试表情", mediaId: sticker.id, createdAt: Date.now() });
       host2.store.addPhoto({ mediaId: photo.id, caption: "相册照片" });
+      host2.store.saveConversation({
+        id: "conversation-avatar-reference",
+        title: "会话头像引用",
+        kind: "direct",
+        role: "",
+        updatedAt: Date.now(),
+        avatarMediaId: conversationAvatar.id,
+      });
+      host2.store.setAvatar("user-avatar-reference", userAvatar.id);
 
       const result = host2.cleanOrphans();
       expect(result.removed).toBe(1);
@@ -1527,6 +1537,8 @@ describe("host-node 与手机端协议互通", () => {
       expect(retained.has(moment.id)).toBe(true);
       expect(retained.has(sticker.id)).toBe(true);
       expect(retained.has(photo.id)).toBe(true);
+      expect(retained.has(conversationAvatar.id)).toBe(true);
+      expect(retained.has(userAvatar.id)).toBe(true);
       expect(retained.has(orphan.id)).toBe(false);
 
       const dbPath = resolvePaths(dir2).dbPath;

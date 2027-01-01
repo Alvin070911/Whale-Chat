@@ -933,7 +933,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return this.db.prepare("SELECT id, size FROM media").all() as { id: string; size: number }[];
   }
 
-  /** 仍被引用的媒体 id：聊天消息、日记、空间相册、表情包、头像和自定义装饰。 */
+  /** 仍被引用的媒体 id：聊天消息、日记、空间相册、会话/用户头像、表情包和自定义装饰。 */
   referencedMediaIds(): Set<string> {
     const ids = new Set<string>();
     const collectMessagePayload = (value: unknown): void => {
@@ -957,6 +957,10 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         // Ignore malformed legacy JSON; it cannot safely identify a media reference.
       }
     };
+
+    // Conversation-specific counterpart avatars are stored outside the shared avatars table.
+    const conversationAvatars = this.db.prepare("SELECT avatar_media_id FROM conversations").all() as { avatar_media_id: string }[];
+    for (const row of conversationAvatars) if (row.avatar_media_id) ids.add(row.avatar_media_id);
 
     const messages = this.db.prepare("SELECT payload FROM messages").all() as { payload: string }[];
     for (const row of messages) collectJson(row.payload ?? "", collectMessagePayload);
