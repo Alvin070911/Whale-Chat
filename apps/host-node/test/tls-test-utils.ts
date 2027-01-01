@@ -14,17 +14,17 @@ export function fetchTls(input: string, init: RequestInit = {}, expectedFingerpr
       rejectUnauthorized: false,
       servername: "whalechat.local",
     }, (response) => {
-      const peer = (response.socket as TLSSocket).getPeerCertificate();
-      if (expectedFingerprint) {
-        if (!peer.raw || createHash("sha256").update(peer.raw).digest("hex") !== expectedFingerprint.toLowerCase()) {
-          response.destroy(new Error("TLS peer certificate fingerprint mismatch"));
-          reject(new Error("TLS peer certificate fingerprint mismatch"));
-          return;
-        }
-      }
       const chunks: Buffer[] = [];
       response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.from(chunk)));
       response.on("error", reject);
+      const peer = (response.socket as TLSSocket).getPeerCertificate();
+      if (expectedFingerprint) {
+        if (!peer.raw || createHash("sha256").update(peer.raw).digest("hex") !== expectedFingerprint.toLowerCase()) {
+          reject(new Error("TLS peer certificate fingerprint mismatch"));
+          response.destroy();
+          return;
+        }
+      }
       response.on("end", () => {
         const responseHeaders = new Headers();
         for (const [name, value] of Object.entries(response.headers)) {
