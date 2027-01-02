@@ -34,6 +34,7 @@ import { avatarUrlOf, conversationAvatarUrl, cropSquareJpeg } from "./deco/avata
 import { AvatarPhoto } from "./deco/AvatarPhoto";
 import { PersonaDialog } from "./components/PersonaDialog";
 import { setMotionPref, useReducedMotion } from "./motion";
+import { normalizeThemeMode, resolveTheme } from "./theme";
 import PairingDialog from "./components/PairingDialog";
 import SettingsDialog from "./components/SettingsDialog";
 import ConversationDialog from "./components/ConversationDialog";
@@ -117,6 +118,23 @@ export default function App() {
   const [shotTab, setShotTab] = useState<"look" | "deco" | "ai" | "notify" | "calendar" | undefined>(undefined);
   const [pluginInstalling, setPluginInstalling] = useState(false);
   const [active, setActive] = useState("chat");
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false,
+  );
+  useEffect(() => {
+    const media = typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)")
+      : null;
+    if (!media) return;
+    const onChange = () => setSystemDark(media.matches);
+    onChange();
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+  const themeMode = normalizeThemeMode(prefs.themeMode);
+  const resolvedTheme = resolveTheme(themeMode, systemDark);
   useEffect(() => {
     const root = document.documentElement;
     if (prefs.imageMaxWidth) root.style.setProperty("--image-max-width", prefs.imageMaxWidth + "px");
@@ -779,13 +797,13 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.theme = (prefs.theme as string) === "dark" ? "dark" : "light";
+    root.dataset.theme = resolvedTheme;
     if (prefs.accent) root.style.setProperty("--accent", String(prefs.accent));
     if (prefs.bubbleRadius) root.style.setProperty("--bubble-radius", Number(prefs.bubbleRadius) + "px");
     if (prefs.fontSize) root.style.setProperty("--font-size", Number(prefs.fontSize) + "px");
     const motionPref = (prefs as { motion?: string }).motion;
     setMotionPref(motionPref === "reduced" ? "reduced" : motionPref === "full" ? "full" : "auto");
-  }, [prefs]);
+  }, [prefs, resolvedTheme]);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -1215,7 +1233,7 @@ export default function App() {
               conversation={conversation}
               translations={translations}
               onTranslate={(item, force) => void translateMessage(item, force)}
-              dark={(prefs.theme as string) !== "light"}
+              dark={resolvedTheme === "dark"}
               flyId={flyTarget?.id ?? null}
               flyFrom={flyTarget?.from ?? null}
               messages={messages}

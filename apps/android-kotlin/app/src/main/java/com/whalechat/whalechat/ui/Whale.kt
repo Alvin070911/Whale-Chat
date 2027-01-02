@@ -1,6 +1,7 @@
 package com.whalechat.whalechat.ui
 
 import android.content.Context
+import android.content.res.Configuration
 import com.whalechat.whalechat.data.AppPrefs
 import com.whalechat.whalechat.data.MessageStore
 import com.whalechat.whalechat.net.WhaleClient
@@ -26,6 +27,9 @@ object Whale {
 
     /** 主题：深色开关 + 强调色。用 Compose 状态，改了立刻重绘。 */
     val darkState = androidx.compose.runtime.mutableStateOf(false)
+    /** 当前选择的主题模式（system/light/dark），供设置界面高亮。 */
+    val themeMode = androidx.compose.runtime.mutableStateOf(ThemeMode.SYSTEM)
+    private var appContext: Context? = null
     /** 装扮：气泡圆角 / 头像光环 */
     val bubbleState = androidx.compose.runtime.mutableStateOf(14)
     val ringState = androidx.compose.runtime.mutableStateOf(false)
@@ -38,6 +42,7 @@ object Whale {
     @Synchronized
     fun init(context: Context) {
         if (::client.isInitialized) return
+        appContext = context.applicationContext
         prefs = AppPrefs(context)
         store = MessageStore(context)
         client = WhaleClient(context, prefs, store)
@@ -53,9 +58,25 @@ object Whale {
                 android.widget.Toast.makeText(context, reason, android.widget.Toast.LENGTH_SHORT).show()
             }
         }
-        darkState.value = prefs.theme == "dark"
+        themeMode.value = ThemeMode.normalize(prefs.theme)
+        refreshTheme(context)
         accentState.value = androidx.compose.ui.graphics.Color(prefs.accentColor)
         bubbleState.value = prefs.bubbleRadius ?: 14
         ringState.value = prefs.avatarRing
+    }
+
+    fun setTheme(mode: String) {
+        val normalized = ThemeMode.normalize(mode)
+        prefs.theme = normalized
+        themeMode.value = normalized
+        refreshTheme()
+    }
+
+    /** 根据当前选择（跟随系统/浅色/深色）刷新实际深浅色。 */
+    fun refreshTheme(context: Context? = null) {
+        val ctx = context ?: appContext ?: return
+        val systemDark = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        darkState.value = ThemeMode.isDark(themeMode.value, systemDark)
     }
 }

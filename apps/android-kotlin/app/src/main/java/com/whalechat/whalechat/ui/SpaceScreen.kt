@@ -1043,8 +1043,8 @@ fun SpacePage(kind: String, client: WhaleClient, onClose: () -> Unit) {
 
                 Text("主题", fontSize = 12.sp, color = colors.muted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("浅色" to "light", "深色" to "dark").forEach { (label, mode) ->
-                        val on = Whale.prefs.theme == mode
+                    ThemeMode.options.forEach { (label, mode) ->
+                        val on = Whale.themeMode.value == mode
                         Text(
                             label,
                             fontSize = 12.sp,
@@ -1052,10 +1052,7 @@ fun SpacePage(kind: String, client: WhaleClient, onClose: () -> Unit) {
                             modifier = Modifier
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(if (on) colors.accent else colors.surface2)
-                                .clickable {
-                                    Whale.prefs.theme = mode
-                                    Whale.darkState.value = mode == "dark"
-                                }
+                                .clickable { Whale.setTheme(mode) }
                                 .padding(horizontal = 16.dp, vertical = 7.dp),
                         )
                     }

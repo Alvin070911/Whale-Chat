@@ -105,6 +105,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -180,6 +181,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Whale.init(applicationContext)
+        Whale.refreshTheme(this)
         // 截图辅助深链：whale://shot/<page>；日历可带 ?date=YYYY-MM-DD 直接定位到某天
         intent?.data?.let { uri ->
             if (uri.scheme == "whale" && uri.host == "shot") {
@@ -230,6 +232,10 @@ class MainActivity : ComponentActivity() {
         }
         Whale.pendingPair.value = intent?.dataString
         setContent {
+            val configuration = LocalConfiguration.current
+            LaunchedEffect(configuration.uiMode) {
+                Whale.refreshTheme(this@MainActivity)
+            }
             WhaleTheme(dark = Whale.darkState.value, accent = Whale.accentState.value) {
                 Surface(color = WhaleColors.current.bg, modifier = Modifier.fillMaxSize()) {
                     WhaleRoot(Whale.client)
@@ -1632,16 +1638,22 @@ private fun ThemeDialog(client: WhaleClient, onClose: () -> Unit) {
         title = { Text("外观") },
         text = {
             Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("深色", fontSize = 13.sp)
-                    Spacer(Modifier.width(12.dp))
-                    androidx.compose.material3.Switch(
-                        checked = Whale.darkState.value,
-                        onCheckedChange = {
-                            Whale.darkState.value = it
-                            Whale.prefs.theme = if (it) "dark" else "light"
-                        },
-                    )
+                Text("主题", fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ThemeMode.options.forEach { (label, mode) ->
+                        val on = Whale.themeMode.value == mode
+                        Text(
+                            label,
+                            fontSize = 12.sp,
+                            color = if (on) Color.White else WhaleColors.current.text,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (on) WhaleColors.current.accent else WhaleColors.current.surface2)
+                                .clickable { Whale.setTheme(mode) }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
                 }
                 Spacer(Modifier.height(14.dp))
                 DecoPicker(client)

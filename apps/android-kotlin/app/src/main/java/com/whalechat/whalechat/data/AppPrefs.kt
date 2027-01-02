@@ -230,8 +230,8 @@ class AppPrefs(context: Context) {
         set(value) = prefs.edit().putBoolean("avatarRing", value).apply()
 
     var theme: String
-        get() = prefs.getString("theme", "light") ?: "light"
-        set(value) = prefs.edit().putString("theme", value).apply()
+        get() = prefs.getString("themeMode", "system") ?: "system"
+        set(value) = prefs.edit().putString("themeMode", value).apply()
 
     /** 动效强度：auto 跟随系统 / full 全开 / reduced 减弱。 */
     var motionMode: String

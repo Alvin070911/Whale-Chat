@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { api, getApiBase, mediaUrl , fetchWithToken } from "../api";
 import { askConfirm } from "../confirm";
 import type { Health, HolidayInfo, Prefs } from "../types";
+import { normalizeThemeMode } from "../theme";
 import {
   CalendarIcon,
   LaptopIcon,
@@ -206,7 +207,7 @@ export default function SettingsDialog({
       .catch(() => undefined);
   }, []);
   const [deviceName, setDeviceName] = useState(String(prefs.deviceName ?? "这台电脑"));
-  const [theme, setTheme] = useState<"dark" | "light">((prefs.theme as "dark" | "light") ?? "light");
+ const [theme, setTheme] = useState<"system" | "dark" | "light">(normalizeThemeMode(prefs.themeMode));
   const [accent, setAccent] = useState(String(prefs.accent ?? "#fb7299"));
   const [radius, setRadius] = useState(Number(prefs.bubbleRadius ?? 18));
   const [fontSize, setFontSize] = useState(Number(prefs.fontSize ?? 14.5));
@@ -474,7 +475,7 @@ const [busy, setBusy] = useState(false);
       }
       const result = await api.savePrefs({
         deviceName: deviceName.trim() || "这台电脑",
-        theme,
+        themeMode: theme,
         accent,
         bubbleRadius: radius,
         fontSize,
@@ -554,9 +555,10 @@ const [busy, setBusy] = useState(false);
               <div className="row between">
                 <div>
                   <div style={{ fontSize: 13 }}>界面主题</div>
-                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>B 站白 / 深色</div>
+                  <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>跟随系统 / 浅色 / 深色</div>
                 </div>
                 <div className="row">
+                  <button className={"btn" + (theme === "system" ? " primary" : "")} onClick={() => setTheme("system")}>跟随系统</button>
                   <button className={"btn" + (theme === "light" ? " primary" : "")} onClick={() => setTheme("light")}>浅色</button>
                   <button className={"btn" + (theme === "dark" ? " primary" : "")} onClick={() => setTheme("dark")}>深色</button>
                 </div>

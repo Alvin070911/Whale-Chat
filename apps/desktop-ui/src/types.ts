@@ -202,7 +202,10 @@ export interface PairingState {
 export interface Prefs {
   deviceName?: string;
   closeToTray?: boolean;
+  /** 旧版手动主题（保留兼容，不再用于界面渲染；新版本用 themeMode）。 */
   theme?: "dark" | "light";
+  /** 界面主题：system（默认跟随系统）/ light / dark。 */
+  themeMode?: "system" | "light" | "dark";
   accent?: string;
   bubbleRadius?: number;
   /** 图片显示最大宽度（px） */
