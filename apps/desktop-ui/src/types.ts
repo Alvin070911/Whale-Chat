@@ -180,6 +180,15 @@ export interface Health {
   pluginName?: string;
   lanIp: string | null;
   dataDir: string;
+  /** host 记录的应用版本（完整备份的版本门禁与展示用）。 */
+  appVersion?: string;
+  /** 最近一次启动时应用的完整恢复；未发生为 null。 */
+  restore?: {
+    appliedAt: number;
+    previousDir: string;
+    backupCreatedAt?: number | null;
+    backupAppVersion?: string | null;
+  } | null;
   wsPort: number;
   mediaPort: number;
   apiPort: number;

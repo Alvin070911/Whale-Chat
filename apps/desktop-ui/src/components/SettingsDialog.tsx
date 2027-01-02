@@ -17,6 +17,7 @@ import {
 } from "../Icons";
 import { mediaUrlOf, type DecoCatalog, type DecoSelection } from "../deco/model";
 import { cropSquareJpeg } from "../deco/avatar";
+import BackupPanel from "./BackupPanel";
 
 
 /** 只填数字：失焦或回车才夹到阈值内，旁边把范围标出来。 */
@@ -1359,6 +1360,7 @@ const [busy, setBusy] = useState(false);
 
           {tab === "conn" && (
             <>
+              <BackupPanel onToast={onToast} />
               <div className="dress-title">数据</div>
               <div className="row" style={{ gap: 8, marginBottom: 14 }}>
                 <button
@@ -1488,7 +1490,7 @@ const [busy, setBusy] = useState(false);
                     最近备份：
                     {health?.db?.lastBackupAt
                       ? new Date(health.db.lastBackupAt).toLocaleString("zh-CN")
-                      : "还没有（启动时自动备份，保留 7 份）"}
+                      : "还没有（启动时自动生成数据库快照，仅数据库、保留 7 份；完整备份请用上方「一键备份」）"}
                   </div>
                 </div>
               </div>
@@ -1560,9 +1562,9 @@ const [busy, setBusy] = useState(false);
             <div className="dress-title">聊天记录</div>
             <div className="row between">
               <div>
-                <div style={{ fontSize: 13 }}>导出备份</div>
+                <div style={{ fontSize: 13 }}>导出聊天文本（非完整备份）</div>
                 <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
-                  JSON 适合换机迁移，HTML 适合直接打开看
+                  仅会话消息文本，不含图片/语音/文件、日记、日历、设置与人格卡；换电脑请用上方「一键备份」。HTML 适合直接打开看
                 </div>
               </div>
               <div className="row">

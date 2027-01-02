@@ -33,6 +33,7 @@ import {
 
 import { HostPaths, log } from "./paths.js";
 import { MessageStore, MediaRecord, Peer, TranslationRow } from "./store.js";
+import { BackupService, applyPendingRestore, currentAppVersion, type BackupLastRestore } from "./backup-service.js";
 import {
   CALENDAR_TICK_MS,
   CalendarError,
@@ -304,6 +305,10 @@ export class HostService extends EventEmitter {
 
   readonly paths: HostPaths;
   readonly store: MessageStore;
+  /** 完整备份/恢复（单文件 .whalebackup）：见 backup-service.ts。 */
+  readonly backup: BackupService;
+  /** 本次启动是否应用了待处理恢复（供 /health 与设置页展示）。 */
+  private lastRestore: BackupLastRestore | null = null;
   private readonly linkPreviewer: LinkPreviewer;
   private readonly translationTimeoutMs: number;
   private readonly deepseekFetch?: typeof fetch;
@@ -390,8 +395,12 @@ export class HostService extends EventEmitter {
   constructor(paths: HostPaths, options: HostServiceOptions = {}) {
     super();
     this.paths = paths;
+    // 启动最早阶段应用待处理的完整恢复：必须在打开数据库/媒体/身份之前完成。
+    // 任何失败都会回滚并保留现有数据；这里返回 null 表示按原数据启动。
+    this.lastRestore = applyPendingRestore(paths);
     this.store = MessageStore.open(paths.dbPath);
     try {
+    this.backup = new BackupService({ paths, store: this.store, appVersion: currentAppVersion() });
     this.mediaStorage = new MediaStorage({ store: this.store, mediaDir: this.paths.mediaDir, mediaMaxBytes: options.mediaMaxBytes });
     this.loadApiToken();
     this.identity = loadIdentity(paths);
@@ -3456,8 +3465,18 @@ export class HostService extends EventEmitter {
       mediaPort: this.mediaPort,
       apiPort: this.apiPort,
       dataDir: this.paths.root,
+      appVersion: this.backup?.appVersion ?? currentAppVersion(),
       // 数据安全：自检结果 + 最近一次备份，设置页会显示
       db: this.dataHealth(),
+      // 最近一次完整恢复（启动时应用）：设置页显示旧数据保留位置
+      restore: this.lastRestore
+        ? {
+            appliedAt: this.lastRestore.appliedAt,
+            previousDir: this.lastRestore.previousDir,
+            backupCreatedAt: this.lastRestore.backupCreatedAt ?? null,
+            backupAppVersion: this.lastRestore.backupAppVersion ?? null,
+          }
+        : null,
     };
   }
 

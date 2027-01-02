@@ -4,6 +4,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { MessagePayload, WhaleMessage, messageToJson } from "@whale/protocol";
 import { HostService, TranslationError, conversationFieldsFrom } from "./host.js";
 import { CalendarError } from "./calendar.js";
+import { BackupError, type BackupCreateInput } from "./backup-service.js";
 import { contentDisposition, isValidMediaId, readBody, readMediaMime } from "./media-server.js";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
@@ -211,6 +212,80 @@ export class LocalApiServer {
 
     if (request.method === "GET" && route === "/state") {
       this.json(response, 200, this.host.snapshot());
+      return;
+    }
+
+    // ---- 完整备份 / 恢复（单文件 .whalebackup；仅本机 UI 使用，需 x-whale-token） ----
+    if (request.method === "GET" && route === "/backup/status") {
+      try {
+        this.json(response, 200, this.host.backup.status());
+      } catch (error) {
+        this.backupError(response, error);
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/backup/create") {
+      try {
+        const body = await this.body(request);
+        const input: BackupCreateInput = {};
+        if (typeof body.password === "string") input.password = body.password;
+        if (typeof body.includeDeviceIdentity === "boolean") input.includeDeviceIdentity = body.includeDeviceIdentity;
+        if (typeof body.includeApiKeys === "boolean") input.includeApiKeys = body.includeApiKeys;
+        this.json(response, 200, await this.host.backup.create(input));
+      } catch (error) {
+        this.backupError(response, error);
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/backup/inspect") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, this.host.backup.inspect(body.file));
+      } catch (error) {
+        this.backupError(response, error);
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/backup/prepare") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, await this.host.backup.prepare(body.file, body.password));
+      } catch (error) {
+        this.backupError(response, error);
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/backup/confirm") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, this.host.backup.confirm(body.stagingId));
+      } catch (error) {
+        this.backupError(response, error);
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/backup/cancel") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, this.host.backup.cancel(body.stagingId));
+      } catch (error) {
+        this.backupError(response, error);
+      }
+      return;
+    }
+
+    if (request.method === "POST" && route === "/backup/discard") {
+      try {
+        const body = await this.body(request);
+        this.json(response, 200, this.host.backup.discard(body.file));
+      } catch (error) {
+        this.backupError(response, error);
+      }
       return;
     }
 
@@ -1594,6 +1669,19 @@ if (request.method === "GET" && route.startsWith("/media/")) {
     stream.on("error", () => response.destroy());
     response.on("close", () => stream.destroy());
     stream.pipe(response);
+  }
+
+  /** 备份/恢复错误 → JSON：参数 400、冲突 409、密码/损坏/版本 422、其余 500。 */
+  private backupError(response: ServerResponse, error: unknown): void {
+    if (error instanceof BackupError) {
+      this.json(response, error.status, { error: error.message, code: error.code });
+      return;
+    }
+    if (error instanceof SyntaxError) {
+      this.json(response, 400, { error: "请求体不是合法的 JSON" });
+      return;
+    }
+    this.json(response, 500, { error: "备份/恢复服务内部错误" });
   }
 
   private async body(request: IncomingMessage): Promise<Record<string, unknown>> {

@@ -32,6 +32,9 @@ declare global {
       openFiles(): Promise<{ name: string; path: string; size: number; data: Uint8Array }[]>;
       readFile(filePath: string): Promise<Uint8Array>;
       saveFile(payload: { name: string; data: Uint8Array }): Promise<boolean>;
+      backupSave(payload: { file: string; name: string }): Promise<{ ok: boolean; path?: string; bytes?: number; canceled?: boolean; reason?: string }>;
+      backupPick(): Promise<{ ok: boolean; file?: string; originalName?: string; bytes?: number; canceled?: boolean; reason?: string }>;
+      backupRestart(): Promise<{ ok: boolean; reason?: string }>;
       openFirewall(): Promise<{ ok: boolean; elevated?: boolean; reason?: string }>;
       openExternal(url: string): Promise<void>;
       ffmpegStatus(): Promise<{ installed: boolean; path: string }>;
@@ -137,6 +140,82 @@ async function request<T>(route: string, init?: RequestInit): Promise<T> {
   }
   return (await response.json()) as T;
 }
+
+export type BackupIncludes = {
+  database: boolean;
+  media: boolean;
+  settings: boolean;
+  deviceIdentity: boolean;
+  apiKeys: boolean;
+  calendarCache: boolean;
+};
+
+export type BackupCounts = {
+  conversations: number;
+  messages: number;
+  media: number;
+  diaries: number;
+  calendar: number;
+  peers: number;
+  moments: number;
+  photos: number;
+  stickers: number;
+  decoCustom: number;
+};
+
+export type BackupSummary = {
+  backupFileName: string;
+  createdAt: number;
+  appVersion: string;
+  platform: string;
+  encrypted: boolean;
+  includes: BackupIncludes;
+  entries: number;
+  totalBytes: number;
+  counts: Partial<BackupCounts>;
+  warnings: string[];
+};
+
+export type BackupCreateResult = {
+  ok: true;
+  file: string;
+  suggestedName: string;
+  bytes: number;
+  sha256: string;
+  encrypted: boolean;
+  createdAt: number;
+  appVersion: string;
+  includes: BackupIncludes;
+  counts: Partial<BackupCounts>;
+  warnings: string[];
+};
+
+export type BackupInspectResult = {
+  ok: true;
+  formatVersion: number;
+  appVersion: string;
+  createdAt: number;
+  platform: string;
+  encrypted: boolean;
+  entries: number;
+  totalBytes: number;
+  includes: BackupIncludes;
+  compatible: boolean;
+  reason?: string;
+};
+
+export type BackupPrepareResult = { ok: true; stagingId: string; summary: BackupSummary };
+
+export type BackupStatus = {
+  ok: true;
+  busy: "create" | "prepare" | null;
+  pending: boolean;
+  staged: { id: string; summary: BackupSummary } | null;
+  lastRestore: { appliedAt: number; previousDir: string; backupCreatedAt?: number; backupAppVersion?: string } | null;
+  lastError: { at: number; message: string } | null;
+  previous: string[];
+  appVersion: string;
+};
 
 export const api = {
   state: () => request<State>("/state"),
@@ -420,6 +499,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ owner, mediaId }),
     }),
+  // ---- 完整备份 / 恢复（单文件 .whalebackup；文件选择/保存由 Electron IPC 中转） ----
+  backupStatus: () => request<BackupStatus>("/backup/status"),
+  backupCreate: (options: { password?: string; includeDeviceIdentity?: boolean; includeApiKeys?: boolean }) =>
+    request<BackupCreateResult>("/backup/create", { method: "POST", body: JSON.stringify(options) }),
+  backupInspect: (file: string) =>
+    request<BackupInspectResult>("/backup/inspect", { method: "POST", body: JSON.stringify({ file }) }),
+  backupPrepare: (file: string, password?: string) =>
+    request<BackupPrepareResult>("/backup/prepare", {
+      method: "POST",
+      body: JSON.stringify({ file, ...(password ? { password } : {}) }),
+    }),
+  backupConfirm: (stagingId: string) =>
+    request<{ ok: true; restartRequired: true }>("/backup/confirm", {
+      method: "POST",
+      body: JSON.stringify({ stagingId }),
+    }),
+  backupCancel: (stagingId?: string) =>
+    request<{ ok: true }>("/backup/cancel", {
+      method: "POST",
+      body: JSON.stringify(stagingId ? { stagingId } : {}),
+    }),
+  backupDiscard: (file: string) =>
+    request<{ ok: true }>("/backup/discard", { method: "POST", body: JSON.stringify({ file }) }),
 };
 
 export type DiaryMedia = {

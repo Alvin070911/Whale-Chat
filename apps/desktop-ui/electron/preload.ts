@@ -6,6 +6,12 @@ contextBridge.exposeInMainWorld("whale", {
   openFiles: () => ipcRenderer.invoke("file:open"),
   readFile: (filePath: string) => ipcRenderer.invoke("file:read", filePath),
   saveFile: (payload: { name: string; data: Uint8Array }) => ipcRenderer.invoke("file:save", payload),
+  // 完整备份/恢复：保存/选择 .whalebackup，以及恢复确认后的 host 重启
+  backupSave: (payload: { file: string; name: string }) =>
+    ipcRenderer.invoke("backup:save", payload) as Promise<{ ok: boolean; path?: string; bytes?: number; canceled?: boolean; reason?: string }>,
+  backupPick: () =>
+    ipcRenderer.invoke("backup:pick") as Promise<{ ok: boolean; file?: string; originalName?: string; bytes?: number; canceled?: boolean; reason?: string }>,
+  backupRestart: () => ipcRenderer.invoke("backup:restart") as Promise<{ ok: boolean; reason?: string }>,
   openFirewall: () => ipcRenderer.invoke("net:openFirewall") as Promise<{ ok: boolean; elevated?: boolean; reason?: string }>,
   openExternal: (url: string) => ipcRenderer.invoke("shell:openExternal", url),
   ffmpegStatus: () => ipcRenderer.invoke("video:ffmpeg") as Promise<{ installed: boolean; path: string }>,

@@ -278,6 +278,18 @@ export default function App() {
     }
   }, [deepSeekRefreshing, showToast]);
 
+  // 完整恢复确认后会自动重启并重新加载页面；设置页在 reload 前留下此标记，这里提示一次。
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem("whale.restoreDone") === "1") {
+        sessionStorage.removeItem("whale.restoreDone");
+        showToast("数据恢复完成，当前已切换为备份内容");
+      }
+    } catch {
+      // sessionStorage 不可用时忽略
+    }
+  }, [showToast]);
+
   /**
    * 拉当前会话的有效译文（主机已按当前语言/方向过滤，旧缓存不返回）。
    * 合并时保留加载期间刚到的 pending，避免 SSE pending 被响应覆盖丢掉；其余以主机为准。
