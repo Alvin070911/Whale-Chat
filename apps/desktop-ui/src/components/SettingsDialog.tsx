@@ -237,6 +237,10 @@ const [busy, setBusy] = useState(false);
     proactiveMaxPerDay: 2,
     proactiveMinGapMs: 3600000,
     proactiveIdleMs: 2700000,
+    momentsAutoMaxPerDay: 1,
+    momentsAutoMinGapMs: 14400000,
+    momentsAutoQuietStart: 23,
+    momentsAutoQuietEnd: 7,
     maxChars: 30,
   });
   const [avatars, setAvatars] = useState<Record<string, string>>({});
@@ -1012,6 +1016,50 @@ const [busy, setBusy] = useState(false);
                 unit="字"
                 onChange={(v) => setBehavior((current) => ({ ...current, maxChars: v }))}
               />
+
+              <div className="dress-title">自动发说说</div>
+              <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
+                大肥鱼每天会自己发空间说说（只在鲸聊客户端开着、DSH 插件在线时运行）。默认每天 1 条、间隔 4 小时、23:00–07:00 不发；0 = 关闭。
+              </div>
+              <NumberField
+                label="自动发说说 / 天"
+                value={behavior.momentsAutoMaxPerDay ?? 1}
+                min={0}
+                max={6}
+                step={1}
+                format={(v) => (v === 0 ? "关闭" : v + " 条")}
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoMaxPerDay: v }))}
+              />
+              <NumberField
+                label="两条自动说说间隔"
+                value={Math.round((behavior.momentsAutoMinGapMs ?? 14400000) / 60000)}
+                min={60}
+                max={1440}
+                step={30}
+                unit="分钟"
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoMinGapMs: v * 60000 }))}
+              />
+              <NumberField
+                label="安静时段开始"
+                value={behavior.momentsAutoQuietStart ?? 23}
+                min={0}
+                max={23}
+                step={1}
+                unit="点"
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoQuietStart: v }))}
+              />
+              <NumberField
+                label="安静时段结束"
+                value={behavior.momentsAutoQuietEnd ?? 7}
+                min={0}
+                max={23}
+                step={1}
+                unit="点"
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoQuietEnd: v }))}
+              />
+              <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
+                安静时段里不会自动发；开始和结束相同 = 不设安静时段。主人明确说「发个说说」时不受这里限制。
+              </div>
 
               <div className="dress-title">人格</div>
               <div className="row between">

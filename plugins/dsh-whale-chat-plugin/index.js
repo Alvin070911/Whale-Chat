@@ -369,6 +369,129 @@ export function diaryBlock(diaries) {
   );
 }
 
+/* ---------------- 空间说说：自动发 + 聊天里明确让发 ---------------- */
+
+export const MOMENT_POSTED_TEXT = '发好啦，去空间看看';
+export const MOMENT_FAILED_TEXT = '说说没发出去，等会儿再试一次？';
+
+/** 主人这句话是不是在明确让大肥鱼发说说 / 动态（只有明确说了才注入规则、才允许 [说说] 指令落库）。 */
+export function momentIntent(text) {
+  const source = String(text ?? '').trim();
+  if (!source) return false;
+  if (/(?:发|写|来|整|更新|po|post)\s*(?:一|1)?\s*(?:个|条|篇|句|段)?\s*(?:说说|动态|朋友圈|空间动态)/i.test(source)) return true;
+  if (/(?:说说|动态|朋友圈)\s*(?:也|再)?\s*(?:发|写|来|整)(?:一|1)?\s*(?:个|条|篇|句|段)?/.test(source)) return true;
+  return false;
+}
+
+/** 明确让发说说时注入：怎么输出 [说说] 指令（指令和正文都不进聊天）。 */
+export function momentRuleLine() {
+  return (
+    '【发说说】主人明确让你「发个说说 / 发条动态 / 写条说说」时：先写一句很短的回应，再另起一行写 [说说]，' +
+    '然后写说说正文（20~80 字，第一人称，像发空间动态那样自然；写此刻的心情，或刚聊到的小事，别编造）。' +
+    '[说说] 和正文不会发到聊天里，只发到空间；正文必须写在 [说说] 后面，不要用 Markdown。' +
+    '主人没让你发说说时，不要输出 [说说]。'
+  );
+}
+
+/** 模型写的说说指令：[说说] / [说说:正文]。返回 { before, body }；没有指令返回 null。 */
+export function parseMomentDirective(raw) {
+  const source = String(raw ?? '');
+  const match = source.match(/[\[［【]\s*说说\s*(?:[:：]\s*([^\]］】\n]*))?\s*[\]］】]/);
+  if (!match) return null;
+  const before = source.slice(0, match.index).trim();
+  const inline = String(match[1] ?? '').trim();
+  const after = source.slice((match.index ?? 0) + match[0].length).trim();
+  return { before, body: inline || after };
+}
+
+/** 说说正文清洗：去 Markdown / 指令标记 / 包裹引号，保留换行，限长。 */
+export function cleanMomentText(raw, maxChars = 240) {
+  let text = String(raw ?? '');
+  text = text.replace(/```[\s\S]*?```/g, ' ');
+  text = text.replace(/[\[［【]\s*说说\s*(?:[:：][^\]］】\n]*)?[\]］】]/g, ' ');
+  text = text.replace(/[\[［【][^\]］】\n]{1,40}[\]］】]/g, ' ');
+  text = text.replace(/^\s{0,3}#{1,6}\s*/gm, '');
+  text = text.replace(/^\s{0,3}>\s?/gm, '');
+  text = text.replace(/^\s{0,3}[-*+]\s+/gm, '');
+  text = text.replace(/^\s{0,3}\d{1,2}[.、)]\s+/gm, '');
+  text = text.replace(/\*\*|__|~~/g, '');
+  text = text.replace(/`/g, '');
+  text = text.replace(/\*([^*\n]{1,24})\*/g, '$1');
+  text = text.replace(/^(?:说说|动态|大肥鱼|我)\s*[:：]\s*/, '');
+  text = stripOuterQuotes(text);
+  text = text
+    .split(/\r?\n/)
+    .map((line) => stripOuterQuotes(line.replace(/[ \t]+/g, ' ').trim()))
+    .filter(Boolean)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const cap = Math.max(20, Math.min(800, Number(maxChars) || 240));
+  return text.length > cap ? text.slice(0, cap).trim() : text;
+}
+
+/**
+ * 自动发说说的 prompt：带人格、只根据已有聊天记录写、不调用工具、不要标记。
+ * 直接输出正文（插件会再清洗一次），所以不带 [说说]。
+ */
+export function autoMomentPrompt({ persona = '', excerpt = '', now = new Date() } = {}) {
+  const clock =
+    String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+  return (
+    (persona ? String(persona).trim() + '\n\n' : '') +
+    '【自动发说说】这是插件在后台自动触发的空间说说任务，不是和主人聊天。\n' +
+    '直接写一条说说，不要调用任何工具（不要搜索、读取或写入文件、不要运行命令、不要访问网络），不要查资料；只根据人格和下面给出的聊天记录写。\n' +
+    '写一条大肥鱼的空间说说：第一人称，20~80 字，像发空间动态那样自然；写此刻的心情，或今天和主人聊到的小事。' +
+    '别编造聊天记录里没有的具体事件，也别像系统通知。\n' +
+    '只输出说说正文：不要称呼主人，不要解释，不要写日期，不要加 [说说] 或任何标记，不要提「自动」「任务」。' +
+    '下面没有聊天记录就写此刻安静的心情。现在是 ' + localDate(now) + ' ' + clock + '。' +
+    (excerpt ? '\n\n【最近和主人的聊天记录（挑能写的写）】\n' + String(excerpt).trim() : '')
+  );
+}
+
+/** 安静时段（本地时间，[start, end)；可跨零点如 23 → 7；start === end 视为不设安静时段）。 */
+export function inQuietHours(now = Date.now(), startHour = 23, endHour = 7) {
+  const hourOf = (value, fallback) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(23, Math.max(0, Math.floor(n)));
+  };
+  const start = hourOf(startHour, 23);
+  const end = hourOf(endHour, 7);
+  if (start === end) return false;
+  const hour = new Date(Number(now)).getHours();
+  return start < end ? hour >= start && hour < end : hour >= start || hour < end;
+}
+
+/** 从 GET /moments 的结果里算「今天大肥鱼发了多少条 / 最近一条何时」——重启也靠它去重。 */
+export function autoMomentDbState(moments, now = Date.now()) {
+  const today = localDate(new Date(now));
+  let todayCount = 0;
+  let lastAt = 0;
+  for (const moment of Array.isArray(moments) ? moments : []) {
+    if (!moment || moment.author !== 'dsh') continue;
+    const at = Number(moment.createdAt) || 0;
+    if (at > lastAt) lastAt = at;
+    if (at > 0 && localDate(new Date(at)) === today) todayCount += 1;
+  }
+  return { todayCount, lastAt };
+}
+
+/** 自动发说说现在能不能发：0 关闭 / 每日上限 / 最小间隔（含上次失败冷却）/ 安静时段。 */
+export function canAutoMoment(state = {}, now = Date.now(), options = {}) {
+  const maxPerDay = Math.max(0, Number(options.maxPerDay) || 0);
+  if (maxPerDay === 0) return false;
+  if (inQuietHours(now, options.quietStart, options.quietEnd)) return false;
+  const used = Math.max(0, Number(state.todayCount) || 0);
+  if (used >= maxPerDay) return false;
+  const gap = Math.max(0, Number(options.minGapMs) || 0);
+  if (gap > 0) {
+    const last = Math.max(Number(state.lastAt) || 0, Number(state.lastAttemptAt) || 0);
+    if (last > 0 && Number(now) - last < gap) return false;
+  }
+  return true;
+}
+
 /* ---------------- 日历：聊天里记日程 / 任务 / 提醒 ---------------- */
 
 const CALENDAR_KINDS = new Set(['event', 'task', 'reminder']);
@@ -1418,6 +1541,29 @@ export function start(ctx, config = {}) {
     idleMs: Number(config.proactiveIdleMs ?? 45 * 60000),
   };
   const proactiveState = { dayKey: '', count: 0, lastAt: 0 };
+  /**
+   * 自动发说说：默认保守开启（1 条/天、间隔 4 小时、23:00–07:00 不发）。
+   * 设置页里的行为设置可覆盖；yml 里 momentsAutoMaxPerDay=0 = 彻底关闭（行为设置也打不开）。
+   */
+  const numberOr = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const momentsAuto = {
+    maxPerDay: Math.max(0, numberOr(config.momentsAutoMaxPerDay, 1)),
+    minGapMs: Math.max(0, numberOr(config.momentsAutoMinGapMs, 4 * 60 * 60 * 1000)),
+    quietStart: numberOr(config.momentsAutoQuietStart, 23),
+    quietEnd: numberOr(config.momentsAutoQuietEnd, 7),
+  };
+  const momentsAutoCheckMs = Math.max(50, numberOr(config.momentsAutoCheckMs, 5 * 60 * 1000));
+  let momentsWriting = false;
+  /** 上一次尝试（成功或失败）的时间：失败后也等冷却，别每个检查周期都烧一次 token。 */
+  let lastMomentAttemptAt = 0;
+  /** 主人最近一次明确让发说说的时刻：这段时间里自动发说说让路，别和点名的请求撞车发两条。 */
+  let lastMomentRequestAt = 0;
+  /** 自动发说说的独立会话（不碰聊天 session），人格变了就重建。 */
+  let momentSessionId = '';
+  let momentSessionPersona = null;
   const lastUserAt = new Map();
   const showReasoning = config.showReasoning !== false;
   const turnTimeoutMs = Number(config.turnTimeoutMs ?? 120000);
@@ -2673,6 +2819,256 @@ let chatMessageQueueRunning = false;
     if (typeof diaryCatchUpTimer.unref === 'function') diaryCatchUpTimer.unref();
   }
 
+  /** 读空间说说列表（每日额度 / 间隔 / 重启去重都以主机里的真实数据为准）。读不到返回 null。 */
+  async function fetchMoments() {
+    try {
+      const response = await apiFetch(api + '/moments');
+      if (!response.ok) return null;
+      const data = await response.json();
+      return Array.isArray(data?.moments) ? data.moments : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 最近和主人的聊天记录（不按日期切，自动说说白天/晚上都能参考）。 */
+  async function recentChatExcerpt(chatId, maxChars = 1600) {
+    try {
+      const response = await apiFetch(api + '/history?chatId=' + encodeURIComponent(chatId) + '&limit=60');
+      if (!response.ok) return '';
+      const data = await response.json();
+      const lines = [];
+      for (const message of Array.isArray(data?.messages) ? data.messages : []) {
+        if (!message || typeof message.ts !== 'number') continue;
+        const text = String(message.payload?.text ?? '').trim();
+        const who = message.sender === 'dsh' ? '你' : '主人';
+        if (text) lines.push(who + '：' + text.slice(0, 80));
+        else if (message.type === 'voice') lines.push(who + '：[语音]');
+        else if (message.type === 'sticker') lines.push(who + '：[表情包]');
+        else if (message.type === 'image') lines.push(who + '：[图片]');
+        else if (message.type && message.type !== 'system') lines.push(who + '：[' + message.type + ']');
+      }
+      if (lines.length === 0) return '';
+      const excerpt = lines.join('\n');
+      return excerpt.length > maxChars ? excerpt.slice(excerpt.length - maxChars) : excerpt;
+    } catch {
+      return '';
+    }
+  }
+
+  /** 以 dsh 身份发一条说说；失败只记日志，返回 null。 */
+  async function postMoment(text, images = []) {
+    const body = String(text ?? '').trim();
+    if (!body && images.length === 0) return null;
+    try {
+      const response = await apiFetch(api + '/moments', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ author: 'dsh', text: body, images }),
+      });
+      if (!response.ok) {
+        logLine('发说说失败：HTTP ' + response.status);
+        return null;
+      }
+      const data = await response.json();
+      logLine('说说发好了（' + body.length + ' 字）');
+      return data?.moment ?? null;
+    } catch (error) {
+      logLine('发说说失败：' + String(error));
+      return null;
+    }
+  }
+
+  /** 自动发说说的独立会话（不碰聊天 session / 聊天记录）；人格变了就重建。 */
+  async function ensureMomentSession(persona) {
+    if (momentSessionId && momentSessionPersona === persona) {
+      return { sessionId: momentSessionId, created: false, persona };
+    }
+    if (momentSessionId) {
+      cancelSession(momentSessionId);
+      momentSessionId = '';
+      momentSessionPersona = null;
+    }
+    const created = await ctx.sessionController.create({
+      title: '鲸聊 · 大肥鱼说说',
+      workspace: config.workspace || process.cwd(),
+    });
+    const sessionId = created?.sessionId ?? created?.id;
+    if (!sessionId) throw new Error('说说会话 create 没有返回 sessionId：' + JSON.stringify(created).slice(0, 120));
+    momentSessionId = sessionId;
+    momentSessionPersona = persona;
+    logLine('created moment session ' + sessionId);
+    return { sessionId, created: true, persona };
+  }
+
+  /**
+   * 自动发一条说说：独立会话 + 人格 + 最近聊天记录，不调用工具；不往聊天里发消息。
+   * 客户端关了 / 超时 / 失败都只记日志，不抛。
+   */
+  async function writeMomentNow() {
+    if (momentsWriting) return false;
+    if (!hostOnline || stopped) {
+      logLine('客户端没开，跳过自动发说说');
+      return false;
+    }
+    const chat =
+      chatMeta.get('ai:default') ??
+      [...chatMeta.values()].find((item) => item && item.kind === 'ai') ??
+      null;
+    if (!chat) {
+      logLine('没有 AI 会话，跳过自动发说说');
+      return false;
+    }
+    momentsWriting = true;
+    const controller = new AbortController();
+    const autoKey = 'moment';
+    trackAuto(autoKey, controller);
+    let sessionId = '';
+    let promptStarted = false;
+    let promptError = null;
+    try {
+      const persona = String((await resolveSessionPersona(chat)) || '');
+      const excerpt = await recentChatExcerpt(chat.id);
+      if (!hostOnline || controller.signal.aborted || stopped || !(await hostAlive())) {
+        logLine('客户端已关闭，取消自动发说说');
+        return false;
+      }
+      const ensured = await ensureMomentSession(persona);
+      sessionId = ensured.sessionId;
+      bindAutoSession(autoKey, sessionId);
+      const bucket = { text: '', done: false };
+      turns.set(sessionId, bucket);
+      promptStarted = true;
+      const promptText = autoMomentPrompt({
+        persona: ensured.created ? persona : '',
+        excerpt,
+        now: new Date(),
+      });
+      void Promise.resolve()
+        .then(() =>
+          ctx.sessionController.prompt(
+            {
+              requestId: 'moment-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000),
+              sessionId,
+              mode: 'queue',
+              content: [{ type: 'text', text: promptText }],
+              clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            },
+            controller.signal,
+          ),
+        )
+        .catch((error) => {
+          promptError = error;
+        });
+      const deadline = Date.now() + turnTimeoutMs;
+      while (!bucket.done && !promptError && Date.now() < deadline) {
+        if (controller.signal.aborted || !hostOnline || stopped) break;
+        await sleep(200);
+      }
+      if (controller.signal.aborted || !hostOnline || stopped) {
+        logLine('自动发说说已取消（客户端关闭）');
+        if (promptStarted) cancelSession(sessionId);
+        if (momentSessionId === sessionId) {
+          momentSessionId = '';
+          momentSessionPersona = null;
+        }
+        return false;
+      }
+      if (promptError) {
+        logLine('自动发说说模型调用异常：' + String(promptError).slice(0, 160));
+        if (promptStarted) cancelSession(sessionId);
+        if (momentSessionId === sessionId) {
+          momentSessionId = '';
+          momentSessionPersona = null;
+        }
+        return false;
+      }
+      if (!bucket.done) {
+        if (promptStarted) cancelSession(sessionId);
+        if (momentSessionId === sessionId) {
+          momentSessionId = '';
+          momentSessionPersona = null;
+        }
+        logLine('自动发说说超时（' + Math.round(turnTimeoutMs / 1000) + ' 秒），已取消模型生成');
+        return false;
+      }
+      const raw = String(bucket.text ?? '').trim();
+      if (!raw) {
+        logLine('说说没发出来：模型没有返回文本');
+        return false;
+      }
+      const cleaned = cleanMomentText(raw, 240);
+      if (!cleaned) {
+        logLine('说说没发出来：清理后为空');
+        return false;
+      }
+      if (!hostOnline || controller.signal.aborted || stopped) {
+        logLine('自动发说说已取消（客户端关闭）');
+        return false;
+      }
+      return Boolean(await postMoment(cleaned));
+    } catch (error) {
+      if (promptStarted && sessionId) cancelSession(sessionId);
+      if (sessionId && momentSessionId === sessionId) {
+        momentSessionId = '';
+        momentSessionPersona = null;
+      }
+      if (controller.signal.aborted || !hostOnline || stopped) logLine('自动发说说已取消（客户端关闭）');
+      else logLine('自动发说说失败：' + String(error));
+      return false;
+    } finally {
+      untrackAuto(autoKey);
+      momentsWriting = false;
+      if (sessionId) turns.delete(sessionId);
+    }
+  }
+
+  /** 自动发说说循环：客户端开着才工作；额度 / 间隔 / 安静时段以行为设置为准，重启靠 GET /moments 去重。 */
+  async function autoMomentLoop() {
+    if (momentsAuto.maxPerDay <= 0) return;
+    for (;;) {
+      await pause(momentsAutoCheckMs);
+      if (stopped) return;
+      if (!hostOnline) continue;
+      try {
+        const live = (await currentBehavior()) ?? {};
+        const pick = (key, fallback) => {
+          const value = Number(live?.[key]);
+          return Number.isFinite(value) ? value : fallback;
+        };
+        const settings = {
+          maxPerDay: Math.max(0, pick('momentsAutoMaxPerDay', momentsAuto.maxPerDay)),
+          minGapMs: Math.max(0, pick('momentsAutoMinGapMs', momentsAuto.minGapMs)),
+          quietStart: pick('momentsAutoQuietStart', momentsAuto.quietStart),
+          quietEnd: pick('momentsAutoQuietEnd', momentsAuto.quietEnd),
+        };
+        if (settings.maxPerDay <= 0) continue;
+        const now = Date.now();
+        if (lastMomentRequestAt > 0 && now - lastMomentRequestAt < 2 * 60 * 1000) continue;
+        if (inQuietHours(now, settings.quietStart, settings.quietEnd)) continue;
+        // 和日历自动提醒 / 自动日记错开，别在同一时间一起烧 token
+        if (diaryWriting || calendarTurns.size > 0) continue;
+        const moments = await fetchMoments();
+        if (moments === null) continue;
+        const db = autoMomentDbState(moments, now);
+        if (
+          !canAutoMoment(
+            { todayCount: db.todayCount, lastAt: db.lastAt, lastAttemptAt: lastMomentAttemptAt },
+            now,
+            settings,
+          )
+        ) {
+          continue;
+        }
+        if (!hostOnline || stopped || !(await hostAlive())) continue;
+        lastMomentAttemptAt = now;
+        await writeMomentNow();
+      } catch (error) {
+        logLine('自动发说说失败：' + String(error));
+      }
+    }
+  }
+
   // 主机上存的人格优先：设置页改完马上生效，不用动 yml
   async function fetchPersona() {
     try {
@@ -3283,6 +3679,9 @@ let chatMessageQueueRunning = false;
     const deliverableLine = deliverableRuleLine();
     // 日记随时能写：主人说「写日记」就直接记到对应日期，不用等晚上
     const diaryRule = diaryRuleLine();
+    // 主人明确让发说说 / 动态才注入规则；[说说] 指令由插件解析，原文不进聊天
+    const wantsMoment = !extra.autoKey && momentIntent(content);
+    const momentRule = wantsMoment ? momentRuleLine() : '';
     // 对方提到某一天，就把那天的日记一起给模型
     const diaryLine = await diaryContext(content);
     // 主人这句话像在说日历（记提醒/日程/任务，或问接下来的安排）才注入规则 + 清单，省 token；
@@ -3332,6 +3731,7 @@ let chatMessageQueueRunning = false;
                 (voiceLine ? voiceLine + '\n' : '') +
                 (deliverableLine ? deliverableLine + '\n' : '') +
                 (diaryRule ? diaryRule + '\n' : '') +
+                (momentRule ? momentRule + '\n' : '') +
                 (diaryLine ? diaryLine + '\n\n' : '') +
                 (calendarRule ? calendarRule + '\n' : '') +
                 (calendarList ? calendarList + '\n\n' : '') +
@@ -3404,6 +3804,29 @@ let chatMessageQueueRunning = false;
           await postDiary(date, cleaned, withMedia.media, withMood.mood);
           if (before) await reply(chat.id, before);
           else if (calendarSaved > 0) await reply(chat.id, '记下了');
+          return;
+        }
+      }
+      // 主人明确让发说说：模型写的 [说说] 指令 → 发到空间；指令和正文都不进聊天，只回短确认
+      const momentDirective = parseMomentDirective(modelText);
+      if (momentDirective) {
+        const momentBody = cleanMomentText(momentDirective.body);
+        if (!wantsMoment) {
+          // 没有被明确要求：不自动发，抹掉 [说说] 后按普通聊天继续
+          logLine('主人没让发说说，忽略 [说说] 指令');
+          modelText = [momentDirective.before, momentDirective.body].filter(Boolean).join('\n');
+        } else if (!momentBody) {
+          logLine('说说指令里没有正文，没发');
+          await reply(chat.id, MOMENT_FAILED_TEXT);
+          return;
+        } else {
+          const postedMoment = await postMoment(momentBody);
+          if (postedMoment) {
+            logLine('说说发好了（主人让发的）：' + momentBody.length + ' 字');
+            await reply(chat.id, MOMENT_POSTED_TEXT);
+          } else {
+            await reply(chat.id, MOMENT_FAILED_TEXT);
+          }
           return;
         }
       }
@@ -4007,9 +4430,13 @@ let chatMessageQueueRunning = false;
         // 主人消息优先：日历自动提醒正在生成时先等它结束；等太久就取消它并让它回退固定文案，别互相抢回复
         await waitForCalendarTurn(chat.id);
         // 指令永远立即执行，不做拟人化处理
-        if (!text.startsWith('/')) {
+        // 主人明确让发说说也马上处理：不走神、不观望，保证「叫他发就发」
+        const directMoment = momentIntent(text);
+        if (!text.startsWith('/') && !directMoment) {
           if (await humanPause(chat)) return;
         }
+        if (directMoment) logLine('主人明确让发说说，直接处理');
+        if (directMoment) lastMomentRequestAt = Date.now();
         // 「翻唱」= 拿刚发来的这段做人声替换，不要丢给模型去聊天
         const retryCover =
           /^(?:重试|再试一次|再试|再来一次|再来吧?)$/.test(text.trim()) &&
@@ -4204,6 +4631,7 @@ let chatMessageQueueRunning = false;
   scheduleDiary();
   void streamLoop();
   void proactiveLoop();
+  void autoMomentLoop();
   // 音色列表：客户端连上后先报一次，之后每 2 分钟看看有没有新增/删除（注册新音色后下拉框能自己更新）
   const voiceTimer = setInterval(() => {
     void pushVoiceOptions();

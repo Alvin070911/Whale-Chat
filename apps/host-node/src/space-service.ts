@@ -6,6 +6,7 @@ export interface SpaceDeps {
   send: (frame: WireFrame) => void;
   deleteConversation: (id: string) => Promise<void>;
   pushConversations: () => Promise<void>;
+  notifyMomentsChanged: () => void;
   prefsJson: () => Record<string, unknown>;
   savePrefs: (patch: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }
@@ -50,15 +51,18 @@ export interface SpaceDeps {
             images: Array.isArray(payload.images) ? (payload.images as string[]) : [],
           });
           reply({ moment });
+          deps.notifyMomentsChanged();
           return;
         }
         case "moment.like":
           deps.store.toggleLike(text(payload.id), "pc");
           reply({ moments: deps.store.listMoments(60) });
+          deps.notifyMomentsChanged();
           return;
         case "moment.comment":
           deps.store.addComment(text(payload.id), "pc", text(payload.text));
           reply({ moments: deps.store.listMoments(60) });
+          deps.notifyMomentsChanged();
           return;
         case "moment.comment.delete": {
           const comment = deps.store.findComment(text(payload.id));
@@ -68,11 +72,13 @@ export interface SpaceDeps {
           }
           deps.store.deleteComment(comment.id);
           reply({ moments: deps.store.listMoments(60) });
+          deps.notifyMomentsChanged();
           return;
         }
         case "moment.delete":
           deps.store.deleteMoment(text(payload.id));
           reply({ moments: deps.store.listMoments(60) });
+          deps.notifyMomentsChanged();
           return;
         case "photo.add": {
           const photo = deps.store.addPhoto({

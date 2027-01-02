@@ -1344,6 +1344,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       }
       const author = body.author === "dsh" ? "dsh" : "pc";
       const moment = this.host.store.addMoment({ author, text, images });
+      this.host.notifyMomentsChanged();
       this.json(response, 200, { moment });
       return;
     }
@@ -1351,6 +1352,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
     if (route === "/moments" && request.method === "DELETE") {
       const id = url.searchParams.get("id") ?? "";
       if (id) this.host.store.deleteMoment(id);
+      if (id) this.host.notifyMomentsChanged();
       this.json(response, 200, { ok: true });
       return;
     }
@@ -1359,6 +1361,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       const body = JSON.parse((await readBody(request)).toString("utf8")) as Record<string, unknown>;
       const comment = this.host.store.findComment(String(body.id ?? ""));
       if (comment && comment.author === "pc") this.host.store.deleteComment(comment.id);
+      if (comment && comment.author === "pc") this.host.notifyMomentsChanged();
       this.json(response, 200, { moments: this.host.store.listMoments(60) });
       return;
     }
@@ -1366,6 +1369,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       const body = await this.body(request);
       const id = typeof body.id === "string" ? body.id : "";
       const result = this.host.store.toggleLike(id, "pc");
+      this.host.notifyMomentsChanged();
       this.json(response, 200, { ok: true, ...result, moments: this.host.store.listMoments(60) });
       return;
     }
@@ -1380,6 +1384,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       }
       const author = body.author === "dsh" ? "dsh" : "pc";
       this.host.store.addComment(id, author, text);
+      this.host.notifyMomentsChanged();
       this.json(response, 200, { ok: true, moments: this.host.store.listMoments(60) });
       return;
     }

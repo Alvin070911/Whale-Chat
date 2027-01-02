@@ -771,6 +771,10 @@ export default function App() {
         case "diary":
           bumpRefresh();
           break;
+        case "moments":
+          // DSH 插件自动发说说 / 空间变化：打开着的空间页跟着重新拉一次
+          bumpRefresh();
+          break;
         case "calendar":
           bumpRefresh();
           break;
@@ -1488,6 +1492,7 @@ export default function App() {
               onOpenSettings={() => setTab("settings")}
               prefs={prefs as Record<string, unknown>}
               onPrefs={(next) => setPrefs(next as typeof prefs)}
+              refreshKey={refreshKey}
             />
           )
         )}

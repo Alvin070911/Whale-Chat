@@ -641,6 +641,24 @@ export class HostService extends EventEmitter {
     return ok;
   }
 
+  /**
+   * 说说 / 点赞 / 评论有变化：通知桌面 UI（SSE "moments"，界面自己重新拉）和已配对手机（WS space/moments 带完整快照）。
+   * DSH 插件自动发说说走 POST /moments，也会经过这里，所以桌面空间页和 Android 空间页开着时能直接刷新。
+   */
+  notifyMomentsChanged(): void {
+    this.publish("moments");
+    this.send({
+      type: "space",
+      op: "moments",
+      payload: {
+        moments: this.store.listMoments(60),
+        photos: this.store.listPhotos(""),
+        notes: this.store.listGuestbook(100),
+        visits: this.store.listVisits(8),
+      } as unknown as Json,
+    });
+  }
+
   // ---------------- 日历 / 任务 / 提醒 ----------------
 
   /** 调度器/启动/GET 时把重复系列补到 horizon（today + 730 天）。 */
@@ -855,6 +873,10 @@ export class HostService extends EventEmitter {
       proactiveMaxPerDay: 2,
       proactiveMinGapMs: 3600000,
       proactiveIdleMs: 2700000,
+      momentsAutoMaxPerDay: 1,
+      momentsAutoMinGapMs: 4 * 60 * 60 * 1000,
+      momentsAutoQuietStart: 23,
+      momentsAutoQuietEnd: 7,
       maxBubbles: 3,
       maxChars: 30,
       gapMinMs: 1200,
@@ -2148,6 +2170,7 @@ export class HostService extends EventEmitter {
         send: (frame: WireFrame) => this.send(frame),
         deleteConversation: (id: string) => this.deleteConversation(id),
         pushConversations: () => this.pushConversations(),
+        notifyMomentsChanged: () => this.notifyMomentsChanged(),
         prefsJson: () => this.prefsJson(),
         savePrefs: (patch: Record<string, unknown>) => {
           // Update trust and saved DeepSeek credentials/endpoints are desktop-only settings.

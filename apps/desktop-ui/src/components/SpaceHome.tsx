@@ -32,11 +32,14 @@ export default function SpaceHome({
   onOpenSettings,
   prefs,
   onPrefs,
+  refreshKey = 0,
 }: {
   onToast: (text: string) => void;
   onOpenSettings?: () => void;
   prefs?: Record<string, unknown>;
   onPrefs?: (next: Record<string, unknown>) => void;
+  /** App 的合并刷新计数：主机推来 moments 变化时 +1，空间页跟着重新拉说说 */
+  refreshKey?: number;
 }) {
   const [moments, setMoments] = useState<SpaceMoment[]>([]);
   const [draft, setDraft] = useState("");
@@ -78,8 +81,11 @@ export default function SpaceHome({
 
   useEffect(() => {
     void load();
+  }, [load, refreshKey]);
+
+  useEffect(() => {
     api.recordVisit("pc").then((r) => setVisits(r.visits ?? [])).catch(() => undefined);
-  }, [load]);
+  }, []);
 
   useEffect(() => {
     api.stickers().then(setStickerList).catch(() => undefined);
