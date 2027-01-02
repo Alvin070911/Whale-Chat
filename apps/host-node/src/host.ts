@@ -49,6 +49,7 @@ import { handleDeco } from "./deco-service.js";
 import { checkHello, checkPairRequest, createPairingSession, pairingUriOf, randomToken } from "./pairing-service.js";
 import { applyAck, type ReceiptDeps } from "./receipts-service.js";
 import { LinkPreviewer } from "./link-preview.js";
+import { looksLikeMarkdown } from "./markdown.js";
 import {
   TRANSLATION_MAX_CHARS,
   autoTranslationEnabled,
@@ -2647,6 +2648,9 @@ export class HostService extends EventEmitter {
   private async enrichPayloads(payload: MessagePayload): Promise<MessagePayload[]> {
     if (payload.type !== "text") return [payload];
     if (this.prefs.linkCards === false) return [payload];
+    // Markdown 消息整条保留：URL 拆成卡片/资源会把表格、链接、代码块等语法拆断；
+    // 由客户端整段渲染 Markdown，链接仍可点击。普通文本 URL 继续走卡片/资源逻辑。
+    if (looksLikeMarkdown(payload.text ?? "")) return [payload];
     try {
       const result = await this.linkPreviewer.enrich(payload.text);
       return result.length ? result : [payload];

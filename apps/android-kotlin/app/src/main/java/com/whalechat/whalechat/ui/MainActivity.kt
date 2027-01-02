@@ -130,6 +130,7 @@ import com.whalechat.whalechat.protocol.PairingPayload
 import com.whalechat.whalechat.protocol.TranslationInfo
 import com.whalechat.whalechat.protocol.canTranslateMessage
 import com.whalechat.whalechat.protocol.effectiveLanguage
+import com.whalechat.whalechat.protocol.looksLikeMarkdown
 import com.whalechat.whalechat.ui.deco.ChatBackdrop
 import com.whalechat.whalechat.ui.deco.DecoState
 import com.whalechat.whalechat.ui.deco.Decoration
@@ -741,6 +742,15 @@ internal fun ChatScreen(
                             auto = currentConversation.autoTranslate,
                         )
                     }
+                }
+            }
+            // 多选入口：Markdown 气泡里长按留给选字，多选删除从这里进（非 Markdown 仍可长按）。
+            if (!selecting && messages.isNotEmpty()) {
+                TextButton(onClick = {
+                    selecting = true
+                    selectedIds = emptySet()
+                }) {
+                    Text("多选", fontSize = 12.sp, color = WhaleColors.current.muted)
                 }
             }
             TextButton(onClick = {
@@ -2229,13 +2239,15 @@ private fun MessageRow(
     val enterPx = with(density) { Motion.SLIDE_DP.dp.toPx() }
 
     val selectSource = remember { MutableInteractionSource() }
+    // Markdown 气泡：普通模式下让 SelectionContainer 接管长按选字；多选删除从标题栏「多选」进入。
+    val markdownMessage = message.type == "text" && message.segments() == null && looksLikeMarkdown(message.text())
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) WhaleColors.current.accent.copy(alpha = 0.14f) else Color.Transparent)
             .then(
-                if (onStartSelect != null || onToggleSelect != null) {
+                if ((onStartSelect != null || onToggleSelect != null) && !(markdownMessage && !selecting)) {
                     Modifier.combinedClickable(
                         interactionSource = selectSource,
                         indication = null,
@@ -2274,7 +2286,7 @@ private fun MessageRow(
                 Spacer(Modifier.height(4.dp))
             }
             Box {
-                BubbleSurface(context, client, message, mine, doc, reduced)
+                BubbleSurface(context, client, message, mine, doc, reduced, selectText = !selecting)
                 PendantOverlay(
                     pendants = doc?.pendants ?: emptyList(),
                     scope = "bubble",
@@ -2357,6 +2369,8 @@ private fun BubbleSurface(
     mine: Boolean,
     doc: Decoration?,
     reduced: Boolean,
+    /** 多选模式下关闭 SelectionContainer，点按交给行级多选；普通模式允许长按选字。 */
+    selectText: Boolean = true,
 ) {
     val theme = doc?.takeIf { it.enabled }?.bubble
     val side = if (mine) theme?.outgoing else theme?.incoming
@@ -2380,12 +2394,18 @@ private fun BubbleSurface(
                     LinkSegmentsBubble(segments, client, ink)
                 } else {
                     val scale = Whale.prefs.fontScale
-                    Text(
-                        message.text(),
-                        color = ink,
-                        fontSize = (14f * scale).sp,
-                        lineHeight = (21f * scale).sp,
-                    )
+                    val body = message.text()
+                    // 无链接卡片且自动识别为 Markdown：渲染表格/粗体/列表/代码等；否则保持纯文本。
+                    if (message.type == "text" && looksLikeMarkdown(body)) {
+                        MarkdownBubble(text = body, ink = ink, scale = scale, selectable = selectText)
+                    } else {
+                        Text(
+                            body,
+                            color = ink,
+                            fontSize = (14f * scale).sp,
+                            lineHeight = (21f * scale).sp,
+                        )
+                    }
                 }
             }
         }

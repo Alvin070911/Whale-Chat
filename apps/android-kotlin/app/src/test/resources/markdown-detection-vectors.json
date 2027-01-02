@@ -1,0 +1,170 @@
+{
+  "description": "looksLikeMarkdown 共用测试向量：桌面 TS / 主机 TS / 插件 JS / Android Kotlin 必须完全一致。",
+  "cases": [
+    {
+      "name": "ATX 标题",
+      "text": "# 标题",
+      "expected": true
+    },
+    {
+      "name": "标题加列表",
+      "text": "## 步骤\n\n- 第一步\n- 第二步",
+      "expected": true
+    },
+    {
+      "name": "GFM 表格",
+      "text": "| 指令 | 说明 |\n| --- | --- |\n| /help | 帮助 |",
+      "expected": true
+    },
+    {
+      "name": "无首尾竖线表格",
+      "text": "方案 | 耗时\n--- | ---\nA | 5 分钟",
+      "expected": true
+    },
+    {
+      "name": "围栏代码块",
+      "text": "看看这个：\n```js\nconsole.log(1)\n```",
+      "expected": true
+    },
+    {
+      "name": "波浪线围栏",
+      "text": "~~~\ncode\n~~~",
+      "expected": true
+    },
+    {
+      "name": "引用",
+      "text": "> 这是一段引用",
+      "expected": true
+    },
+    {
+      "name": "水平线",
+      "text": "---",
+      "expected": true
+    },
+    {
+      "name": "Setext 标题",
+      "text": "标题\n===",
+      "expected": true
+    },
+    {
+      "name": "无序列表",
+      "text": "- 第一项\n- 第二项",
+      "expected": true
+    },
+    {
+      "name": "有序列表",
+      "text": "1. 多喝水\n2. 早点睡",
+      "expected": true
+    },
+    {
+      "name": "加粗加行内代码",
+      "text": "**重点** 和 `code`",
+      "expected": true
+    },
+    {
+      "name": "加粗加链接",
+      "text": "**强调** 和 [文档](https://example.com/a)",
+      "expected": true
+    },
+    {
+      "name": "删除线加行内代码",
+      "text": "~~旧方案~~ 和 `new`",
+      "expected": true
+    },
+    {
+      "name": "空串",
+      "text": "",
+      "expected": false
+    },
+    {
+      "name": "纯文本",
+      "text": "今天天气不错",
+      "expected": false
+    },
+    {
+      "name": "数学式",
+      "text": "2*3*4=24",
+      "expected": false
+    },
+    {
+      "name": "单个星号动作",
+      "text": "*摇头* 不行",
+      "expected": false
+    },
+    {
+      "name": "单个星号动作加括号旁白",
+      "text": "*摇头* 不行\n（小声）算了",
+      "expected": false
+    },
+    {
+      "name": "单条普通短横线",
+      "text": "- 普通短横线",
+      "expected": false
+    },
+    {
+      "name": "单条编号句",
+      "text": "1. 只是一个编号",
+      "expected": false
+    },
+    {
+      "name": "单个加粗",
+      "text": "**只加粗一次**",
+      "expected": false
+    },
+    {
+      "name": "单个行内代码",
+      "text": "`code`",
+      "expected": false
+    },
+    {
+      "name": "单个删除线",
+      "text": "~~删除~~",
+      "expected": false
+    },
+    {
+      "name": "裸 URL",
+      "text": "看 https://example.com/a",
+      "expected": false
+    },
+    {
+      "name": "括号旁白加裸 URL",
+      "text": "（笑）看 https://example.com/a",
+      "expected": false
+    },
+    {
+      "name": "版本号",
+      "text": "版本 1.2.0 发布了",
+      "expected": false
+    },
+    {
+      "name": "@提及",
+      "text": "@小明 你好",
+      "expected": false
+    },
+    {
+      "name": "无空格井号",
+      "text": "#话题 不是标题",
+      "expected": false
+    },
+    {
+      "name": "普通竖线文本",
+      "text": "价格 | 数量\n100 | 2",
+      "expected": false
+    },
+    {
+      "name": "不完整表格",
+      "text": "a | b\nplain",
+      "expected": false
+    },
+    {
+      "name": "普通多行聊天",
+      "text": "**今天**真热\n今天好累",
+      "expected": false
+    },
+    {
+      "name": "行内数学",
+      "text": "价格是 a*b*c 元",
+      "expected": false
+    }
+  ]
+}

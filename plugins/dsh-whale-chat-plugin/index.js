@@ -96,7 +96,7 @@ export function looksLikeSong(payload, name) {
 /** 没配 persona 时用这个；配了 cordis.patch.yml 里的 persona 就覆盖它。 */
 const DEFAULT_PERSONA = [
   '你叫大肥鱼，住在鲸聊里。跟你说话的是主人。',
-  '一条 5~20 字，多数只发 1 条；不用句号，不用 Markdown，不列点，不写小作文。',
+  '日常闲聊一条 5~20 字，多数只发 1 条，不用句号，不写小作文；需要列步骤、对比、数据或代码时，用 Markdown 排版（标题、加粗、列表、表格、引用、代码块、链接）整条发出。',
   '收尾只回一次：对方第一次说晚安就回一句，再说同样的话就别接；没什么可说时只回 [Skip]。',
   '不自称助手，不说「作为 AI」「有什么可以帮你」，不解释自己在扮演。',
 ].join('\n');
@@ -1246,6 +1246,100 @@ export function hasUrl(raw) {
   return /https?:\/\/|www\.[a-z0-9-]+\.[a-z]{2,}|(?:^|[^a-z0-9@._-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|cn|net|org|io|dev|app|ai|co|me|tv|cc|xyz|top|info|biz|edu|gov|gg|ly|to|link|site|online|shop|store|work|fun|live|club|pro|vip|art|blog|wiki|news|design|tech|cloud|mobi|asia|hk|tw|jp|kr|uk|de|fr|ru|us|ca|au|in|sg)(?![a-z0-9-])/i.test(text);
 }
 
+/** 保守的 Markdown 自动识别：与桌面端 / 主机 / Android 同一套规则与测试向量。
+ *  块级信号（围栏代码块、GFM 表格、标题、引用、水平线、Setext 标题、≥2 条列表）直接命中；
+ *  行内信号（加粗、行内代码、Markdown 链接/图片、删除线、尖括号链接）需要 ≥2 个。
+ *  单个 *动作*、单条普通短横线、数学式、裸 URL 都不触发。 */
+export function looksLikeMarkdown(raw) {
+  const text = String(raw ?? "").replace(/\r\n?/g, "\n");
+  if (!text.trim()) return false;
+  const lines = text.split("\n");
+  const visible = [];
+  let inFence = false;
+  let fenceChar = "`";
+  let hasFence = false;
+  for (const line of lines) {
+    if (!inFence) {
+      const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      if (open) {
+        inFence = true;
+        fenceChar = open[1].charAt(0);
+        hasFence = true;
+        visible.push("");
+        continue;
+      }
+      visible.push(line);
+    } else {
+      if (fenceChar === "`" ? /^ {0,3}`{3,}[ \t]*$/.test(line) : /^ {0,3}~{3,}[ \t]*$/.test(line)) {
+        inFence = false;
+      }
+      visible.push("");
+    }
+  }
+  if (hasFence) return true;
+  const splitRow = (line) => {
+    let value = line.trim();
+    if (value.startsWith("|")) value = value.slice(1);
+    if (value.endsWith("|")) value = value.slice(0, -1);
+    return value.split("|").map((cell) => cell.trim());
+  };
+  const isTableDelimiter = (line) => {
+    if (!line.includes("|") || !line.includes("-")) return false;
+    const cells = splitRow(line);
+    return cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
+  };
+  for (let index = 0; index + 1 < visible.length; index += 1) {
+    const header = visible[index];
+    const delimiter = visible[index + 1];
+    if (!header.includes("|") || !isTableDelimiter(delimiter)) continue;
+    if (splitRow(header).length === splitRow(delimiter).length) return true;
+  }
+  for (const line of visible) {
+    if (/^ {0,3}#{1,6}[ \t]+\S/.test(line)) return true;
+    if (/^ {0,3}>[ \t]?\S/.test(line)) return true;
+    if (/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) return true;
+  }
+  for (let index = 0; index + 1 < visible.length; index += 1) {
+    if (!visible[index].trim()) continue;
+    if (/^ {0,3}={2,}[ \t]*$/.test(visible[index + 1])) return true;
+    if (/^ {0,3}-{2,}[ \t]*$/.test(visible[index + 1])) return true;
+  }
+  let listItems = 0;
+  for (const line of visible) {
+    if (/^ {0,3}(?:[-*+]|\d{1,3}[.)])[ \t]+\S/.test(line)) listItems += 1;
+  }
+  if (listItems >= 2) return true;
+  const joined = visible.join("\n");
+  let evidence = 0;
+  const withoutCode = joined.replace(/(?:`{2}[^`\n]+`{2}|`[^`\n]+`)/g, () => {
+    evidence += 1;
+    return " ";
+  });
+  const count = (pattern) => {
+    const matches = withoutCode.match(pattern);
+    if (matches) evidence += matches.length;
+  };
+  count(/\*\*[^*\n]+?\*\*|__[^_\n]+?__/g);
+  count(/!?\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^)\s]+\)/g);
+  count(/~~[^~\n]+~~/g);
+  count(/<https?:\/\/[^>\s]+>/g);
+  return evidence >= 2;
+}
+
+/**
+ * Markdown 回复清理：统一换行、去掉首尾空白和首尾「整行动作」（如整行只有（笑）或 *摇头*）。
+ * 不拆条、不删 Markdown 标记、不删代码块、不改错字、不撤回；表格/列表/链接内的内容原样保留。
+ */
+export function cleanMarkdownOutgoing(raw) {
+  const lines = String(raw ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const isActionLine = (line) => /^[ \t]*(?:[（(][^）)\n]{1,24}[）)]|\*[^*\n]{1,24}\*)[ \t]*$/.test(line);
+  let start = 0;
+  let end = lines.length;
+  while (start < end && (lines[start].trim() === "" || isActionLine(lines[start]))) start += 1;
+  while (end > start && (lines[end - 1].trim() === "" || isActionLine(lines[end - 1]))) end -= 1;
+  return lines.slice(start, end).join("\n").trim();
+}
+
 /**
  * 带网址的回复：整段发一条（不按空格拆），URL 原样交给主机做卡片。
  * 不能把 URL 当错字改掉、也不能发出去又撤回——不然卡片还没生成就被撤回了。
@@ -1277,7 +1371,8 @@ export function formatLinkOutgoing(raw) {
  * 发送格式：对齐《NapCat 拟人化》里那套「用具体杀死抽象」的做法。
  *
  * 硬规则（客户端渲染不了、或者一眼 AI 味的东西，一律在这里抹掉）：
- *  1. Markdown 全部清掉——** * # ` [文字](url) > - 这些在聊天窗口里是乱码
+ *  1. 检测到 Markdown 时整段保留（不拆条、不改错字、不撤回），交给客户端渲染；
+ *     普通闲聊仍清掉 Markdown 标记（** * # ` [文字](url) > - ），保持像真人发消息
  *  2. 动作描写、括号旁白、星号动作清掉
  *  3. 按行拆条；一行太长就在句读处再切一刀
  *  4. 去掉句尾的「。」（聊天里不写句号）
@@ -1288,6 +1383,11 @@ export function formatOutgoing(raw, options = {}) {
   const maxChars = Math.max(8, Math.min(120, Number(options.maxChars ?? 30)));
 
   let text = String(raw ?? '');
+  // Markdown 回复：整段发一条，保留表格/列表/代码块/链接等排版；普通闲聊继续走下面的拟人化清理。
+  if (looksLikeMarkdown(text)) {
+    const markdown = cleanMarkdownOutgoing(text);
+    return markdown ? [markdown] : [];
+  }
   // 代码块整段丢掉：聊天里不会有人贴代码块
   text = text.replace(/```[\s\S]*?```/g, ' ');
   // 先清 Markdown 标记（**加粗** 要在这里降级成普通文字）
@@ -2408,9 +2508,11 @@ let chatMessageQueueRunning = false;
 
   async function reply(chatId, text) {
     const live = (await currentBehavior(chatId)) ?? {};
+    // Markdown 回复整段发一条：不拆条、不改错字、不撤回，避免表格/代码块/链接被拆坏。
+    const markdownMode = looksLikeMarkdown(text);
     // 带网址的回复整段发一条：文字-卡片-文字要留在同一条消息里，不能按空格拆成多个气泡；
     // 也不故意打错字、不撤回，否则 URL 可能被改坏或卡片刚生成就被撤回。
-    const linkMode = hasUrl(text);
+    const linkMode = !markdownMode && hasUrl(text);
     const linkText = linkMode ? formatLinkOutgoing(text) : '';
     const bubbles = linkMode
       ? (linkText ? [linkText] : [String(text ?? '').trim()].filter(Boolean))
@@ -2418,6 +2520,7 @@ let chatMessageQueueRunning = false;
           maxBubbles: Number(live.maxBubbles ?? maxBubbles),
           maxChars: Number(live.maxChars ?? maxChars),
         });
+    const stable = markdownMode || linkMode;
     const typo = Number(live.typoRate ?? typoRate);
     const recall = Number(live.recallRate ?? recallRate);
     const gapMin = Number(live.gapMinMs ?? gapMinMs);
@@ -2426,15 +2529,15 @@ let chatMessageQueueRunning = false;
       // 打字是需要时间的：条与条之间留 1.2~3 秒，别一次性糊出去
       if (index > 0) await sleep(gapMin + Math.random() * Math.max(200, gapMax - gapMin));
       // 故意打错一个字：完美的文字本身就是破绽（链接消息不改 URL）
-      const outgoing = linkMode ? bubbles[index] : applyTypo(bubbles[index], typo);
-      if (!linkMode && outgoing !== bubbles[index]) logLine('手滑：' + bubbles[index] + ' -> ' + outgoing);
+      const outgoing = stable ? bubbles[index] : applyTypo(bubbles[index], typo);
+      if (!stable && outgoing !== bubbles[index]) logLine('手滑：' + bubbles[index] + ' -> ' + outgoing);
       const sent = await json('/reply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chatId, text: outgoing }),
       });
       // 发出去又撤回来（链接消息不撤回，避免卡片/附件还没落地就被删）
-      if (!linkMode && shouldRecall(recall) && sent?.message?.id) {
+      if (!stable && shouldRecall(recall) && sent?.message?.id) {
         const waitRecall = 700 + Math.random() * 1400;
         await sleep(waitRecall);
         try {
