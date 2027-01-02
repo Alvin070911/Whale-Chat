@@ -74,6 +74,8 @@ internal fun ConversationTitleRow(
     fontWeight: FontWeight = FontWeight.SemiBold,
     color: Color = WhaleColors.current.text,
     modifier: Modifier = Modifier,
+    /** 可选的尾部内容（聊天页头用来放 DeepSeek 服务状态徽标；列表 / 通讯录不传）。 */
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val title = conversation?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle
     Row(
@@ -99,6 +101,10 @@ internal fun ConversationTitleRow(
             if (conversation.kind == "ai") {
                 Spacer(Modifier.width(4.dp))
                 AiBadge()
+            }
+            if (trailing != null) {
+                Spacer(Modifier.width(4.dp))
+                trailing()
             }
         }
     }

@@ -5,6 +5,7 @@ import type {
   CalendarItem,
   CalendarKind,
   ConversationInfo,
+  DeepSeekStatus,
   Health,
   PairingState,
   Prefs,
@@ -40,6 +41,7 @@ import SettingsDialog from "./components/SettingsDialog";
 import ConversationDialog from "./components/ConversationDialog";
 import NewAIConversationDialog from "./components/NewAIConversationDialog";
 import ChatSettingsDialog from "./components/ChatSettingsDialog";
+import { DeepSeekStatusBadge, DeepSeekStatusBanner } from "./components/DeepSeekStatus";
 import { ChatIcon, CheckAllIcon, ChevronLeft, CloseIcon, DownloadIcon, QrIcon, SearchIcon, SettingsIcon, TrashIcon, UserIcon } from "./Icons";
 import { chatToImage, chatToMarkdown } from "./export";
 import { WhaleLogo } from "./Icons";
@@ -97,6 +99,9 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
+  /** DeepSeek 官方服务状态（主机 /deepseek-status 缓存 + SSE 推送） */
+  const [deepSeekStatus, setDeepSeekStatus] = useState<DeepSeekStatus | null>(null);
+  const [deepSeekRefreshing, setDeepSeekRefreshing] = useState(false);
   const [conversations, setConversations] = useState<ConversationInfo[]>([]);
   const [messages, setMessages] = useState<WhaleMessage[]>([]);
   /** 日历：选中的日期（左侧月历、主区、提醒定位共用） */
@@ -257,6 +262,21 @@ export default function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
+
+  /** 手动刷新 DeepSeek 服务状态：走主机强制刷新；失败只提示，不影响聊天 */
+  const refreshDeepSeekStatus = useCallback(async () => {
+    if (deepSeekRefreshing) return;
+    setDeepSeekRefreshing(true);
+    try {
+      const next = await api.refreshDeepseekStatus();
+      setDeepSeekStatus(next);
+      if (next.error) showToast("服务状态刷新失败：" + next.error);
+    } catch (error) {
+      showToast("刷新服务状态失败：" + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setDeepSeekRefreshing(false);
+    }
+  }, [deepSeekRefreshing, showToast]);
 
   /**
    * 拉当前会话的有效译文（主机已按当前语言/方向过滤，旧缓存不返回）。
@@ -582,6 +602,21 @@ export default function App() {
     })();
   }, [applySnapshot]);
 
+  // DeepSeek 服务状态：进界面拉一次当前值（首次访问会启动主机后台轮询）；后续更新走 SSE 的 deepseek-status 事件。
+  useEffect(() => {
+    if (!ready) return;
+    let cancelled = false;
+    api
+      .deepseekStatus()
+      .then((next) => {
+        if (!cancelled) setDeepSeekStatus(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [ready]);
+
   useEffect(() => {
     if (!ready) return;
     return subscribe((event) => {
@@ -710,6 +745,9 @@ export default function App() {
           break;
         case "status":
           setHealth(data as unknown as Health);
+          break;
+        case "deepseek-status":
+          setDeepSeekStatus(data as unknown as DeepSeekStatus);
           break;
         case "prefs": {
           // 主机保存设置后广播（不含 DeepSeek 密钥）：手机端改了翻译来源时桌面也立即同步
@@ -1078,6 +1116,13 @@ export default function App() {
                     </span>
                   ) : null}
                   {isAI && <span className="conv-tag">AI</span>}
+                  {isAI && (
+                    <DeepSeekStatusBadge
+                      status={deepSeekStatus}
+                      refreshing={deepSeekRefreshing}
+                      onRefresh={() => void refreshDeepSeekStatus()}
+                    />
+                  )}
                 </div>
                 <div className="chat-sub">
                   <span>{subtitle}</span>
@@ -1190,6 +1235,13 @@ export default function App() {
                   {pluginInstalling ? "安装中…" : "安装"}
                 </button>
               </div>
+            )}
+            {isAI && (
+              <DeepSeekStatusBanner
+                status={deepSeekStatus}
+                refreshing={deepSeekRefreshing}
+                onRefresh={() => void refreshDeepSeekStatus()}
+              />
             )}
             <MessageList
               focusId={focusId}

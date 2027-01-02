@@ -197,6 +197,15 @@ object Wire {
             },
         ).toString()
 
+    /** DeepSeek 服务状态：op=get 取当前值 / op=refresh 手动刷新；主机回 type=deepseek-status + status。 */
+    fun deepSeekStatus(op: String): String =
+        frame(
+            "deepseek-status",
+            buildJsonObject {
+                put("op", JsonPrimitive(op))
+            },
+        ).toString()
+
     fun ping(): String = frame("ping", JsonObject(emptyMap())).toString()
     fun pong(): String = frame("pong", JsonObject(emptyMap())).toString()
 }

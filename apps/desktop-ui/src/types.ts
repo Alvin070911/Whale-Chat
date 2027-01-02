@@ -199,6 +199,41 @@ export interface PairingState {
   port: number;
 }
 
+// ---------- DeepSeek 服务状态（status.deepseek.com，主机的 /deepseek-status 与 SSE） ----------
+
+export type DeepSeekStatusState = "operational" | "degraded" | "partial_outage" | "full_outage" | "maintenance" | "unknown";
+
+export interface DeepSeekStatusEvent {
+  id: string;
+  title: string;
+  phase: string;
+  impact: Exclude<DeepSeekStatusState, "unknown"> | null;
+  updatedAt: string;
+  startsAt: string;
+  url: string;
+  lastUpdate: { at: string; message: string } | null;
+  affectedComponents: string[];
+}
+
+export interface DeepSeekStatus {
+  state: DeepSeekStatusState;
+  /** 上次成功校验到的官方原始状态；缓存过期后仍保留供提示用 */
+  reportedState: Exclude<DeepSeekStatusState, "unknown"> | null;
+  checking: boolean;
+  stale: boolean;
+  checkedAt: number | null;
+  validatedAt: number | null;
+  nextCheckAt: number | null;
+  error: string | null;
+  page: { name: string; url: string } | null;
+  ongoingIncidents: DeepSeekStatusEvent[];
+  inProgressMaintenances: DeepSeekStatusEvent[];
+  scheduledMaintenances: DeepSeekStatusEvent[];
+  pollAfterSeconds: number;
+  maxStaleSeconds: number;
+  statusPageUrl: string;
+}
+
 export interface Prefs {
   deviceName?: string;
   closeToTray?: boolean;

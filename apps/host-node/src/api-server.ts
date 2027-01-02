@@ -475,6 +475,21 @@ export class LocalApiServer {
       }
       return;
     }
+    // ---- DeepSeek 官方服务状态（status.deepseek.com） ----
+    // GET 只读当前缓存；首次访问才会启动主机后台轮询，不会等网络、不阻塞聊天。
+    if (request.method === "GET" && route === "/deepseek-status") {
+      this.json(response, 200, this.host.deepseekStatus());
+      return;
+    }
+    // POST 手动强制刷新一次（桌面按钮 / 手机 WS refresh 帧共用主机这同一条路径）。
+    if (request.method === "POST" && route === "/deepseek-status/refresh") {
+      try {
+        this.json(response, 200, await this.host.refreshDeepseekStatus());
+      } catch (error) {
+        this.json(response, 400, { error: error instanceof Error ? error.message : "刷新 DeepSeek 服务状态失败" });
+      }
+      return;
+    }
     if (route === "/calendar") {
       if (request.method === "GET") {
         try {

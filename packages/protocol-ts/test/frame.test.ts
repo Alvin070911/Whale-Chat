@@ -63,6 +63,9 @@ const samples: WireFrame[] = [
   { type: "calendar", op: "refresh", payload: {} },
   { type: "calendar", op: "saved", payload: { ok: true, id: "c_1", item: { id: "c_1" } } },
   { type: "calendar", op: "error", payload: { message: "标题不能为空" } },
+  { type: "deepseek-status", op: "get" },
+  { type: "deepseek-status", op: "refresh" },
+  { type: "deepseek-status", status: { state: "operational", stale: false, checking: false } },
   { type: "ping" },
   { type: "pong" },
   { type: "error", code: "unpaired", message: "没配对" },
@@ -128,6 +131,18 @@ describe("控制帧", () => {
     if (decoded.type === "conversations") {
       expect(decoded.conversations[0]?.persona).toBe("你是小满");
       expect(decoded.conversations[0]?.autoTranslate).toBe(false);
+    }
+  });
+
+  it("deepseek-status 帧：op 只接受 get/refresh，status 必须是对象", () => {
+    expect(() => frameFromJson({ v: 1, type: "deepseek-status", body: { op: "reset" } })).toThrow();
+    expect(() => frameFromJson({ v: 1, type: "deepseek-status", body: { status: [] } })).toThrow();
+    expect(() => frameFromJson({ v: 1, type: "deepseek-status", body: {} })).toThrow();
+    const frame = frameFromJson({ v: 1, type: "deepseek-status", body: { op: "refresh" } });
+    expect(frame.type).toBe("deepseek-status");
+    if (frame.type === "deepseek-status") {
+      expect(frame.op).toBe("refresh");
+      expect(frame.status).toBeUndefined();
     }
   });
 });

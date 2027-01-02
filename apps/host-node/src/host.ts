@@ -74,6 +74,7 @@ import {
   type HolidayCalendar,
   type HolidayInfo,
 } from "./calendar-days.js";
+import { DeepSeekStatusService, type DeepSeekStatusView } from "./deepseek-status.js";
 import {
   DecoCatalog,
   DecoSelection,
@@ -242,6 +243,14 @@ export interface HostServiceOptions {
   holidayNow?: () => number;
   holidayAutoRefresh?: boolean;
   holidayUpdateIntervalMs?: number;
+  /** 测试用：DeepSeek 官方服务状态（status.deepseek.com）fetch / 时钟 / 抖动注入。 */
+  deepseekStatusFetch?: typeof fetch;
+  deepseekStatusNow?: () => number;
+  deepseekStatusRandom?: () => number;
+  deepseekStatusTimeoutMs?: number;
+  deepseekStatusPollMinMs?: number;
+  deepseekStatusPollMaxMs?: number;
+  deepseekStatusBaseUrl?: string;
   /** Test/config override for the shared media storage quota. */
   mediaMaxBytes?: number;
 }
@@ -335,6 +344,8 @@ export class HostService extends EventEmitter {
   readonly calendar: CalendarService;
   /** 节假日/节气数据：内置 + 自动更新（holiday-cn）；供日历展示与早报祝福。 */
   readonly holiday: HolidayCalendar;
+  /** DeepSeek 官方服务状态（status.deepseek.com）：懒启动 + 后台轮询，不阻塞聊天。 */
+  private readonly deepseekStatusService: DeepSeekStatusService;
   private calendarTimer: NodeJS.Timeout | null = null;
   private calendarLoopPromise: Promise<void> | null = null;
 
@@ -407,6 +418,17 @@ export class HostService extends EventEmitter {
       ...(options.holidayUpdateIntervalMs !== undefined ? { updateIntervalMs: options.holidayUpdateIntervalMs } : {}),
       dataDir: this.paths.root,
       log: (message) => log(this.paths, "日历数据：" + message),
+    });
+    this.deepseekStatusService = new DeepSeekStatusService({
+      ...(options.deepseekStatusBaseUrl ? { baseUrl: options.deepseekStatusBaseUrl } : {}),
+      ...(options.deepseekStatusFetch ? { fetchImpl: options.deepseekStatusFetch } : {}),
+      ...(options.deepseekStatusNow ? { now: options.deepseekStatusNow } : {}),
+      ...(options.deepseekStatusRandom ? { random: options.deepseekStatusRandom } : {}),
+      ...(options.deepseekStatusTimeoutMs !== undefined ? { timeoutMs: options.deepseekStatusTimeoutMs } : {}),
+      ...(options.deepseekStatusPollMinMs !== undefined ? { pollMinMs: options.deepseekStatusPollMinMs } : {}),
+      ...(options.deepseekStatusPollMaxMs !== undefined ? { pollMaxMs: options.deepseekStatusPollMaxMs } : {}),
+      onChange: (status) => this.broadcastDeepseekStatus(status),
+      log: (message) => log(this.paths, "DeepSeek 状态：" + message),
     });
     this.runStartupChecks();
     this.calendar = new CalendarService({
@@ -651,6 +673,23 @@ export class HostService extends EventEmitter {
   /** 立即检查更新（设置页按钮）。 */
   async refreshHolidays(): Promise<HolidayInfo> {
     return this.holiday.refresh();
+  }
+
+  /** DeepSeek 官方服务状态：首次访问才开始后台轮询；立即返回缓存/未知态，不等网络。 */
+  deepseekStatus(): DeepSeekStatusView {
+    this.deepseekStatusService.start();
+    return this.deepseekStatusService.getStatus();
+  }
+
+  /** 手动刷新：强制跳过 ETag 拉一次官方状态（最长受请求超时约束）。 */
+  async refreshDeepseekStatus(): Promise<DeepSeekStatusView> {
+    return this.deepseekStatusService.refresh({ force: true });
+  }
+
+  /** 状态变化：桌面走 SSE（/events 的 deepseek-status 事件），手机走 WS deepseek-status 帧。 */
+  private broadcastDeepseekStatus(status: DeepSeekStatusView): void {
+    this.publish("deepseek-status", status);
+    this.send({ type: "deepseek-status", status: status as unknown as Json });
   }
 
   createCalendarItem(raw: Record<string, unknown>): { item: CalendarItem; created: number } {
@@ -1607,6 +1646,7 @@ export class HostService extends EventEmitter {
     await this.stopCalendarScheduler();
     this.shutdownTranslations();
     this.holiday.close();
+    this.deepseekStatusService.stop();
     this.uiOnline = false;
     this.calendar.shutdown();
     // A host may have several paired phones plus unauthenticated handshakes.
@@ -1637,6 +1677,7 @@ export class HostService extends EventEmitter {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    this.deepseekStatusService.stop();
     const pending = this.stop().then(() => {
       this.store.close();
     });
@@ -2011,6 +2052,16 @@ export class HostService extends EventEmitter {
       case "calendar":
         await this.onCalendarFrame(socket, frame.op, frame.payload);
         return;
+      case "deepseek-status": {
+        if (frame.op === "refresh") {
+          // 不 await：手动刷新最多等 10 秒，不能占住这条连接的帧队列；结果统一走 broadcast。
+          void this.refreshDeepseekStatus().catch(() => undefined);
+          return;
+        }
+        // 首次 get 会启动后台轮询；先把当前（可能还是 unknown/checking）状态回给请求方，稍后广播更新。
+        this.sendToSocket(socket, { type: "deepseek-status", status: this.deepseekStatus() as unknown as Json });
+        return;
+      }
       case "ping":
         this.sendToSocket(socket, { type: "pong" });
         return;

@@ -517,6 +517,7 @@ internal fun ChatScreen(
     val typing by client.hostTyping.collectAsState()
     val error by client.error.collectAsState()
     val translations by client.translations.collectAsState()
+    val deepSeekStatus by client.deepSeekStatus.collectAsState()
 
     var chatId by remember { mutableStateOf(initialChatId ?: client.activeChatId) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -533,6 +534,14 @@ internal fun ChatScreen(
     var selecting by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var confirmDelete by remember { mutableStateOf(false) }
+    // DeepSeek 服务状态（v2.1.0）：手动刷新转圈；收到最终状态帧（checking=false）或 12s 超时后复位
+    var deepSeekRefreshing by remember { mutableStateOf(false) }
+    val startDeepSeekRefresh: () -> Unit = {
+        if (!deepSeekRefreshing) {
+            deepSeekRefreshing = true
+            client.refreshDeepSeekStatus()
+        }
+    }
     // 编辑消息
     var editTarget by remember { mutableStateOf<ChatMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
@@ -603,6 +612,20 @@ internal fun ChatScreen(
         if (messages.isNotEmpty()) listState.scrollToItem(messages.size - 1)
     }
     LaunchedEffect(chatId, messages.size) { client.markRead() }
+    // 进入聊天页 / 重连后向主机要一次 DeepSeek 服务状态（主机有缓存，不等网络；失败只在徽标里显示状态未知）
+    LaunchedEffect(chatId, client.connected) {
+        if (client.connected) client.requestDeepSeekStatus()
+    }
+    // 手动刷新：主机检查开始时 checking=true，结束（成功/失败/304）都会广播 checking=false，此时收起转圈
+    LaunchedEffect(deepSeekStatus.checking, deepSeekStatus.validatedAt, deepSeekStatus.error) {
+        if (deepSeekRefreshing && !deepSeekStatus.checking) deepSeekRefreshing = false
+    }
+    LaunchedEffect(deepSeekRefreshing) {
+        if (deepSeekRefreshing) {
+            delay(12_000)
+            deepSeekRefreshing = false
+        }
+    }
 
     var pickForSticker by remember { mutableStateOf(false) }
   var stickerPending by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
@@ -676,6 +699,15 @@ internal fun ChatScreen(
                         fontSize = 16.sp,
                         color = WhaleColors.current.text,
                         modifier = Modifier.weight(1f),
+                        trailing = if (currentConversation?.kind == "ai") {
+                            {
+                                DeepSeekStatusBadge(
+                                    status = deepSeekStatus,
+                                    refreshing = deepSeekRefreshing,
+                                    onRefresh = startDeepSeekRefresh,
+                                )
+                            }
+                        } else null,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
@@ -747,6 +779,15 @@ internal fun ChatScreen(
                     })
                 }
             }
+        }
+
+        // DeepSeek 官方服务状态公告：仅 AI 会话、且官方明确非正常 / 有进行中事件时显示
+        if (currentConversation?.kind == "ai") {
+            DeepSeekStatusBanner(
+                status = deepSeekStatus,
+                refreshing = deepSeekRefreshing,
+                onRefresh = startDeepSeekRefresh,
+            )
         }
 
         if (infoOpen) {

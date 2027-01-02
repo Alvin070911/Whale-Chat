@@ -5,6 +5,7 @@ import type {
   CalendarScope,
   CalendarUpdateInput,
   ConversationInfo,
+  DeepSeekStatus,
   Health,
   HolidayInfo,
   HostEvent,
@@ -140,6 +141,10 @@ async function request<T>(route: string, init?: RequestInit): Promise<T> {
 export const api = {
   state: () => request<State>("/state"),
   health: () => request<Health>("/health"),
+  /** DeepSeek 官方服务状态：主机缓存；首次访问时才开始后台轮询，不等网络。 */
+  deepseekStatus: () => request<DeepSeekStatus>("/deepseek-status"),
+  /** 手动刷新 DeepSeek 官方服务状态（主机强制跳过 ETag；最长受主机请求超时约束）。 */
+  refreshDeepseekStatus: () => request<DeepSeekStatus>("/deepseek-status/refresh", { method: "POST" }),
   history: (chatId: string, limit = 400) =>
     request<{ messages: WhaleMessage[] }>("/history?chatId=" + encodeURIComponent(chatId) + "&limit=" + limit),
   editMessage: (id: string, text: string) =>
