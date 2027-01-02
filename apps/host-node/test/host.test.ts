@@ -2388,3 +2388,50 @@ describe("HostService WebSocket lifecycle", () => {
 });
 
 });
+
+describe("空间说说广播", () => {
+  let host: HostService;
+  let dir: string;
+  let base: string;
+
+  beforeAll(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), "whale-moments-ws-"));
+    process.env.WHALE_WS_PORT = "0";
+    process.env.WHALE_MEDIA_PORT = "0";
+    process.env.WHALE_API_PORT = "0";
+    host = new HostService(resolvePaths(dir));
+    host.init();
+    await host.start();
+    base = "http://127.0.0.1:" + host.apiPort;
+  });
+
+  afterAll(async () => {
+    await host.stop();
+    await host.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("插件 POST /moments 后，已配对手机收到 space/moments 完整快照（Android 空间页据此刷新）", async () => {
+    host.beginPairing();
+    const client = await TestClient.connect(host.wsPort);
+    await client.pair(host.pairingCode!, "说说刷新手机");
+    try {
+      const mark = client.received.length;
+      const response = await fetch(base + "/moments", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-whale-token": host.apiToken },
+        body: JSON.stringify({ author: "dsh", text: "大肥鱼自己发的说说" }),
+      });
+      expect(response.status).toBe(200);
+      const frame = await client.waitForNext("space", mark);
+      expect(frame.type).toBe("space");
+      if (frame.type !== "space") throw new Error("expected space frame");
+      expect(frame.op).toBe("moments");
+      const payload = frame.payload as { moments?: Array<{ author: string; text: string }> };
+      expect(Array.isArray(payload.moments)).toBe(true);
+      expect(payload.moments!.some((m) => m.author === "dsh" && m.text === "大肥鱼自己发的说说")).toBe(true);
+    } finally {
+      client.close();
+    }
+  }, 15000);
+});

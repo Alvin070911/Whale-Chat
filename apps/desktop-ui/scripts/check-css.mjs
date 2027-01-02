@@ -17,6 +17,8 @@ const REQUIRED = [
   '.pendant-float',
   '.bubble.deco',
   '.chat-bg-blob',
+  '.ds-badge',
+  '.ds-banner',
   ':root',
   '--duration-fly',
 ];

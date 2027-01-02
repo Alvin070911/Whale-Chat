@@ -11,6 +11,8 @@ import "./styles/deco.css";
 import "./styles/calendar.css";
 // 链接卡片（v1.3.0）：必须在气泡图片规则之后，覆盖 .bubble img
 import "./styles/link-cards.css";
+// DeepSeek 服务状态徽标 / 公告框（v2.1.0）：最后引入，避免被基础 pill / banner 规则盖掉
+import "./styles/status.css";
 import { installMotion } from "./motion";
 
 // 弹簧曲线变量要在任何动画之前就位，否则 transition 用 var() 会失效

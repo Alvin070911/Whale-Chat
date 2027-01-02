@@ -180,6 +180,15 @@ export interface Health {
   pluginName?: string;
   lanIp: string | null;
   dataDir: string;
+  /** host 记录的应用版本（完整备份的版本门禁与展示用）。 */
+  appVersion?: string;
+  /** 最近一次启动时应用的完整恢复；未发生为 null。 */
+  restore?: {
+    appliedAt: number;
+    previousDir: string;
+    backupCreatedAt?: number | null;
+    backupAppVersion?: string | null;
+  } | null;
   wsPort: number;
   mediaPort: number;
   apiPort: number;
@@ -197,6 +206,41 @@ export interface PairingState {
   expiresAt: number;
   host: string;
   port: number;
+}
+
+// ---------- DeepSeek 服务状态（status.deepseek.com，主机的 /deepseek-status 与 SSE） ----------
+
+export type DeepSeekStatusState = "operational" | "degraded" | "partial_outage" | "full_outage" | "maintenance" | "unknown";
+
+export interface DeepSeekStatusEvent {
+  id: string;
+  title: string;
+  phase: string;
+  impact: Exclude<DeepSeekStatusState, "unknown"> | null;
+  updatedAt: string;
+  startsAt: string;
+  url: string;
+  lastUpdate: { at: string; message: string } | null;
+  affectedComponents: string[];
+}
+
+export interface DeepSeekStatus {
+  state: DeepSeekStatusState;
+  /** 上次成功校验到的官方原始状态；缓存过期后仍保留供提示用 */
+  reportedState: Exclude<DeepSeekStatusState, "unknown"> | null;
+  checking: boolean;
+  stale: boolean;
+  checkedAt: number | null;
+  validatedAt: number | null;
+  nextCheckAt: number | null;
+  error: string | null;
+  page: { name: string; url: string } | null;
+  ongoingIncidents: DeepSeekStatusEvent[];
+  inProgressMaintenances: DeepSeekStatusEvent[];
+  scheduledMaintenances: DeepSeekStatusEvent[];
+  pollAfterSeconds: number;
+  maxStaleSeconds: number;
+  statusPageUrl: string;
 }
 
 export interface Prefs {

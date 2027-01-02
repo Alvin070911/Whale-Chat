@@ -9,8 +9,8 @@ import {
 
 const signer = "0123456789ABCDEF0123456789ABCDEF01234567";
 const manifest = {
-  version: "2.0.0",
-  url: "https://github.com/Alvin070911/Whale-Chat/releases/download/v2.0.0/WhaleChatSetup-2.0.0.exe",
+  version: "2.1.0",
+  url: "https://github.com/Alvin070911/Whale-Chat/releases/download/v2.1.0/WhaleChatSetup-2.1.0.exe",
   sha256: "a".repeat(64),
   signerThumbprint: signer,
   notes: "security update",
@@ -23,7 +23,7 @@ describe("Windows updater trust policy", () => {
     expect(isOfficialReleaseFeedUrl("https://attacker.example/latest.json")).toBe(false);
     expect(isOfficialReleaseFeedUrl("https://github.com.evil.example/Alvin070911/Whale-Chat/releases/latest/download/latest.json")).toBe(false);
     expect(isOfficialInstallerUrl(manifest.url, manifest.version)).toBe(true);
-    expect(isOfficialInstallerUrl("https://attacker.example/WhaleChatSetup-2.0.0.exe", manifest.version)).toBe(false);
+    expect(isOfficialInstallerUrl("https://attacker.example/WhaleChatSetup-2.1.0.exe", manifest.version)).toBe(false);
   });
 
   it("keeps signed builds pinned to their embedded Authenticode signer", () => {

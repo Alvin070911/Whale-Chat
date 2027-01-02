@@ -17,6 +17,7 @@ import {
 } from "../Icons";
 import { mediaUrlOf, type DecoCatalog, type DecoSelection } from "../deco/model";
 import { cropSquareJpeg } from "../deco/avatar";
+import BackupPanel from "./BackupPanel";
 
 
 /** 只填数字：失焦或回车才夹到阈值内，旁边把范围标出来。 */
@@ -182,6 +183,7 @@ export default function SettingsDialog({
   onPrefs,
   onToast,
   onStickersChanged,
+  pluginNeedsRestart = false,
   inline = false,
 }: {
   health: Health | null;
@@ -192,6 +194,8 @@ export default function SettingsDialog({
   onToast: (text: string) => void;
   /** 表情包加删后通知外面：输入框面板和消息渲染都跟着刷新 */
   onStickersChanged?: () => void;
+  /** 桌面端已把新版插件文件同步进 DSH profile，等待重启 DSH Desktop */
+  pluginNeedsRestart?: boolean;
   /** 作为整页使用时不套弹窗外壳 */
   inline?: boolean;
   initialTab?: Tab;
@@ -237,6 +241,10 @@ const [busy, setBusy] = useState(false);
     proactiveMaxPerDay: 2,
     proactiveMinGapMs: 3600000,
     proactiveIdleMs: 2700000,
+    momentsAutoMaxPerDay: 1,
+    momentsAutoMinGapMs: 14400000,
+    momentsAutoQuietStart: 23,
+    momentsAutoQuietEnd: 7,
     maxChars: 30,
   });
   const [avatars, setAvatars] = useState<Record<string, string>>({});
@@ -288,7 +296,16 @@ const [busy, setBusy] = useState(false);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logOpen, setLogOpen] = useState(false);
   const [updating, setUpdating] = useState(false);
-  const [dshPlugin, setDshPlugin] = useState<{ installed: boolean; enabled: boolean; error?: string } | null>(null);
+  const [dshPlugin, setDshPlugin] = useState<{
+    installed: boolean;
+    enabled: boolean;
+    error?: string;
+    updateAvailable?: boolean;
+    bundledVersion?: string;
+    installedVersion?: string | null;
+  } | null>(null);
+  /** 本页刚点过安装/更新：等 DSH Desktop 重启 */
+  const [pluginUpdated, setPluginUpdated] = useState(false);
   const [storage, setStorage] = useState<{ mediaCount: number; dirBytes: number; dbBytes: number; orphanCount: number; orphanBytes: number } | null>(null);
   const [holidayInfo, setHolidayInfo] = useState<HolidayInfo | null>(null);
   // 打开设置就会读一次状态：先按「读取中」展示，避免闪一下「读不到」
@@ -1013,6 +1030,50 @@ const [busy, setBusy] = useState(false);
                 onChange={(v) => setBehavior((current) => ({ ...current, maxChars: v }))}
               />
 
+              <div className="dress-title">自动发说说</div>
+              <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
+                大肥鱼每天会自己发空间说说（只在鲸聊客户端开着、DSH 插件在线时运行）。默认每天 1 条、间隔 4 小时、23:00–07:00 不发；0 = 关闭。
+              </div>
+              <NumberField
+                label="自动发说说 / 天"
+                value={behavior.momentsAutoMaxPerDay ?? 1}
+                min={0}
+                max={6}
+                step={1}
+                format={(v) => (v === 0 ? "关闭" : v + " 条")}
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoMaxPerDay: v }))}
+              />
+              <NumberField
+                label="两条自动说说间隔"
+                value={Math.round((behavior.momentsAutoMinGapMs ?? 14400000) / 60000)}
+                min={60}
+                max={1440}
+                step={30}
+                unit="分钟"
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoMinGapMs: v * 60000 }))}
+              />
+              <NumberField
+                label="安静时段开始"
+                value={behavior.momentsAutoQuietStart ?? 23}
+                min={0}
+                max={23}
+                step={1}
+                unit="点"
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoQuietStart: v }))}
+              />
+              <NumberField
+                label="安静时段结束"
+                value={behavior.momentsAutoQuietEnd ?? 7}
+                min={0}
+                max={23}
+                step={1}
+                unit="点"
+                onChange={(v) => setBehavior((current) => ({ ...current, momentsAutoQuietEnd: v }))}
+              />
+              <div className="hint" style={{ textAlign: "left", marginBottom: 8 }}>
+                安静时段里不会自动发；开始和结束相同 = 不设安静时段。主人明确说「发个说说」时不受这里限制。
+              </div>
+
               <div className="dress-title">人格</div>
               <div className="row between">
                 <div>
@@ -1055,35 +1116,45 @@ const [busy, setBusy] = useState(false);
                       ? "检查中…"
                       : dshPlugin.error
                         ? "检测不到：" + dshPlugin.error
-                        : health?.pluginOnline
-                          ? "已安装 · 在线"
-                          : dshPlugin.enabled
-                            ? "已安装（等 DSH 重启 / 插件未连上）"
-                          : dshPlugin.installed
-                            ? "已拷贝，未启用"
-                            : "未安装"}
+                        : dshPlugin.updateAvailable
+                          ? "插件需要更新" +
+                            (dshPlugin.installedVersion && dshPlugin.bundledVersion
+                              ? "（v" + dshPlugin.installedVersion + " → v" + dshPlugin.bundledVersion + "）"
+                              : "（当前安装包内置新版）")
+                          : dshPlugin?.installed && (pluginNeedsRestart || pluginUpdated)
+                            ? "已更新，重启 DSH Desktop 后生效"
+                            : health?.pluginOnline
+                              ? "已安装 · 在线"
+                              : dshPlugin.enabled
+                                ? "已安装（等 DSH 重启 / 插件未连上）"
+                              : dshPlugin.installed
+                                ? "已拷贝，未启用"
+                                : "未安装"}
                   </span>
                   <div className="row">
                     <button
                       className="btn"
                       onClick={async () => {
+                        const wasInstalled = Boolean(dshPlugin?.installed);
                         const result = await window.whale?.dshPlugin("install");
                         if (result?.ok) {
-                          onToast("插件已装好，重启 DSH Desktop 生效");
+                          setPluginUpdated(true);
+                          onToast(wasInstalled ? "插件已更新，重启 DSH Desktop 生效" : "插件已装好，重启 DSH Desktop 生效");
                           const next = await window.whale?.dshPlugin("status");
                           if (next?.status) setDshPlugin(next.status);
                         } else {
-                          onToast("安装失败：" + (result?.reason ?? ""));
+                          onToast((wasInstalled ? "更新失败：" : "安装失败：") + (result?.reason ?? ""));
                         }
                       }}
                     >
-                      安装
+                      {dshPlugin?.updateAvailable ? "更新" : "安装"}
                     </button>
                     <button
                       className="btn"
                       onClick={async () => {
                         const result = await window.whale?.dshPlugin("remove");
                         if (result?.ok) {
+                          setPluginUpdated(false);
                           onToast("插件已卸载");
                           const next = await window.whale?.dshPlugin("status");
                           if (next?.status) setDshPlugin(next.status);
@@ -1311,6 +1382,7 @@ const [busy, setBusy] = useState(false);
 
           {tab === "conn" && (
             <>
+              <BackupPanel onToast={onToast} />
               <div className="dress-title">数据</div>
               <div className="row" style={{ gap: 8, marginBottom: 14 }}>
                 <button
@@ -1440,7 +1512,7 @@ const [busy, setBusy] = useState(false);
                     最近备份：
                     {health?.db?.lastBackupAt
                       ? new Date(health.db.lastBackupAt).toLocaleString("zh-CN")
-                      : "还没有（启动时自动备份，保留 7 份）"}
+                      : "还没有（启动时自动生成数据库快照，仅数据库、保留 7 份；完整备份请用上方「一键备份」）"}
                   </div>
                 </div>
               </div>
@@ -1512,9 +1584,9 @@ const [busy, setBusy] = useState(false);
             <div className="dress-title">聊天记录</div>
             <div className="row between">
               <div>
-                <div style={{ fontSize: 13 }}>导出备份</div>
+                <div style={{ fontSize: 13 }}>导出聊天文本（非完整备份）</div>
                 <div className="hint" style={{ textAlign: "left", marginTop: 2 }}>
-                  JSON 适合换机迁移，HTML 适合直接打开看
+                  仅会话消息文本，不含图片/语音/文件、日记、日历、设置与人格卡；换电脑请用上方「一键备份」。HTML 适合直接打开看
                 </div>
               </div>
               <div className="row">

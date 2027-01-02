@@ -346,6 +346,10 @@ describe("常量与语言辅助", () => {
     for (const keyword of ["Markdown", "动作", "短句", "最多 2 条", "60 个字", "句尾不加「。」"]) {
       expect(text).toContain(keyword);
     }
+    // #8：不再禁止 Markdown，改为「日常闲聊不用、值得排版时才用」。
+    expect(PERSONA_HARD_FORMAT[0]).toContain("步骤");
+    expect(PERSONA_HARD_FORMAT[0]).toContain("才用 Markdown");
+    expect(PERSONA_HARD_FORMAT[0]).not.toContain("不显示 Markdown");
     expect(PERSONA_CARD_SECTIONS).toEqual(["硬格式", "身份", "关系", "性格", "说话方式", "情绪", "雷区", "示例"]);
   });
 });

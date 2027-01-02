@@ -88,7 +88,7 @@ object Wire {
         deviceName: String,
         publicKeyBase64: String,
         clientNonceBase64: String,
-        appVersion: String = "2.0.0",
+        appVersion: String = "2.1.0",
     ): String =
         frame(
             "pair.request",
@@ -194,6 +194,15 @@ object Wire {
             buildJsonObject {
                 put("generation", JsonPrimitive(generation))
                 put("cursor", JsonPrimitive(cursor))
+            },
+        ).toString()
+
+    /** DeepSeek 服务状态：op=get 取当前值 / op=refresh 手动刷新；主机回 type=deepseek-status + status。 */
+    fun deepSeekStatus(op: String): String =
+        frame(
+            "deepseek-status",
+            buildJsonObject {
+                put("op", JsonPrimitive(op))
             },
         ).toString()
 

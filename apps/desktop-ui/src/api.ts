@@ -5,6 +5,7 @@ import type {
   CalendarScope,
   CalendarUpdateInput,
   ConversationInfo,
+  DeepSeekStatus,
   Health,
   HolidayInfo,
   HostEvent,
@@ -30,7 +31,11 @@ declare global {
       info(): Promise<{ apiBase: string; version: string; platform: string; dataDir: string; dev: boolean }>;
       openFiles(): Promise<{ name: string; path: string; size: number; data: Uint8Array }[]>;
       readFile(filePath: string): Promise<Uint8Array>;
-      saveFile(payload: { name: string; data: Uint8Array }): Promise<boolean>;
+      readMedia(mediaId: string): Promise<Uint8Array>;
+      saveFile(payload: { name: string; data: Uint8Array; filters?: { name: string; extensions: string[] }[] }): Promise<boolean>;
+      backupSave(payload: { file: string; name: string }): Promise<{ ok: boolean; path?: string; bytes?: number; canceled?: boolean; reason?: string }>;
+      backupPick(): Promise<{ ok: boolean; file?: string; originalName?: string; bytes?: number; canceled?: boolean; reason?: string }>;
+      backupRestart(): Promise<{ ok: boolean; reason?: string }>;
       openFirewall(): Promise<{ ok: boolean; elevated?: boolean; reason?: string }>;
       openExternal(url: string): Promise<void>;
       ffmpegStatus(): Promise<{ installed: boolean; path: string }>;
@@ -42,7 +47,16 @@ declare global {
       onVideoProgress(handler: (payload: { jobId?: string; timeMs?: number }) => void): () => void;
       dshPlugin(action: "status" | "install" | "remove"): Promise<{
         ok: boolean;
-        status?: { installed: boolean; enabled: boolean; path: string; profile: string };
+        status?: {
+          installed: boolean;
+          enabled: boolean;
+          path: string;
+          profile: string;
+          /** 已安装副本是否落后于当前安装包内置插件（按文件指纹判断） */
+          updateAvailable?: boolean;
+          bundledVersion?: string;
+          installedVersion?: string | null;
+        };
         output?: string;
         reason?: string;
       }>;
@@ -137,9 +151,89 @@ async function request<T>(route: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+export type BackupIncludes = {
+  database: boolean;
+  media: boolean;
+  settings: boolean;
+  deviceIdentity: boolean;
+  apiKeys: boolean;
+  calendarCache: boolean;
+};
+
+export type BackupCounts = {
+  conversations: number;
+  messages: number;
+  media: number;
+  diaries: number;
+  calendar: number;
+  peers: number;
+  moments: number;
+  photos: number;
+  stickers: number;
+  decoCustom: number;
+};
+
+export type BackupSummary = {
+  backupFileName: string;
+  createdAt: number;
+  appVersion: string;
+  platform: string;
+  encrypted: boolean;
+  includes: BackupIncludes;
+  entries: number;
+  totalBytes: number;
+  counts: Partial<BackupCounts>;
+  warnings: string[];
+};
+
+export type BackupCreateResult = {
+  ok: true;
+  file: string;
+  suggestedName: string;
+  bytes: number;
+  sha256: string;
+  encrypted: boolean;
+  createdAt: number;
+  appVersion: string;
+  includes: BackupIncludes;
+  counts: Partial<BackupCounts>;
+  warnings: string[];
+};
+
+export type BackupInspectResult = {
+  ok: true;
+  formatVersion: number;
+  appVersion: string;
+  createdAt: number;
+  platform: string;
+  encrypted: boolean;
+  entries: number;
+  totalBytes: number;
+  includes: BackupIncludes;
+  compatible: boolean;
+  reason?: string;
+};
+
+export type BackupPrepareResult = { ok: true; stagingId: string; summary: BackupSummary };
+
+export type BackupStatus = {
+  ok: true;
+  busy: "create" | "prepare" | null;
+  pending: boolean;
+  staged: { id: string; summary: BackupSummary } | null;
+  lastRestore: { appliedAt: number; previousDir: string; backupCreatedAt?: number; backupAppVersion?: string } | null;
+  lastError: { at: number; message: string } | null;
+  previous: string[];
+  appVersion: string;
+};
+
 export const api = {
   state: () => request<State>("/state"),
   health: () => request<Health>("/health"),
+  /** DeepSeek 官方服务状态：主机缓存；首次访问时才开始后台轮询，不等网络。 */
+  deepseekStatus: () => request<DeepSeekStatus>("/deepseek-status"),
+  /** 手动刷新 DeepSeek 官方服务状态（主机强制跳过 ETag；最长受主机请求超时约束）。 */
+  refreshDeepseekStatus: () => request<DeepSeekStatus>("/deepseek-status/refresh", { method: "POST" }),
   history: (chatId: string, limit = 400) =>
     request<{ messages: WhaleMessage[] }>("/history?chatId=" + encodeURIComponent(chatId) + "&limit=" + limit),
   editMessage: (id: string, text: string) =>
@@ -415,6 +509,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ owner, mediaId }),
     }),
+  // ---- 完整备份 / 恢复（单文件 .whalebackup；文件选择/保存由 Electron IPC 中转） ----
+  backupStatus: () => request<BackupStatus>("/backup/status"),
+  backupCreate: (options: { password?: string; includeDeviceIdentity?: boolean; includeApiKeys?: boolean }) =>
+    request<BackupCreateResult>("/backup/create", { method: "POST", body: JSON.stringify(options) }),
+  backupInspect: (file: string) =>
+    request<BackupInspectResult>("/backup/inspect", { method: "POST", body: JSON.stringify({ file }) }),
+  backupPrepare: (file: string, password?: string) =>
+    request<BackupPrepareResult>("/backup/prepare", {
+      method: "POST",
+      body: JSON.stringify({ file, ...(password ? { password } : {}) }),
+    }),
+  backupConfirm: (stagingId: string) =>
+    request<{ ok: true; restartRequired: true }>("/backup/confirm", {
+      method: "POST",
+      body: JSON.stringify({ stagingId }),
+    }),
+  backupCancel: (stagingId?: string) =>
+    request<{ ok: true }>("/backup/cancel", {
+      method: "POST",
+      body: JSON.stringify(stagingId ? { stagingId } : {}),
+    }),
+  backupDiscard: (file: string) =>
+    request<{ ok: true }>("/backup/discard", { method: "POST", body: JSON.stringify({ file }) }),
 };
 
 export type DiaryMedia = {
@@ -437,6 +554,120 @@ export type DiaryEntry = {
 
 export function mediaUrl(mediaId: string): string {
   return apiBase + "/media/" + mediaId;
+}
+
+/** 把 Electron IPC 的报错前缀去掉，留下可读原因（媒体不存在/过大等）。 */
+function cleanBridgeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "");
+}
+
+/**
+ * 导出用：读取本机媒体字节。
+ * Electron 里走安全 IPC（主进程只读 64 位 hex id 对应的媒体库文件）；
+ * 浏览器调试环境退回带令牌的 fetch（/media 故意不开放 CORS，生产不走这条）。
+ */
+export async function readMediaBytes(mediaId: string): Promise<Uint8Array> {
+  const bridge = typeof window !== "undefined" ? window.whale : undefined;
+  if (bridge?.readMedia) {
+    try {
+      const data = await bridge.readMedia(mediaId);
+      if (data instanceof Uint8Array) return data;
+      return new Uint8Array(data as ArrayBuffer);
+    } catch (error) {
+      throw new Error(cleanBridgeError(error));
+    }
+  }
+  const response = await fetchWithToken(mediaUrl(mediaId));
+  if (!response.ok) throw new Error("读取媒体失败（HTTP " + response.status + "）");
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export interface HostExportConversation {
+  id?: string;
+  title?: string;
+  kind?: string;
+  messages?: unknown[];
+}
+
+/** 主机 /export 的消息字段兼容旧版（只有 payload/text）与新版（messageToJson 全字段）。 */
+function exportMessageToMessage(raw: unknown, chatId: string, index: number): WhaleMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const rawPayload = item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
+    ? (item.payload as Record<string, unknown>)
+    : {};
+  const id = typeof item.id === "string" ? item.id : "";
+  const ts = Number(item.ts);
+  if (!id || !Number.isFinite(ts)) return null;
+  const payload: Record<string, unknown> = { ...rawPayload };
+  const kind = typeof item.type === "string" && item.type
+    ? item.type
+    : typeof payload.type === "string"
+      ? payload.type
+      : "text";
+  if (typeof payload.type !== "string") payload.type = kind;
+  if (typeof payload.text !== "string" && typeof item.text === "string") payload.text = item.text;
+  const status = item.status === "sending" || item.status === "sent" || item.status === "delivered" || item.status === "read" || item.status === "failed"
+    ? item.status
+    : "sent";
+  return {
+    id,
+    chatId: typeof item.chatId === "string" && item.chatId ? item.chatId : chatId,
+    sender: typeof item.sender === "string" && item.sender ? item.sender : "pc",
+    ts,
+    seq: typeof item.seq === "number" && Number.isFinite(item.seq) ? item.seq : index + 1,
+    ...(typeof item.replyTo === "string" && item.replyTo ? { replyTo: item.replyTo } : {}),
+    status,
+    ...(typeof item.senderId === "string" && item.senderId ? { senderId: item.senderId } : {}),
+    ...(typeof item.editedAt === "number" && Number.isFinite(item.editedAt) ? { editedAt: item.editedAt } : {}),
+    type: kind as WhaleMessage["type"],
+    payload: payload as unknown as WhaleMessage["payload"],
+  };
+}
+
+/**
+ * 导出完整聊天历史：走 Host /export 全量接口（最多 100000 条），按当前会话过滤；
+ * 不再只用界面内存里加载的 500 条。失败时抛出可读错误，由导出弹窗展示。
+ */
+export async function exportChatHistory(chatId: string): Promise<WhaleMessage[]> {
+  const id = String(chatId ?? "").trim();
+  if (!id) throw new Error("缺少会话 ID，无法读取完整聊天记录");
+  await ensureToken();
+  let response: Response;
+  try {
+    response = await fetchWithToken(apiBase + "/export?format=json&chatId=" + encodeURIComponent(id));
+  } catch (error) {
+    throw new Error("读取完整聊天记录失败：" + cleanBridgeError(error));
+  }
+  if (!response.ok) {
+    let detail = "";
+    try {
+      detail = (await response.json()).error ?? "";
+    } catch {
+      detail = await response.text().catch(() => "");
+    }
+    throw new Error(detail || "读取完整聊天记录失败（HTTP " + response.status + "）");
+  }
+  let data: { conversations?: HostExportConversation[]; messages?: unknown[] };
+  try {
+    data = (await response.json()) as { conversations?: HostExportConversation[]; messages?: unknown[] };
+  } catch {
+    throw new Error("读取完整聊天记录失败：主机返回的 JSON 无法解析");
+  }
+  let raw: unknown[] = [];
+  if (Array.isArray(data.conversations)) {
+    const target = data.conversations.find((item) => item && typeof item === "object" && item.id === id);
+    raw = Array.isArray(target?.messages) ? target.messages : [];
+  } else if (Array.isArray(data.messages)) {
+    raw = data.messages;
+  }
+  const messages: WhaleMessage[] = [];
+  raw.forEach((item, index) => {
+    const message = exportMessageToMessage(item, id, index);
+    if (message) messages.push(message);
+  });
+  return messages;
 }
 
 export function subscribe(handler: (event: HostEvent) => void): () => void {

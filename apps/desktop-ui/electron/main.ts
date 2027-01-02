@@ -1,12 +1,13 @@
 import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, shell } from "electron";
 import { spawn, ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync , rmSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
 import { homedir } from "node:os";
 import { resolveHostDataDir } from "./host-data-dir.js";
+import { readMediaFile } from "./media-read.js";
 import { fileURLToPath } from "node:url";
 import {
   isOfficialReleaseFeedUrl,
@@ -45,6 +46,8 @@ let tray: Tray | null = null;
 let hostProcess: ChildProcess | null = null;
 let quitting = false;
 let hostReady = false;
+/** 主动重启 host（恢复备份完成后）期间不要触发自动重启或误清句柄。 */
+let hostRestarting = false;
 
 function appRoot(): string {
   return path.join(__dirname, "..");
@@ -76,13 +79,20 @@ function startHost(): void {
   const logFile = path.join(logDir, "electron-host.log");
   // NODE_USE_SYSTEM_CA：让主机的 Node fetch 也用系统证书库（Windows 代理/杀软根证书环境才能连外网，
   // 例如日历节假日自动更新）；旧版 Node 不认这个变量时会被忽略，不影响启动。
-  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1", NODE_USE_SYSTEM_CA: "1" };
+  // WHALECHAT_VERSION：完整备份包记录的应用版本，用于恢复时拒绝“来自更新版本”的备份。
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: "1",
+    NODE_USE_SYSTEM_CA: "1",
+    WHALECHAT_VERSION: app.getVersion(),
+  };
   try {
-    hostProcess = spawn(process.execPath, [entry], {
+    const child = spawn(process.execPath, [entry], {
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
+    hostProcess = child;
     const record = (chunk: Buffer): void => {
       try {
         writeFileSync(logFile, chunk.toString(), { flag: "a" });
@@ -90,13 +100,20 @@ function startHost(): void {
         // 日志写不进去不影响运行
       }
     };
-    hostProcess.stdout?.on("data", record);
-    hostProcess.stderr?.on("data", record);
-    hostProcess.on("exit", (code) => {
+    child.stdout?.on("data", record);
+    child.stderr?.on("data", record);
+    child.on("exit", (code) => {
+      // 只处理当前子进程的退出；主动重启时由 restartHost 负责启动新进程，
+      // 不能让旧进程的延迟回调清掉新句柄或重复拉起 host。
+      if (hostProcess !== child) return;
       hostProcess = null;
       hostReady = false;
       win?.webContents.send("host:state", { running: false, code });
-      if (!quitting) setTimeout(() => startHost(), 1500);
+      if (!quitting && !hostRestarting) {
+        setTimeout(() => {
+          if (!quitting && !hostRestarting) startHost();
+        }, 1500);
+      }
     });
   } catch (error) {
     writeFileSync(logFile, "主机启动失败: " + String(error) + "\n", { flag: "a" });
@@ -104,12 +121,51 @@ function startHost(): void {
 }
 
 function stopHost(): void {
+  const child = hostProcess;
+  if (hostProcess) hostProcess = null;
   try {
-    hostProcess?.kill();
+    child?.kill();
   } catch {
     // 已退出
   }
-  hostProcess = null;
+}
+
+/** 主动重启 host（恢复备份确认后调用）：等旧进程真正退出再启动，避免 Windows 文件锁与重复进程。 */
+async function restartHost(): Promise<boolean> {
+  if (hostRestarting) return false;
+  hostRestarting = true;
+  try {
+    const child = hostProcess;
+    if (child && child.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch { /* 已退出 */ }
+          finish();
+        }, 8000);
+        timer.unref?.();
+        child.once("exit", finish);
+        try { child.kill(); } catch { finish(); }
+      });
+    }
+    if (hostProcess === child) hostProcess = null;
+    hostReady = false;
+    hostRestarting = false;
+    startHost();
+    const ok = await waitForHost(30000);
+    win?.webContents.send("host:state", { running: ok });
+    return ok;
+  } catch {
+    return false;
+  } finally {
+    hostRestarting = false;
+  }
 }
 
 function healthCheck(): Promise<boolean> {
@@ -334,6 +390,18 @@ function quitApp(): void {
   app.quit();
 }
 
+/** Host 数据目录下的 tmp；完整备份/恢复的临时文件只在这里流转（Linux 上 Electron userData 与 host 数据目录不同）。 */
+function hostTmpDirectory(): string {
+  return path.join(hostDataDirectory, "tmp");
+}
+
+function sanitizeBackupFileName(raw: unknown): string {
+  const base = typeof raw === "string" ? path.basename(raw) : "";
+  const cleaned = base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "").trim().slice(0, 80);
+  if (!cleaned) return "鲸聊备份-" + new Date().toISOString().slice(0, 10) + ".whalebackup";
+  return /\.whalebackup$/i.test(cleaned) ? cleaned : cleaned + ".whalebackup";
+}
+
 function registerIpc(): void {
   ipcMain.handle("api:token", () => readHostApiToken());
 
@@ -366,11 +434,30 @@ function registerIpc(): void {
 
   ipcMain.handle("file:read", (_event, filePath: string) => readFileSync(filePath));
 
-  ipcMain.handle("file:save", async (_event, payload: { name: string; data: Uint8Array }) => {
+  // 聊天记录导出：读取本机媒体库里的原图/表情包字节，避免渲染进程对无 CORS 的 /media 发起跨源 fetch。
+  ipcMain.handle("media:read", (_event, mediaId: unknown) =>
+    readMediaFile(path.join(hostDataDirectory, "media"), mediaId),
+  );
+
+  ipcMain.handle("file:save", async (_event, payload: { name: string; data: Uint8Array; filters?: { name: string; extensions: string[] }[] }) => {
     if (!win) return false;
+    const filters = Array.isArray(payload.filters)
+      ? payload.filters
+          .filter((item) => item && typeof item.name === "string" && Array.isArray(item.extensions))
+          .map((item) => ({
+            name: item.name,
+            extensions: item.extensions
+              .filter((ext): ext is string => typeof ext === "string")
+              .map((ext) => ext.replace(/^\./, ""))
+              .filter(Boolean),
+          }))
+          .filter((item) => item.extensions.length > 0)
+          .slice(0, 6)
+      : [];
     const result = await dialog.showSaveDialog(win, {
       title: "保存文件",
       defaultPath: path.join(app.getPath("downloads"), payload.name),
+      ...(filters.length ? { filters } : {}),
     });
     if (result.canceled || !result.filePath) return false;
     writeFileSync(result.filePath, Buffer.from(payload.data));
@@ -716,6 +803,71 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
     } catch (error) {
       return { ok: false, reason: String(error) };
     }
+  });
+
+  // ---- 完整备份 / 恢复：只在本机 UI 与 host 的 tmp 之间中转文件，路径不接受渲染进程任意指定。 ----
+  ipcMain.handle("backup:save", async (_event, payload: unknown) => {
+    if (!win) return { ok: false, reason: "窗口不可用" };
+    const data = (payload && typeof payload === "object" ? payload : {}) as { file?: unknown; name?: unknown };
+    if (typeof data.file !== "string" || !/^(?:backup|restore)-[a-z0-9-]+\.whalebackup$/.test(data.file)) {
+      return { ok: false, reason: "备份文件无效" };
+    }
+    const source = path.join(hostTmpDirectory(), data.file);
+    try {
+      const info = statSync(source);
+      if (!info.isFile() || info.size <= 0) return { ok: false, reason: "备份文件尚未生成完成" };
+    } catch {
+      return { ok: false, reason: "找不到刚生成的备份文件，请重试" };
+    }
+    const result = await dialog.showSaveDialog(win, {
+      title: "保存完整备份",
+      defaultPath: path.join(app.getPath("documents"), sanitizeBackupFileName(data.name)),
+      filters: [{ name: "鲸聊完整备份", extensions: ["whalebackup"] }],
+    });
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    let target = result.filePath;
+    if (!/\.whalebackup$/i.test(target)) target += ".whalebackup";
+    try {
+      copyFileSync(source, target);
+      return { ok: true, path: target, bytes: statSync(target).size };
+    } catch (error) {
+      return { ok: false, reason: "保存备份失败：" + (error instanceof Error ? error.message : String(error)) };
+    }
+  });
+
+  ipcMain.handle("backup:pick", async () => {
+    if (!win) return { ok: false, reason: "窗口不可用" };
+    const result = await dialog.showOpenDialog(win, {
+      title: "选择鲸聊备份文件",
+      properties: ["openFile"],
+      filters: [{ name: "鲸聊完整备份", extensions: ["whalebackup"] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    try {
+      const info = statSync(source);
+      if (!info.isFile()) return { ok: false, reason: "请选择备份文件" };
+      if (info.size <= 0) return { ok: false, reason: "备份文件是空的" };
+      if (info.size > 100 * 1024 * 1024 * 1024) return { ok: false, reason: "备份文件过大" };
+      const tempDir = hostTmpDirectory();
+      mkdirSync(tempDir, { recursive: true });
+      // 清掉上一次未使用的恢复输入副本，避免临时目录堆积。
+      try {
+        for (const name of readdirSync(tempDir)) {
+          if (/^restore-[a-z0-9-]+\.whalebackup$/.test(name)) rmSync(path.join(tempDir, name), { force: true });
+        }
+      } catch { /* best effort */ }
+      const file = "restore-" + randomBytes(8).toString("hex") + ".whalebackup";
+      copyFileSync(source, path.join(tempDir, file));
+      return { ok: true, file, originalName: path.basename(source), bytes: info.size };
+    } catch (error) {
+      return { ok: false, reason: "读取备份文件失败：" + (error instanceof Error ? error.message : String(error)) };
+    }
+  });
+
+  ipcMain.handle("backup:restart", async () => {
+    const ok = await restartHost();
+    return ok ? { ok: true } : { ok: false, reason: "主机重启后未就绪，请手动重启鲸聊完成恢复" };
   });
 
   ipcMain.handle("shell:showItem", (_event, target: string) => shell.showItemInFolder(target));

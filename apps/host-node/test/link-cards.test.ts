@@ -176,6 +176,39 @@ describe("主机集成：直链文件 / 图片 / 视频", () => {
   });
 });
 
+describe("主机集成：Markdown 消息不拆链接卡片", () => {
+  it("表格里的 URL 整条保留：不抓取、不生成 segments、不拆消息", async () => {
+    const table = "| 名称 | 链接 |\n| --- | --- |\n| 示例 | https://example.com/a |";
+    const sent = await host.sendText(table, { chatId: "ai:default" });
+    expect(sent.payload).toEqual({ type: "text", text: table });
+    expect(calls.count).toBe(0);
+    expect(serverMessages()).toHaveLength(1);
+  });
+
+  it("代码块/直链资源 URL 整条保留，不转成原生文件消息", async () => {
+    const text = "先别点，代码在这：\n```\nhttps://example.com/doc.pdf\n```";
+    const sent = await host.sendText(text, { chatId: "ai:default" });
+    expect(sent.payload).toEqual({ type: "text", text });
+    expect(serverMessages().filter((m) => m.payload.type === "file")).toHaveLength(0);
+    expect(calls.count).toBe(0);
+  });
+
+  it("单条普通短横线 + 裸 URL 仍按纯文本处理，该出卡片照出", async () => {
+    const sent = await host.sendText("- 普通短横线 https://example.com/a", { chatId: "ai:default" });
+    expect((sent.payload as any).segments?.length).toBeGreaterThan(0);
+    expect(calls.count).toBeGreaterThan(0);
+  });
+
+  it("AI Markdown 回复（replyAsDsh）整条保留，不拆卡片/资源", async () => {
+    const md = "## 参考\n\n- [示例](https://example.com/a)\n- [PDF](https://example.com/doc.pdf)";
+    const sent = await host.replyAsDsh("ai:default", md);
+    expect(sent.sender).toBe("dsh");
+    expect(sent.payload).toEqual({ type: "text", text: md });
+    expect(calls.count).toBe(0);
+    expect(serverMessages()).toHaveLength(1);
+  });
+});
+
 describe("主机集成：编辑与旧消息", () => {
   it("编辑带卡片的文字消息后卡片分段被清掉，避免显示过期卡片", async () => {
     const sent = await host.sendText("看这个 https://example.com/a 笑死", { chatId: "ai:default" });

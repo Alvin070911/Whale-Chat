@@ -227,6 +227,13 @@ export interface TranslationFrame extends FrameBase {
   error?: string;
   createdAt?: number;
 }
+/** DeepSeek 服务状态：主机 → 客户端下发 status 快照；客户端 → 主机用 op 取当前值 / 手动刷新。 */
+export type DeepSeekStatusOp = "get" | "refresh";
+export interface DeepSeekStatusFrame extends FrameBase {
+  type: "deepseek-status";
+  op?: DeepSeekStatusOp;
+  status?: Json;
+}
 export interface PingFrame extends FrameBase { type: "ping" }
 export interface PongFrame extends FrameBase { type: "pong" }
 export interface ErrorFrame extends FrameBase { type: "error"; code: string; message: string }
@@ -235,7 +242,7 @@ export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
   | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | SyncCompleteFrame | SyncCompleteAckFrame | ConversationsFrame
   | DeleteFrame | DeletionsFrame | DeletionsAckFrame | DeletionSnapshotFrame | DeletionSnapshotAckFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
-  | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame;
+  | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame | DeepSeekStatusFrame;
 
 export function frameToJson(frame: WireFrame): Json {
   return {
@@ -312,6 +319,11 @@ function bodyToJson(frame: WireFrame): Json {
         ...(frame.sourceLang !== undefined ? { sourceLang: frame.sourceLang } : {}),
         ...(frame.error !== undefined ? { error: frame.error } : {}),
         ...(frame.createdAt !== undefined ? { createdAt: frame.createdAt } : {}),
+      };
+    case "deepseek-status":
+      return {
+        ...(frame.op !== undefined ? { op: frame.op } : {}),
+        ...(frame.status !== undefined ? { status: frame.status } : {}),
       };
     case "call":
       return {
@@ -487,6 +499,24 @@ export function frameFromJson(json: Json): WireFrame {
         media: optString(body, "media") ?? "audio",
         sdp: optString(body, "sdp"),
         candidate: optString(body, "candidate"),
+      };
+    }
+    case "deepseek-status": {
+      const op = optString(body, "op");
+      if (op !== undefined && op !== "get" && op !== "refresh") {
+        throw new ProtocolError(`未知 DeepSeek 状态操作: ${op}`, "op");
+      }
+      const rawStatus = body["status"];
+      if (rawStatus !== undefined && (typeof rawStatus !== "object" || rawStatus === null || Array.isArray(rawStatus))) {
+        throw new ProtocolError("deepseek-status 的 status 应为对象", "status");
+      }
+      if (op === undefined && rawStatus === undefined) {
+        throw new ProtocolError("deepseek-status 需要 op 或 status", "op");
+      }
+      return {
+        ...base, type,
+        ...(op !== undefined ? { op: op as DeepSeekStatusOp } : {}),
+        ...(rawStatus !== undefined ? { status: rawStatus as Json } : {}),
       };
     }
     case "delete":

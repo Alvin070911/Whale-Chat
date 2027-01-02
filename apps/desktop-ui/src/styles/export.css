@@ -1,0 +1,154 @@
+/* 导出聊天记录弹窗：沿用现有对话框、按钮和主题变量，不引入新的视觉体系。 */
+.dialog.export-dialog {
+  width: min(540px, 100%);
+}
+.export-summary {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-dim);
+}
+.export-summary strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.export-formats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.export-format {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.export-format:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+.export-format.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent) inset;
+}
+.export-format:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.export-format:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 2px;
+}
+.export-format-mark {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  border: 1.5px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  color: #fff;
+  margin-top: 1px;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.export-format.on .export-format-mark {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.export-format-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.export-format-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.export-format-label {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+.export-format-badge {
+  font-size: 10px;
+  line-height: 1.7;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.export-format-desc {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.export-note {
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.export-error {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
+  border-radius: 10px;
+  padding: 9px 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+.export-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.export-warning {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 150px;
+  overflow: auto;
+}
+.export-progress::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: export-pulse 1s ease-in-out infinite;
+}
+@keyframes export-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+.export-dialog .btn.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .export-progress::before { animation: none; }
+  .export-format { transition: none; }
+}

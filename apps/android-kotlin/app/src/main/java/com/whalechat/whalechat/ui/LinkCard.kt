@@ -783,7 +783,7 @@ private fun imageRequest(context: Context, client: WhaleClient, mediaId: String)
         .build()
 
 /** 整卡点击：系统默认浏览器打开；打不开给提示，不崩溃。 */
-private fun openLink(context: Context, url: String) {
+internal fun openLink(context: Context, url: String) {
     val target = url.trim()
     if (!target.startsWith("http://", ignoreCase = true) && !target.startsWith("https://", ignoreCase = true)) return
     try {

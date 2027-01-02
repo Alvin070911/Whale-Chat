@@ -33,6 +33,7 @@ import {
 
 import { HostPaths, log } from "./paths.js";
 import { MessageStore, MediaRecord, Peer, TranslationRow } from "./store.js";
+import { BackupService, applyPendingRestore, currentAppVersion, type BackupLastRestore } from "./backup-service.js";
 import {
   CALENDAR_TICK_MS,
   CalendarError,
@@ -48,6 +49,7 @@ import { handleDeco } from "./deco-service.js";
 import { checkHello, checkPairRequest, createPairingSession, pairingUriOf, randomToken } from "./pairing-service.js";
 import { applyAck, type ReceiptDeps } from "./receipts-service.js";
 import { LinkPreviewer } from "./link-preview.js";
+import { looksLikeMarkdown } from "./markdown.js";
 import {
   TRANSLATION_MAX_CHARS,
   autoTranslationEnabled,
@@ -74,6 +76,7 @@ import {
   type HolidayCalendar,
   type HolidayInfo,
 } from "./calendar-days.js";
+import { DeepSeekStatusService, type DeepSeekStatusView } from "./deepseek-status.js";
 import {
   DecoCatalog,
   DecoSelection,
@@ -242,6 +245,14 @@ export interface HostServiceOptions {
   holidayNow?: () => number;
   holidayAutoRefresh?: boolean;
   holidayUpdateIntervalMs?: number;
+  /** 测试用：DeepSeek 官方服务状态（status.deepseek.com）fetch / 时钟 / 抖动注入。 */
+  deepseekStatusFetch?: typeof fetch;
+  deepseekStatusNow?: () => number;
+  deepseekStatusRandom?: () => number;
+  deepseekStatusTimeoutMs?: number;
+  deepseekStatusPollMinMs?: number;
+  deepseekStatusPollMaxMs?: number;
+  deepseekStatusBaseUrl?: string;
   /** Test/config override for the shared media storage quota. */
   mediaMaxBytes?: number;
 }
@@ -295,6 +306,10 @@ export class HostService extends EventEmitter {
 
   readonly paths: HostPaths;
   readonly store: MessageStore;
+  /** 完整备份/恢复（单文件 .whalebackup）：见 backup-service.ts。 */
+  readonly backup: BackupService;
+  /** 本次启动是否应用了待处理恢复（供 /health 与设置页展示）。 */
+  private lastRestore: BackupLastRestore | null = null;
   private readonly linkPreviewer: LinkPreviewer;
   private readonly translationTimeoutMs: number;
   private readonly deepseekFetch?: typeof fetch;
@@ -335,6 +350,8 @@ export class HostService extends EventEmitter {
   readonly calendar: CalendarService;
   /** 节假日/节气数据：内置 + 自动更新（holiday-cn）；供日历展示与早报祝福。 */
   readonly holiday: HolidayCalendar;
+  /** DeepSeek 官方服务状态（status.deepseek.com）：懒启动 + 后台轮询，不阻塞聊天。 */
+  private readonly deepseekStatusService: DeepSeekStatusService;
   private calendarTimer: NodeJS.Timeout | null = null;
   private calendarLoopPromise: Promise<void> | null = null;
 
@@ -379,8 +396,12 @@ export class HostService extends EventEmitter {
   constructor(paths: HostPaths, options: HostServiceOptions = {}) {
     super();
     this.paths = paths;
+    // 启动最早阶段应用待处理的完整恢复：必须在打开数据库/媒体/身份之前完成。
+    // 任何失败都会回滚并保留现有数据；这里返回 null 表示按原数据启动。
+    this.lastRestore = applyPendingRestore(paths);
     this.store = MessageStore.open(paths.dbPath);
     try {
+    this.backup = new BackupService({ paths, store: this.store, appVersion: currentAppVersion() });
     this.mediaStorage = new MediaStorage({ store: this.store, mediaDir: this.paths.mediaDir, mediaMaxBytes: options.mediaMaxBytes });
     this.loadApiToken();
     this.identity = loadIdentity(paths);
@@ -407,6 +428,17 @@ export class HostService extends EventEmitter {
       ...(options.holidayUpdateIntervalMs !== undefined ? { updateIntervalMs: options.holidayUpdateIntervalMs } : {}),
       dataDir: this.paths.root,
       log: (message) => log(this.paths, "日历数据：" + message),
+    });
+    this.deepseekStatusService = new DeepSeekStatusService({
+      ...(options.deepseekStatusBaseUrl ? { baseUrl: options.deepseekStatusBaseUrl } : {}),
+      ...(options.deepseekStatusFetch ? { fetchImpl: options.deepseekStatusFetch } : {}),
+      ...(options.deepseekStatusNow ? { now: options.deepseekStatusNow } : {}),
+      ...(options.deepseekStatusRandom ? { random: options.deepseekStatusRandom } : {}),
+      ...(options.deepseekStatusTimeoutMs !== undefined ? { timeoutMs: options.deepseekStatusTimeoutMs } : {}),
+      ...(options.deepseekStatusPollMinMs !== undefined ? { pollMinMs: options.deepseekStatusPollMinMs } : {}),
+      ...(options.deepseekStatusPollMaxMs !== undefined ? { pollMaxMs: options.deepseekStatusPollMaxMs } : {}),
+      onChange: (status) => this.broadcastDeepseekStatus(status),
+      log: (message) => log(this.paths, "DeepSeek 状态：" + message),
     });
     this.runStartupChecks();
     this.calendar = new CalendarService({
@@ -619,6 +651,24 @@ export class HostService extends EventEmitter {
     return ok;
   }
 
+  /**
+   * 说说 / 点赞 / 评论有变化：通知桌面 UI（SSE "moments"，界面自己重新拉）和已配对手机（WS space/moments 带完整快照）。
+   * DSH 插件自动发说说走 POST /moments，也会经过这里，所以桌面空间页和 Android 空间页开着时能直接刷新。
+   */
+  notifyMomentsChanged(): void {
+    this.publish("moments");
+    this.send({
+      type: "space",
+      op: "moments",
+      payload: {
+        moments: this.store.listMoments(60),
+        photos: this.store.listPhotos(""),
+        notes: this.store.listGuestbook(100),
+        visits: this.store.listVisits(8),
+      } as unknown as Json,
+    });
+  }
+
   // ---------------- 日历 / 任务 / 提醒 ----------------
 
   /** 调度器/启动/GET 时把重复系列补到 horizon（today + 730 天）。 */
@@ -651,6 +701,23 @@ export class HostService extends EventEmitter {
   /** 立即检查更新（设置页按钮）。 */
   async refreshHolidays(): Promise<HolidayInfo> {
     return this.holiday.refresh();
+  }
+
+  /** DeepSeek 官方服务状态：首次访问才开始后台轮询；立即返回缓存/未知态，不等网络。 */
+  deepseekStatus(): DeepSeekStatusView {
+    this.deepseekStatusService.start();
+    return this.deepseekStatusService.getStatus();
+  }
+
+  /** 手动刷新：强制跳过 ETag 拉一次官方状态（最长受请求超时约束）。 */
+  async refreshDeepseekStatus(): Promise<DeepSeekStatusView> {
+    return this.deepseekStatusService.refresh({ force: true });
+  }
+
+  /** 状态变化：桌面走 SSE（/events 的 deepseek-status 事件），手机走 WS deepseek-status 帧。 */
+  private broadcastDeepseekStatus(status: DeepSeekStatusView): void {
+    this.publish("deepseek-status", status);
+    this.send({ type: "deepseek-status", status: status as unknown as Json });
   }
 
   createCalendarItem(raw: Record<string, unknown>): { item: CalendarItem; created: number } {
@@ -816,6 +883,10 @@ export class HostService extends EventEmitter {
       proactiveMaxPerDay: 2,
       proactiveMinGapMs: 3600000,
       proactiveIdleMs: 2700000,
+      momentsAutoMaxPerDay: 1,
+      momentsAutoMinGapMs: 4 * 60 * 60 * 1000,
+      momentsAutoQuietStart: 23,
+      momentsAutoQuietEnd: 7,
       maxBubbles: 3,
       maxChars: 30,
       gapMinMs: 1200,
@@ -911,17 +982,23 @@ export class HostService extends EventEmitter {
       id: conversation.id,
       title: conversation.title,
       kind: conversation.kind,
-      messages: this.store.messagesOf(conversation.id, 100000).map((message) => ({
-        id: message.id,
-        sender: message.sender,
-        type: (message as unknown as { type?: string }).type ?? "text",
-        ts: message.ts,
-        text:
-          typeof (message.payload as { text?: string })?.text === "string"
-            ? (message.payload as { text?: string }).text
-            : "",
-        payload: message.payload,
-      })),
+      // 导出给桌面端渲染完整聊天记录：保留 messageToJson 的全部字段（seq/replyTo/status/payload.segments 等），
+      // 同时继续带 text 兼容旧导入/备份读取方。
+      messages: this.store.messagesOf(conversation.id, 100000).map((message) => {
+        const json = messageToJson(message) as Record<string, unknown>;
+        return {
+          ...json,
+          id: message.id,
+          sender: message.sender,
+          type: message.payload.type,
+          ts: message.ts,
+          payload: message.payload,
+          text:
+            typeof (message.payload as { text?: string })?.text === "string"
+              ? (message.payload as { text?: string }).text
+              : "",
+        };
+      }),
     }));
     if (format === "json") return { version: 1, exportedAt: Date.now(), conversations: payload };
     const escape = (value: string) =>
@@ -1607,6 +1684,7 @@ export class HostService extends EventEmitter {
     await this.stopCalendarScheduler();
     this.shutdownTranslations();
     this.holiday.close();
+    this.deepseekStatusService.stop();
     this.uiOnline = false;
     this.calendar.shutdown();
     // A host may have several paired phones plus unauthenticated handshakes.
@@ -1637,6 +1715,7 @@ export class HostService extends EventEmitter {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    this.deepseekStatusService.stop();
     const pending = this.stop().then(() => {
       this.store.close();
     });
@@ -1826,7 +1905,7 @@ export class HostService extends EventEmitter {
           type: "error",
           body: {
             code: "client_upgrade_required",
-            message: "客户端版本过旧。请同时升级 Windows 主机与 Android 到 v2.0.0，再重新扫描二维码配对。",
+            message: "客户端版本过旧。请同时升级 Windows 主机与 Android 到 v2.1.0，再重新扫描二维码配对。",
           },
         });
         socket.close(4001, "client_upgrade_required");
@@ -2011,6 +2090,16 @@ export class HostService extends EventEmitter {
       case "calendar":
         await this.onCalendarFrame(socket, frame.op, frame.payload);
         return;
+      case "deepseek-status": {
+        if (frame.op === "refresh") {
+          // 不 await：手动刷新最多等 10 秒，不能占住这条连接的帧队列；结果统一走 broadcast。
+          void this.refreshDeepseekStatus().catch(() => undefined);
+          return;
+        }
+        // 首次 get 会启动后台轮询；先把当前（可能还是 unknown/checking）状态回给请求方，稍后广播更新。
+        this.sendToSocket(socket, { type: "deepseek-status", status: this.deepseekStatus() as unknown as Json });
+        return;
+      }
       case "ping":
         this.sendToSocket(socket, { type: "pong" });
         return;
@@ -2097,6 +2186,7 @@ export class HostService extends EventEmitter {
         send: (frame: WireFrame) => this.send(frame),
         deleteConversation: (id: string) => this.deleteConversation(id),
         pushConversations: () => this.pushConversations(),
+        notifyMomentsChanged: () => this.notifyMomentsChanged(),
         prefsJson: () => this.prefsJson(),
         savePrefs: (patch: Record<string, unknown>) => {
           // Update trust and saved DeepSeek credentials/endpoints are desktop-only settings.
@@ -2558,6 +2648,9 @@ export class HostService extends EventEmitter {
   private async enrichPayloads(payload: MessagePayload): Promise<MessagePayload[]> {
     if (payload.type !== "text") return [payload];
     if (this.prefs.linkCards === false) return [payload];
+    // Markdown 消息整条保留：URL 拆成卡片/资源会把表格、链接、代码块等语法拆断；
+    // 由客户端整段渲染 Markdown，链接仍可点击。普通文本 URL 继续走卡片/资源逻辑。
+    if (looksLikeMarkdown(payload.text ?? "")) return [payload];
     try {
       const result = await this.linkPreviewer.enrich(payload.text);
       return result.length ? result : [payload];
@@ -3382,8 +3475,18 @@ export class HostService extends EventEmitter {
       mediaPort: this.mediaPort,
       apiPort: this.apiPort,
       dataDir: this.paths.root,
+      appVersion: this.backup?.appVersion ?? currentAppVersion(),
       // 数据安全：自检结果 + 最近一次备份，设置页会显示
       db: this.dataHealth(),
+      // 最近一次完整恢复（启动时应用）：设置页显示旧数据保留位置
+      restore: this.lastRestore
+        ? {
+            appliedAt: this.lastRestore.appliedAt,
+            previousDir: this.lastRestore.previousDir,
+            backupCreatedAt: this.lastRestore.backupCreatedAt ?? null,
+            backupAppVersion: this.lastRestore.backupAppVersion ?? null,
+          }
+        : null,
     };
   }
 

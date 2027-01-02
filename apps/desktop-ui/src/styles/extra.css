@@ -77,3 +77,19 @@
   pointer-events: none;
 }
 .voice-track.playing .voice-bar span { opacity: 1; }
+/* ---- 完整备份 / 恢复（设置 → 连接与更新） ---- */
+.backup-panel { margin-bottom: 14px; }
+.backup-card { margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.backup-check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 8px 0 4px; cursor: pointer; }
+.backup-check input { width: auto; margin: 0; flex: none; }
+.backup-notice, .backup-warn, .backup-error, .backup-busy { font-size: 12.5px; line-height: 1.7; border-radius: 10px; padding: 8px 10px; margin-top: 8px; text-align: left; }
+.backup-notice { background: rgba(251, 114, 153, 0.12); border: 1px solid rgba(251, 114, 153, 0.35); }
+.backup-warn { background: rgba(255, 170, 0, 0.1); border: 1px solid rgba(255, 170, 0, 0.3); }
+.backup-error { background: rgba(255, 95, 112, 0.1); border: 1px solid rgba(255, 95, 112, 0.35); color: var(--danger); }
+.backup-busy { background: rgba(76, 141, 255, 0.1); border: 1px solid rgba(76, 141, 255, 0.3); }
+.backup-summary { display: grid; gap: 4px; margin: 8px 0; font-size: 12.5px; }
+.backup-summary > div { display: flex; gap: 8px; justify-content: space-between; }
+.backup-summary span { color: var(--muted); flex: none; }
+.backup-summary strong { font-weight: 500; text-align: right; word-break: break-all; }
+.backup-preview { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.backup-panel code { font-size: 11.5px; background: rgba(127, 127, 127, 0.14); border-radius: 4px; padding: 0 4px; }

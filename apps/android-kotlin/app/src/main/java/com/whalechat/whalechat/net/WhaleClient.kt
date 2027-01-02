@@ -14,6 +14,7 @@ import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.ConversationInfo
 import com.whalechat.whalechat.protocol.ConversationDraft
 import com.whalechat.whalechat.protocol.Crypto
+import com.whalechat.whalechat.protocol.DeepSeekStatusInfo
 import com.whalechat.whalechat.protocol.DeepSeekTestOutcome
 import com.whalechat.whalechat.protocol.buildDeepSeekTestRequest
 import com.whalechat.whalechat.protocol.parseDeepSeekTestResponse
@@ -35,6 +36,7 @@ import com.whalechat.whalechat.protocol.changedConversationLanguages
 import com.whalechat.whalechat.protocol.effectiveLanguage
 import com.whalechat.whalechat.protocol.mergeFetchedTranslations
 import com.whalechat.whalechat.protocol.parseTranslationFrame
+import com.whalechat.whalechat.protocol.parseDeepSeekStatus
 import com.whalechat.whalechat.protocol.parseTranslationRecord
 import com.whalechat.whalechat.protocol.parseTranslationsPayload
 import com.whalechat.whalechat.protocol.removeTranslations
@@ -180,6 +182,12 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
+
+    // ---------------- DeepSeek 服务状态（v2.1.0，经主机 WS 帧同步） ----------------
+
+    private val _deepSeekStatus = MutableStateFlow(DeepSeekStatusInfo())
+    /** 官方服务状态：主机推送的 deepseek-status 帧；没收到前界面显示“状态检查中…”，不伪装正常。 */
+    val deepSeekStatus: StateFlow<DeepSeekStatusInfo> = _deepSeekStatus
 
     private var secretMigrationReady = true
 
@@ -1136,7 +1144,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         deviceId = deviceId,
                         name = prefs.deviceName,
                         platform = "android",
-                        appVersion = "2.0.0",
+                        appVersion = "2.1.0",
                         since = prefs.hostSyncCursor,
                         clientNonceBase64 = Base64.encode(clientNonce),
                         proofBase64 = Base64.encode(proof),
@@ -1520,6 +1528,11 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
             "calendar" -> handleCalendarFrame(frame)
 
+            "deepseek-status" -> {
+                val payload = frame.obj("status") ?: return
+                parseDeepSeekStatus(payload)?.let { _deepSeekStatus.value = it }
+            }
+
             "call" -> onCall?.invoke(frame)
 
             "ping" -> send(Wire.pong())
@@ -1608,6 +1621,8 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         onCalendarConnected()
         // 翻译：重连后重新拉一次当前有效的译文
         refreshTranslations(null)
+        // DeepSeek 官方服务状态：重连后重新取一次（主机侧有缓存，不等网络）
+        requestDeepSeekStatus()
     }
 
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
@@ -1988,6 +2003,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun clearError() {
         _error.value = null
+    }
+
+    /** 请求主机下发当前 DeepSeek 服务状态（首次连接 / 进聊天页时）。 */
+    fun requestDeepSeekStatus() {
+        if (connected) send(Wire.deepSeekStatus("get"))
+    }
+
+    /** 手动刷新 DeepSeek 服务状态：结果由主机广播的 deepseek-status 帧回来。 */
+    fun refreshDeepSeekStatus() {
+        if (connected) send(Wire.deepSeekStatus("refresh"))
     }
 
     /** Final release for owners that discard this client; disconnect() remains reusable. */

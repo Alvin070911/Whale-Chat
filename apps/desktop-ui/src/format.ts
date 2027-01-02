@@ -3,10 +3,10 @@ export function hourMinute(ts: number): string {
   return String(date.getHours()).padStart(2, "0") + ":" + String(date.getMinutes()).padStart(2, "0");
 }
 
-export function dayLabel(ts: number): string {
+export function dayLabel(ts: number, now: number = Date.now()): string {
   const date = new Date(ts);
-  const today = new Date();
-  const yesterday = new Date(Date.now() - 86400000);
+  const today = new Date(now);
+  const yesterday = new Date(now - 86400000);
   const sameDay = (a: Date, b: Date) =>
     a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   if (sameDay(date, today)) return "今天";

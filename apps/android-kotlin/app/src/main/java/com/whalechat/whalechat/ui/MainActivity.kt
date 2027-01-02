@@ -130,6 +130,7 @@ import com.whalechat.whalechat.protocol.PairingPayload
 import com.whalechat.whalechat.protocol.TranslationInfo
 import com.whalechat.whalechat.protocol.canTranslateMessage
 import com.whalechat.whalechat.protocol.effectiveLanguage
+import com.whalechat.whalechat.protocol.looksLikeMarkdown
 import com.whalechat.whalechat.ui.deco.ChatBackdrop
 import com.whalechat.whalechat.ui.deco.DecoState
 import com.whalechat.whalechat.ui.deco.Decoration
@@ -517,6 +518,7 @@ internal fun ChatScreen(
     val typing by client.hostTyping.collectAsState()
     val error by client.error.collectAsState()
     val translations by client.translations.collectAsState()
+    val deepSeekStatus by client.deepSeekStatus.collectAsState()
 
     var chatId by remember { mutableStateOf(initialChatId ?: client.activeChatId) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -533,6 +535,14 @@ internal fun ChatScreen(
     var selecting by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var confirmDelete by remember { mutableStateOf(false) }
+    // DeepSeek 服务状态（v2.1.0）：手动刷新转圈；收到最终状态帧（checking=false）或 12s 超时后复位
+    var deepSeekRefreshing by remember { mutableStateOf(false) }
+    val startDeepSeekRefresh: () -> Unit = {
+        if (!deepSeekRefreshing) {
+            deepSeekRefreshing = true
+            client.refreshDeepSeekStatus()
+        }
+    }
     // 编辑消息
     var editTarget by remember { mutableStateOf<ChatMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
@@ -603,6 +613,20 @@ internal fun ChatScreen(
         if (messages.isNotEmpty()) listState.scrollToItem(messages.size - 1)
     }
     LaunchedEffect(chatId, messages.size) { client.markRead() }
+    // 进入聊天页 / 重连后向主机要一次 DeepSeek 服务状态（主机有缓存，不等网络；失败只在徽标里显示状态未知）
+    LaunchedEffect(chatId, client.connected) {
+        if (client.connected) client.requestDeepSeekStatus()
+    }
+    // 手动刷新：主机检查开始时 checking=true，结束（成功/失败/304）都会广播 checking=false，此时收起转圈
+    LaunchedEffect(deepSeekStatus.checking, deepSeekStatus.validatedAt, deepSeekStatus.error) {
+        if (deepSeekRefreshing && !deepSeekStatus.checking) deepSeekRefreshing = false
+    }
+    LaunchedEffect(deepSeekRefreshing) {
+        if (deepSeekRefreshing) {
+            delay(12_000)
+            deepSeekRefreshing = false
+        }
+    }
 
     var pickForSticker by remember { mutableStateOf(false) }
   var stickerPending by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
@@ -676,6 +700,15 @@ internal fun ChatScreen(
                         fontSize = 16.sp,
                         color = WhaleColors.current.text,
                         modifier = Modifier.weight(1f),
+                        trailing = if (currentConversation?.kind == "ai") {
+                            {
+                                DeepSeekStatusBadge(
+                                    status = deepSeekStatus,
+                                    refreshing = deepSeekRefreshing,
+                                    onRefresh = startDeepSeekRefresh,
+                                )
+                            }
+                        } else null,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
@@ -709,6 +742,15 @@ internal fun ChatScreen(
                             auto = currentConversation.autoTranslate,
                         )
                     }
+                }
+            }
+            // 多选入口：Markdown 气泡里长按留给选字，多选删除从这里进（非 Markdown 仍可长按）。
+            if (!selecting && messages.isNotEmpty()) {
+                TextButton(onClick = {
+                    selecting = true
+                    selectedIds = emptySet()
+                }) {
+                    Text("多选", fontSize = 12.sp, color = WhaleColors.current.muted)
                 }
             }
             TextButton(onClick = {
@@ -747,6 +789,15 @@ internal fun ChatScreen(
                     })
                 }
             }
+        }
+
+        // DeepSeek 官方服务状态公告：仅 AI 会话、且官方明确非正常 / 有进行中事件时显示
+        if (currentConversation?.kind == "ai") {
+            DeepSeekStatusBanner(
+                status = deepSeekStatus,
+                refreshing = deepSeekRefreshing,
+                onRefresh = startDeepSeekRefresh,
+            )
         }
 
         if (infoOpen) {
@@ -2188,13 +2239,15 @@ private fun MessageRow(
     val enterPx = with(density) { Motion.SLIDE_DP.dp.toPx() }
 
     val selectSource = remember { MutableInteractionSource() }
+    // Markdown 气泡：普通模式下让 SelectionContainer 接管长按选字；多选删除从标题栏「多选」进入。
+    val markdownMessage = message.type == "text" && message.segments() == null && looksLikeMarkdown(message.text())
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) WhaleColors.current.accent.copy(alpha = 0.14f) else Color.Transparent)
             .then(
-                if (onStartSelect != null || onToggleSelect != null) {
+                if ((onStartSelect != null || onToggleSelect != null) && !(markdownMessage && !selecting)) {
                     Modifier.combinedClickable(
                         interactionSource = selectSource,
                         indication = null,
@@ -2233,7 +2286,7 @@ private fun MessageRow(
                 Spacer(Modifier.height(4.dp))
             }
             Box {
-                BubbleSurface(context, client, message, mine, doc, reduced)
+                BubbleSurface(context, client, message, mine, doc, reduced, selectText = !selecting)
                 PendantOverlay(
                     pendants = doc?.pendants ?: emptyList(),
                     scope = "bubble",
@@ -2316,6 +2369,8 @@ private fun BubbleSurface(
     mine: Boolean,
     doc: Decoration?,
     reduced: Boolean,
+    /** 多选模式下关闭 SelectionContainer，点按交给行级多选；普通模式允许长按选字。 */
+    selectText: Boolean = true,
 ) {
     val theme = doc?.takeIf { it.enabled }?.bubble
     val side = if (mine) theme?.outgoing else theme?.incoming
@@ -2339,12 +2394,18 @@ private fun BubbleSurface(
                     LinkSegmentsBubble(segments, client, ink)
                 } else {
                     val scale = Whale.prefs.fontScale
-                    Text(
-                        message.text(),
-                        color = ink,
-                        fontSize = (14f * scale).sp,
-                        lineHeight = (21f * scale).sp,
-                    )
+                    val body = message.text()
+                    // 无链接卡片且自动识别为 Markdown：渲染表格/粗体/列表/代码等；否则保持纯文本。
+                    if (message.type == "text" && looksLikeMarkdown(body)) {
+                        MarkdownBubble(text = body, ink = ink, scale = scale, selectable = selectText)
+                    } else {
+                        Text(
+                            body,
+                            color = ink,
+                            fontSize = (14f * scale).sp,
+                            lineHeight = (21f * scale).sp,
+                        )
+                    }
                 }
             }
         }

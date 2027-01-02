@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, mediaUrl, setApiBase, subscribe , setApiToken } from "./api";
+import { api, exportChatHistory, mediaUrl, readMediaBytes, setApiBase, subscribe , setApiToken } from "./api";
 import type {
   CalendarDueBatch,
   CalendarItem,
   CalendarKind,
   ConversationInfo,
+  DeepSeekStatus,
   Health,
   PairingState,
   Prefs,
@@ -40,8 +41,10 @@ import SettingsDialog from "./components/SettingsDialog";
 import ConversationDialog from "./components/ConversationDialog";
 import NewAIConversationDialog from "./components/NewAIConversationDialog";
 import ChatSettingsDialog from "./components/ChatSettingsDialog";
+import { DeepSeekStatusBadge, DeepSeekStatusBanner } from "./components/DeepSeekStatus";
 import { ChatIcon, CheckAllIcon, ChevronLeft, CloseIcon, DownloadIcon, QrIcon, SearchIcon, SettingsIcon, TrashIcon, UserIcon } from "./Icons";
-import { chatToImage, chatToMarkdown } from "./export";
+import { buildExportArtifacts, type ExportArtifact, type ExportFormat } from "./export";
+import ExportDialog from "./components/ExportDialog";
 import { WhaleLogo } from "./Icons";
 import { previewText } from "./format";
 import { ConfirmHost, askConfirm } from "./confirm";
@@ -93,10 +96,46 @@ function dedupeConversations(list: ConversationInfo[] | undefined | null): Conve
   return next;
 }
 
+function exportFormatLabel(format: ExportFormat): string {
+  if (format === "zip") return "ZIP";
+  if (format === "markdown") return "Markdown";
+  return "长图";
+}
+
+function exportSaveFilters(format: ExportFormat): { name: string; extensions: string[] }[] {
+  if (format === "zip") return [{ name: "ZIP 压缩包", extensions: ["zip"] }];
+  if (format === "markdown") return [{ name: "Markdown 文件", extensions: ["md"] }];
+  return [{ name: "PNG 图片", extensions: ["png"] }];
+}
+
+/** 保存导出产物：Electron 走系统保存对话框；浏览器调试环境退回 Blob 下载。 */
+async function saveExportArtifact(artifact: ExportArtifact): Promise<boolean> {
+  const bridge = typeof window !== "undefined" ? window.whale : undefined;
+  if (bridge?.saveFile) {
+    return bridge.saveFile({ name: artifact.name, data: artifact.data, filters: exportSaveFilters(artifact.format) });
+  }
+  if (typeof document === "undefined") return false;
+  const copy = new Uint8Array(artifact.data.byteLength);
+  copy.set(artifact.data);
+  const url = URL.createObjectURL(new Blob([copy.buffer], { type: artifact.mime }));
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = artifact.name;
+    anchor.click();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return true;
+}
+
 export default function App() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
+  /** DeepSeek 官方服务状态（主机 /deepseek-status 缓存 + SSE 推送） */
+  const [deepSeekStatus, setDeepSeekStatus] = useState<DeepSeekStatus | null>(null);
+  const [deepSeekRefreshing, setDeepSeekRefreshing] = useState(false);
   const [conversations, setConversations] = useState<ConversationInfo[]>([]);
   const [messages, setMessages] = useState<WhaleMessage[]>([]);
   /** 日历：选中的日期（左侧月历、主区、提醒定位共用） */
@@ -113,8 +152,16 @@ export default function App() {
   const [pairing, setPairing] = useState<PairingState | null>(null);
   const [unreadByChat, setUnreadByChat] = useState<Record<string, number>>({});
   const [failedSends, setFailedSends] = useState<{ id: string; chatId: string; text: string }[]>([]);
-  const [dshPlugin, setDshPlugin] = useState<{ installed: boolean; enabled: boolean } | null>(null);
+  const [dshPlugin, setDshPlugin] = useState<{
+    installed: boolean;
+    enabled: boolean;
+    updateAvailable?: boolean;
+    bundledVersion?: string;
+    installedVersion?: string | null;
+  } | null>(null);
   const [pluginBannerDismissed, setPluginBannerDismissed] = useState(false);
+  /** 已把新版插件文件复制进 DSH profile；DSH Desktop 需重启才会加载新代码 */
+  const [pluginNeedsRestart, setPluginNeedsRestart] = useState(false);
   const [shotTab, setShotTab] = useState<"look" | "deco" | "ai" | "notify" | "calendar" | undefined>(undefined);
   const [pluginInstalling, setPluginInstalling] = useState(false);
   const [active, setActive] = useState("chat");
@@ -208,6 +255,13 @@ export default function App() {
   const lastPickedRef = useRef<string | null>(null);
   /** 导出聊天记录的小菜单 */
   const [exportOpen, setExportOpen] = useState(false);
+  /** v2.1.0 #4：导出弹窗多选格式；busy 时显示进度并禁用关闭 */
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportProgress, setExportProgress] = useState("");
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
+  /** 防止同一帧连点「导出」重复启动两次导出 */
+  const exportRunningRef = useRef(false);
   /** 从搜索结果点进来时要定位并闪一下的那条消息 */
   const [focusId, setFocusId] = useState<string | null>(null);
   /** 正在编辑的消息 */
@@ -257,6 +311,33 @@ export default function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
+
+  /** 手动刷新 DeepSeek 服务状态：走主机强制刷新；失败只提示，不影响聊天 */
+  const refreshDeepSeekStatus = useCallback(async () => {
+    if (deepSeekRefreshing) return;
+    setDeepSeekRefreshing(true);
+    try {
+      const next = await api.refreshDeepseekStatus();
+      setDeepSeekStatus(next);
+      if (next.error) showToast("服务状态刷新失败：" + next.error);
+    } catch (error) {
+      showToast("刷新服务状态失败：" + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setDeepSeekRefreshing(false);
+    }
+  }, [deepSeekRefreshing, showToast]);
+
+  // 完整恢复确认后会自动重启并重新加载页面；设置页在 reload 前留下此标记，这里提示一次。
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem("whale.restoreDone") === "1") {
+        sessionStorage.removeItem("whale.restoreDone");
+        showToast("数据恢复完成，当前已切换为备份内容");
+      }
+    } catch {
+      // sessionStorage 不可用时忽略
+    }
+  }, [showToast]);
 
   /**
    * 拉当前会话的有效译文（主机已按当前语言/方向过滤，旧缓存不返回）。
@@ -543,12 +624,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    // 更新软件后检查已安装插件版本：低于当前安装包内置插件版本（或文件内容不同）时，
+    // 在 AI 聊天顶部（原“安装插件”位置）提示更新，由用户点击“更新”后再提示重启 DSH。
     window.whale?.dshPlugin("status")
       .then((result) => {
         if (result?.status) setDshPlugin(result.status);
       })
       .catch(() => undefined);
   }, []);
+
+  // 如果更新插件时 DSH 没在线，后续它启动/重连即已加载新插件，不必再提示重启。
+  const lastPluginOnlineRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const online = health?.pluginOnline === true;
+    const prev = lastPluginOnlineRef.current;
+    lastPluginOnlineRef.current = online;
+    if (pluginNeedsRestart && prev === false && online) setPluginNeedsRestart(false);
+  }, [health?.pluginOnline, pluginNeedsRestart]);
 
   useEffect(() => {
     (async () => {
@@ -581,6 +673,21 @@ export default function App() {
       }
     })();
   }, [applySnapshot]);
+
+  // DeepSeek 服务状态：进界面拉一次当前值（首次访问会启动主机后台轮询）；后续更新走 SSE 的 deepseek-status 事件。
+  useEffect(() => {
+    if (!ready) return;
+    let cancelled = false;
+    api
+      .deepseekStatus()
+      .then((next) => {
+        if (!cancelled) setDeepSeekStatus(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [ready]);
 
   useEffect(() => {
     if (!ready) return;
@@ -711,6 +818,9 @@ export default function App() {
         case "status":
           setHealth(data as unknown as Health);
           break;
+        case "deepseek-status":
+          setDeepSeekStatus(data as unknown as DeepSeekStatus);
+          break;
         case "prefs": {
           // 主机保存设置后广播（不含 DeepSeek 密钥）：手机端改了翻译来源时桌面也立即同步
           const next = (data as { prefs?: Prefs } | undefined)?.prefs;
@@ -731,6 +841,10 @@ export default function App() {
           void loadDeco();
           break;
         case "diary":
+          bumpRefresh();
+          break;
+        case "moments":
+          // DSH 插件自动发说说 / 空间变化：打开着的空间页跟着重新拉一次
           bumpRefresh();
           break;
         case "calendar":
@@ -908,31 +1022,88 @@ export default function App() {
     }
   };
 
-  const exportMarkdown = async () => {
+  /**
+   * v2.1.0 #4：导出聊天记录。
+   * 先从 Host /export 取完整历史（不受界面 500 条缓存限制），再按所选格式生成产物：
+   * ZIP（md + 长图 + assets/）、单独 Markdown（内嵌图片）、单独长图；逐个弹出保存位置。
+   */
+  const handleExport = async (formats: ExportFormat[]) => {
+    if (exportBusy || exportRunningRef.current || formats.length === 0) return;
+    exportRunningRef.current = true;
+    setExportBusy(true);
+    setExportProgress("正在读取完整聊天记录…");
+    setExportError(null);
+    setExportWarning(null);
     try {
-      const text = chatToMarkdown(conversation, messages);
-      const data = new TextEncoder().encode(text);
-      const saved = await window.whale?.saveFile({
-        name: (conversation?.title ?? "聊天") + "-聊天记录.md",
-        data,
+      const chatId = conversation?.id ?? active;
+      let fullMessages = await exportChatHistory(chatId);
+      if (fullMessages.length === 0 && messages.length > 0) {
+        // 刚发出/尚未落库的消息可能不在服务端快照里：退回当前已加载消息，避免导出空文件。
+        fullMessages = messages;
+      }
+      setExportProgress("正在整理聊天记录…");
+      const result = await buildExportArtifacts({
+        conversation,
+        messages: fullMessages,
+        formats,
+        loadMedia: readMediaBytes,
+        now: Date.now(),
+        onProgress: (progress) => setExportProgress(progress.label),
       });
-      showToast(saved ? "已导出 Markdown" : "已取消");
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "导出失败");
-    }
-  };
 
-  const exportImage = async () => {
-    try {
-      showToast("正在画长图…");
-      const data = await chatToImage(conversation, messages);
-      const saved = await window.whale?.saveFile({
-        name: (conversation?.title ?? "聊天") + "-聊天记录.png",
-        data,
-      });
-      showToast(saved ? "已导出长图" : "已取消");
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "导出长图失败");
+      const saved: ExportFormat[] = [];
+      const canceled: ExportFormat[] = [];
+      const saveErrors: string[] = [];
+      for (const artifact of result.artifacts) {
+        try {
+          const ok = await saveExportArtifact(artifact);
+          if (ok) saved.push(artifact.format);
+          else canceled.push(artifact.format);
+        } catch (cause) {
+          saveErrors.push("保存 " + exportFormatLabel(artifact.format) + " 失败：" + (cause instanceof Error ? cause.message : String(cause)));
+        }
+      }
+      const errors = [...result.errors.map((item) => item.message), ...saveErrors];
+      if (errors.length) setExportError(errors.join("\n"));
+      if (result.warnings.length) {
+        setExportWarning("以下资源加载失败，已在导出内容中用占位替代：\n" + result.warnings.join("\n"));
+      }
+
+      const warnText = result.warnings.length ? "（" + result.warnings.length + " 个资源加载失败，已用占位）" : "";
+      if (saved.length === 0) {
+        if (errors.length) {
+          showToast("导出失败");
+          return;
+        }
+        if (canceled.length) {
+          setExportOpen(false);
+          showToast("已取消");
+          return;
+        }
+        setExportError("没有可保存的导出文件，请检查聊天记录后重试");
+        showToast("没有可保存的导出文件");
+        return;
+      }
+      if (errors.length) {
+        showToast("已保存 " + saved.map(exportFormatLabel).join("、") + "；其余导出失败" + warnText);
+        return;
+      }
+      if (result.warnings.length) {
+        // 有资源失败时保留弹窗展示可定位的 warning；文件本身已成功保存。
+        showToast("已导出 " + saved.map(exportFormatLabel).join("、") + warnText);
+        return;
+      }
+      setExportOpen(false);
+      const canceledText = canceled.length ? "；已取消 " + canceled.map(exportFormatLabel).join("、") : "";
+      showToast("已导出 " + saved.map(exportFormatLabel).join("、") + canceledText);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setExportError(message || "导出失败");
+      showToast(message || "导出失败");
+    } finally {
+      exportRunningRef.current = false;
+      setExportBusy(false);
+      setExportProgress("");
     }
   };
 
@@ -1078,6 +1249,13 @@ export default function App() {
                     </span>
                   ) : null}
                   {isAI && <span className="conv-tag">AI</span>}
+                  {isAI && (
+                    <DeepSeekStatusBadge
+                      status={deepSeekStatus}
+                      refreshing={deepSeekRefreshing}
+                      onRefresh={() => void refreshDeepSeekStatus()}
+                    />
+                  )}
                 </div>
                 <div className="chat-sub">
                   <span>{subtitle}</span>
@@ -1096,16 +1274,20 @@ export default function App() {
                   {isAI && (
                     <span
                       className={
-                        "pill" + (dshPlugin && !dshPlugin.installed ? " warn" : health?.pluginOnline ? " ok" : " warn")
+                        "pill" + (dshPlugin && (!dshPlugin.installed || dshPlugin.updateAvailable) ? " warn" : health?.pluginOnline ? " ok" : " warn")
                       }
                     >
                       {dshPlugin && !dshPlugin.installed
                         ? "未安装插件"
-                        : health?.pluginOnline
-                          ? "插件在线"
-                          : dshPlugin?.enabled
-                            ? "插件离线"
-                            : "缺 DSH 插件"}
+                        : dshPlugin?.updateAvailable
+                          ? "插件需更新"
+                          : pluginNeedsRestart
+                            ? "插件待重启"
+                            : health?.pluginOnline
+                              ? "插件在线"
+                              : dshPlugin?.enabled
+                                ? "插件离线"
+                                : "缺 DSH 插件"}
                     </span>
                   )}
                   {!isAI && !health?.phoneOnline && <span className="pill warn">离线</span>}
@@ -1148,7 +1330,16 @@ export default function App() {
                 >
                   <CheckAllIcon size={17} />
                 </button>
-                <button className="icon-btn" title="导出聊天记录" onClick={() => setExportOpen(true)}>
+                <button
+                  className="icon-btn"
+                  title="导出聊天记录"
+                  onClick={() => {
+                    setExportError(null);
+                    setExportWarning(null);
+                    setExportProgress("");
+                    setExportOpen(true);
+                  }}
+                >
                   <DownloadIcon size={17} />
                 </button>
                 <button className="icon-btn" title="配对手机" onClick={() => setDialog("pair")}><QrIcon size={17} /></button>
@@ -1167,29 +1358,60 @@ export default function App() {
               </div>
             </header>
 
-            {conversation?.kind === "ai" && dshPlugin && !dshPlugin.installed && (
+            {conversation?.kind === "ai" && dshPlugin && (!dshPlugin.installed || dshPlugin.updateAvailable) && (
               <div className="plugin-banner">
-                <span className="plugin-banner-text">要安装插件（DeepSeek Harness）</span>
+                <span className="plugin-banner-text">
+                  {dshPlugin.installed
+                    ? "DSH 插件需要更新" +
+                      (dshPlugin.installedVersion && dshPlugin.bundledVersion
+                        ? "（v" + dshPlugin.installedVersion + " → v" + dshPlugin.bundledVersion + "）"
+                        : "") +
+                      "，更新后需重启 DSH Desktop"
+                    : "要安装插件（DeepSeek Harness）"}
+                </span>
                 <button
                   className="plugin-banner-btn"
                   disabled={pluginInstalling}
                   onClick={async () => {
                     setPluginInstalling(true);
+                    const wasInstalled = dshPlugin.installed;
                     try {
-                      await window.whale?.dshPlugin("install");
+                      const installed = await window.whale?.dshPlugin("install");
+                      if (!installed?.ok) {
+                        showToast("插件更新失败：" + (installed?.reason ?? ""));
+                        return;
+                      }
                       const result = await window.whale?.dshPlugin("status");
                       if (result?.status) setDshPlugin(result.status);
-                      showToast("插件已安装，重启 DSH Desktop 后生效");
+                      setPluginNeedsRestart(true);
+                      showToast(wasInstalled ? "插件已更新，重启 DSH Desktop 后生效" : "插件已安装，重启 DSH Desktop 后生效");
                     } catch (error) {
-                      showToast("安装失败：" + (error instanceof Error ? error.message : String(error)));
+                      showToast("插件安装失败：" + (error instanceof Error ? error.message : String(error)));
                     } finally {
                       setPluginInstalling(false);
                     }
                   }}
                 >
-                  {pluginInstalling ? "安装中…" : "安装"}
+                  {pluginInstalling
+                    ? dshPlugin.installed ? "更新中…" : "安装中…"
+                    : dshPlugin.installed ? "更新" : "安装"}
                 </button>
               </div>
+            )}
+            {conversation?.kind === "ai" && pluginNeedsRestart && (
+              <div className="plugin-banner">
+                <span className="plugin-banner-text">DSH 插件已更新，重启 DSH Desktop 后自动说说 / Markdown 等新功能生效</span>
+                <button className="plugin-banner-btn" onClick={() => setPluginNeedsRestart(false)}>
+                  知道了
+                </button>
+              </div>
+            )}
+            {isAI && (
+              <DeepSeekStatusBanner
+                status={deepSeekStatus}
+                refreshing={deepSeekRefreshing}
+                onRefresh={() => void refreshDeepSeekStatus()}
+              />
             )}
             <MessageList
               focusId={focusId}
@@ -1436,6 +1658,7 @@ export default function App() {
               onOpenSettings={() => setTab("settings")}
               prefs={prefs as Record<string, unknown>}
               onPrefs={(next) => setPrefs(next as typeof prefs)}
+              refreshKey={refreshKey}
             />
           )
         )}
@@ -1508,6 +1731,7 @@ export default function App() {
             onToast={showToast}
             onEditPersona={() => setPersonaOpen(true)}
             onStickersChanged={handleStickersChanged}
+            pluginNeedsRestart={pluginNeedsRestart}
           />
         )}
 
@@ -1619,6 +1843,7 @@ export default function App() {
           onPrefs={setPrefs}
           onToast={showToast}
           onEditPersona={() => setPersonaOpen(true)}
+          pluginNeedsRestart={pluginNeedsRestart}
         />
       )}
 
@@ -1672,43 +1897,20 @@ export default function App() {
       )}
 
       {exportOpen && (
-        <div className="backdrop" onClick={() => setExportOpen(false)}>
-          <div className="dialog" onClick={(event) => event.stopPropagation()}>
-            <div className="dialog-head">
-              <div className="dialog-title">导出聊天记录</div>
-            </div>
-            <div className="dialog-body">
-              <div style={{ fontSize: 13, lineHeight: 1.7, marginBottom: 12 }}>
-                「{conversation?.title ?? "聊天"}」共 {messages.length} 条，导出后自己选存哪儿。
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  className="btn"
-                  onClick={() => {
-                    setExportOpen(false);
-                    void exportMarkdown();
-                  }}
-                >
-                  导出 Markdown
-                </button>
-                <button
-                  className="btn"
-                  onClick={() => {
-                    setExportOpen(false);
-                    void exportImage();
-                  }}
-                >
-                  导出长图（PNG）
-                </button>
-              </div>
-            </div>
-            <div className="dialog-foot">
-              <button className="btn" onClick={() => setExportOpen(false)}>
-                取消
-              </button>
-            </div>
-          </div>
-        </div>
+        <ExportDialog
+          conversation={conversation}
+          loadedCount={messages.length}
+          busy={exportBusy}
+          progress={exportProgress}
+          error={exportError}
+          warning={exportWarning}
+          onClose={() => {
+            if (!exportBusy) setExportOpen(false);
+          }}
+          onExport={(formats) => {
+            void handleExport(formats);
+          }}
+        />
       )}
 
       {msgMenu && (

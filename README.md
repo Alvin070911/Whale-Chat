@@ -92,7 +92,7 @@
 
 去 **[Releases](https://github.com/Alvin070911/Whale-Chat/releases)** 下载。
 
-> v1.4.0 是当前已发布版本。v2.0.0 仍是候选版本，尚未发布；v2.0.0 使用新安全握手，Windows Host 与 Android 必须同时升级，升级后重新扫码配对。不要把开发构建当成正式安装包。
+> **v2.1.0 是当前已发布版本**（2027-01-03）。v2.1.0 沿用 v2.0.0 的安全握手与配对协议，正常覆盖升级后保留现有配对；Windows 与 Android 仍建议一起升级。Windows 安装包为未签名包（SmartScreen 会提示未知发布者），Android APK 使用正式签名。不要把开发构建当成正式安装包。
 
 - 本仓库提供的版本全部采用 **Apache License 2.0** 并重新打包；功能与版本号不变，安装包校验值以 Releases 页面为准。
 - **后续版本**统一采用 Apache License 2.0。
@@ -109,6 +109,7 @@ AI 功能需要另外安装 **DSH Desktop** 与鲸聊插件，见下文。
 
 | 版本 | 发布日期 | 主要内容 | 许可 |
 |---|---|---|---|
+| [v2.1.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v2.1.0) | 2027-01-03 | DeepSeek 状态、自动说说、导出优化、完整备份迁移、Markdown 渲染；Windows 安装包未签名 | Apache 2.0 |
 | [v2.0.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v2.0.0) | 2027-01-02 | 传输安全、同步恢复、删除账本、主题跟随、日历响应式；Windows 安装包未签名 | Apache 2.0 |
 | [v1.4.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.4.0) | 2026-12-29 | 对话翻译与 DeepSeek 来源、重做新建 AI 对话、人格卡/人格选择题、节日/节气展示与自动更新、月历 3 字修复 | Apache 2.0（重新发布） |
 | [v1.3.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.3.0) | 2026-12-27 | 链接卡片、直链文件/图片/视频 | Apache 2.0（重新发布） |
@@ -116,7 +117,7 @@ AI 功能需要另外安装 **DSH Desktop** 与鲸聊插件，见下文。
 | [v1.1.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.1.0) | 2026-12-26 | 日历/任务/提醒、到点提醒与早报、Android 正式签名 | Apache 2.0（重新发布） |
 | [v1.0.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.0.0) | 2026-12-11 | 首发 | Apache 2.0（重新发布） |
 
-> 各版本完整更新内容见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/版本更新.md](docs/版本更新.md)。
+> v2.1.0 已发布（DeepSeek 状态、自动说说、导出优化、完整备份迁移、Markdown 渲染）；完整更新内容见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/版本更新.md](docs/版本更新.md)。
 
 ## 快速开始
 
@@ -250,7 +251,7 @@ Windows 发布签名通过 `WINDOWS_SIGNING_CERT_BASE64`、`WINDOWS_SIGNING_CERT
 - **提醒依赖客户端**：电脑端提醒只在鲸聊运行时触发（关窗口到托盘算运行）；完全退出后只在下一次打开时补看错过的，不会补发系统通知/聊天；Android 有本地闹钟，电脑没开时手机仍会响（最多最近 100 条）
 - **聊天里创建/查询日历依赖 DSH 插件**：插件离线时手动日历/本地提醒照常，但聊天提醒会退回固定文案；不会自动从普通聊天里识别日程
 - **链接卡片**：只处理新消息，旧消息不补；最多 3 个 URL/条；直链文件/视频 ≤ 80MB、图片 ≤ 15MB、最多等 25 秒；YouTube/X 直连失败时会用 noembed / fxtwitter 第三方公开接口兜底（不接受可在设置关闭链接卡片）；详见 [docs/链接卡片.md](docs/链接卡片.md)
-- **对话翻译**：只在非中文 AI 对话工作；翻译来源可选「插件桥接 DSH」（默认，需要 DSH 插件 0.4.0 在线）或「DeepSeek API 密钥」（主机直连，需自备密钥和余额；待译文本会发给所配置的接口）；原文照发，译文只给用户看；旧消息不自动批量补翻；详见 [docs/对话翻译.md](docs/对话翻译.md)
+- **对话翻译**：只在非中文 AI 对话工作；翻译来源可选「插件桥接 DSH」（默认，需要 DSH 插件 0.5.1 在线）或「DeepSeek API 密钥」（主机直连，需自备密钥和余额；待译文本会发给所配置的接口）；原文照发，译文只给用户看；旧消息不自动批量补翻；详见 [docs/对话翻译.md](docs/对话翻译.md)
 - **节日 / 节气**：自动更新依赖联网（holiday-cn，MIT）；离线用内置 2024–2027 与缓存；按中国大陆语义，不含港澳台/其他地区；详见 [docs/节日与节气.md](docs/节日与节气.md)
 - **Android 签名**：正式签名版本可覆盖升级；如果装过更早的 debug 签名包，需要先卸载一次再装（聊天记录都在电脑上，重新扫码配对即可）
 - **历史版本校验值**：按 Apache 2.0 重新打包的版本功能与版本号不变，但安装包校验值可能与历史原包不同；请以本仓库 Releases 中的 `latest.json` / 发布说明为准

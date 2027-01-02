@@ -691,6 +691,51 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     }
   }
 
+  /**
+   * 完整备份专用：把当前数据库的完整一致快照写到指定文件（不参与自动备份轮转）。
+   * VACUUM INTO 生成独立单文件，包含已提交的 WAL 页，恢复时可以整文件替换。
+   */
+  snapshotTo(file: string): { bytes: number } {
+    mkdirSync(path.dirname(file), { recursive: true });
+    this.db.prepare("VACUUM INTO ?").run(file);
+    return { bytes: statSync(file).size };
+  }
+
+  /** 完整备份摘要用的行数统计；表不存在时按 0 处理（老库/测试库）。 */
+  dataCounts(): {
+    conversations: number;
+    messages: number;
+    media: number;
+    diaries: number;
+    calendar: number;
+    peers: number;
+    moments: number;
+    photos: number;
+    stickers: number;
+    decoCustom: number;
+  } {
+    const count = (table: string): number => {
+      try {
+        const row = this.db.prepare("SELECT COUNT(*) AS n FROM " + JSON.stringify(table)).get() as Row | undefined;
+        return Number(row?.n ?? 0);
+      } catch {
+        return 0;
+      }
+    };
+    return {
+      conversations: count("conversations"),
+      messages: count("messages"),
+      media: count("media"),
+      diaries: count("diaries"),
+      calendar: count("calendar_items"),
+      peers: count("peers"),
+      moments: count("moments"),
+      photos: count("photos"),
+      stickers: count("stickers"),
+      decoCustom: count("deco_custom"),
+    };
+  }
+
   close(): void {
     this.db.close();
   }

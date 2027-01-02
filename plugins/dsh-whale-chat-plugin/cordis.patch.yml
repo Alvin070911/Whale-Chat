@@ -18,6 +18,12 @@
         proactiveMaxPerDay: 2    # 一天最多主动开口 2 次；0 = 关闭
         proactiveMinGapMs: 3600000   # 两次主动之间至少 1 小时
         proactiveIdleMs: 2700000     # 安静 45 分钟以上才考虑主动
+        # 自动发说说：默认保守开启（1 条/天、间隔 4 小时、23:00–07:00 不发）；设置页「行为」可覆盖，0 = 关闭
+        momentsAutoMaxPerDay: 1
+        momentsAutoMinGapMs: 14400000
+        momentsAutoQuietStart: 23    # 安静时段开始（本地时间，0–23）；和结束相同 = 不设安静时段
+        momentsAutoQuietEnd: 7       # 安静时段结束
+        momentsAutoCheckMs: 300000   # 自动发说说的检查间隔（毫秒）；默认 5 分钟看一次
         # 客户端（鲸聊桌面端）没开时插件休眠：不主动开口、不写日记、不查音色、不到点 AI 提醒/早报，只低频重连
         # 客户端打开后等这么久（毫秒）再补写漏掉的日记；刚打开就关掉的话不补，免得白花 token
         diaryCatchUpDelayMs: 15000

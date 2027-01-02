@@ -16,8 +16,8 @@ android {
         minSdk = 29
         targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    versionCode = 13
-    versionName = "2.0.0"
+    versionCode = 14
+    versionName = "2.1.0"
     }
 
     // 正式签名：keystore.properties 存在就用它，否则退回 debug 签名（方便本地调试）

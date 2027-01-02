@@ -14,6 +14,8 @@ import { PendantLayer } from "../deco/Pendant";
 import { MessageSegments, hasLinkSegments } from "./LinkCardView";
 import { conversationLanguage } from "../conversation-options";
 import TranslationBlock from "./TranslationBlock";
+import MarkdownBody from "./MarkdownBody";
+import { looksLikeMarkdown } from "../markdown";
 
 function reasoningTitle(text: string): string {
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? "";
@@ -172,6 +174,12 @@ function bubbleInner(message: WhaleMessage, onPreview: (url: string) => void, st
     // 有链接卡片：按 segments 原顺序渲染（文字-卡片-文字同气泡），忽略兜底 text；
     // 旧消息没有 segments，仍走下面原来的文本渲染。
     return <MessageSegments segments={payload.segments} renderText={renderMentions} />;
+  }
+  if (kind === "text") {
+    const text = payload.text ?? "";
+    // 自动识别 Markdown：保守检测命中才渲染；普通聊天/链接卡片消息保持原路径。
+    if (looksLikeMarkdown(text)) return <MarkdownBody text={text} />;
+    return <>{renderMentions(text)}</>;
   }
   if (kind === "file") {
     const file = payload as { mediaId?: string; name?: string; mimeType?: string };
@@ -618,6 +626,9 @@ export default function MessageList({
                     className="bubble-wrap"
                     onPointerDown={(event) => {
                       if (selecting || event.button !== 0) return;
+                      // Markdown 气泡里要能正常拖选文字：不启动长按多选计时；
+                      // 仍可通过右上角「多选删除」进入多选。
+                      if ((event.target as HTMLElement | null)?.closest?.(".md-body")) return;
                       longPressed.current = false;
                       cancelLongPress();
                       longPressOrigin.current = { x: event.clientX, y: event.clientY };
@@ -650,11 +661,19 @@ export default function MessageList({
                       onToggleSelect?.(message.id, event.shiftKey);
                     }}
                     onContextMenu={(event) => {
-                      event.preventDefault();
                       if (selecting) {
+                        event.preventDefault();
                         onToggleSelect?.(message.id, event.shiftKey);
                         return;
                       }
+                      // 已选中 Markdown 文字时不抢右键：保留原生选区/复制行为。
+                      if (
+                        (event.target as HTMLElement | null)?.closest?.(".md-body") &&
+                        (window.getSelection?.()?.toString() ?? "").trim() !== ""
+                      ) {
+                        return;
+                      }
+                      event.preventDefault();
                       // 有菜单就给菜单（引用/编辑/复制/删除），没有就退回右键引用
                       if (onMenu) onMenu(message, { x: event.clientX, y: event.clientY });
                       else onReply?.(message);

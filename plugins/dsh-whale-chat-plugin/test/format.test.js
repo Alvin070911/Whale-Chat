@@ -2,8 +2,22 @@ import { describe, expect, it } from "vitest";
 import { formatLinkOutgoing, formatOutgoing, hasUrl } from "../index.js";
 
 describe("发送格式（对齐《NapCat 拟人化》的硬规则）", () => {
-  it("抹掉 Markdown 标记", () => {
-    expect(formatOutgoing("**今天**真热\n# 标题\n> 引用")).toEqual(["今天真热", "标题", "引用"]);
+  it("Markdown 回复整段保留（不拆条、不抹标记）", () => {
+    expect(formatOutgoing("**今天**真热\n# 标题\n> 引用")).toEqual(["**今天**真热\n# 标题\n> 引用"]);
+    const table = "| 方案 | 耗时 |\n| --- | --- |\n| A | 5 分钟 |";
+    expect(formatOutgoing(table)).toEqual([table]);
+    const code = "先跑这个：\n```js\nconsole.log(1)\n```";
+    expect(formatOutgoing(code)).toEqual([code]);
+  });
+
+  it("Markdown 回复整段一条，不受 maxBubbles / maxChars 拆条影响", () => {
+    const text = "## 步骤\n\n- 第一步\n- 第二步";
+    expect(formatOutgoing(text, { maxBubbles: 1, maxChars: 10 })).toEqual([text]);
+    expect(formatOutgoing("  \n" + text + "\n  ")).toEqual([text]);
+  });
+
+  it("普通闲聊仍抹掉零星 Markdown 标记", () => {
+    expect(formatOutgoing("**今天**真热")).toEqual(["今天真热"]);
   });
 
   it("抹掉星号动作和括号旁白", () => {
@@ -40,9 +54,9 @@ describe("发送格式（对齐《NapCat 拟人化》的硬规则）", () => {
     expect(result.every((line) => line.length <= 12)).toBe(true);
   });
 
-  it("编号列表也要清掉", () => {
-    const result = formatOutgoing("1. 多喝水\n2. 早点睡", { maxBubbles: 4 });
-    expect(result).toEqual(["多喝水", "早点睡"]);
+  it("单条编号句清掉标记；多条编号列表按 Markdown 保留", () => {
+    expect(formatOutgoing("1. 多喝水", { maxBubbles: 4 })).toEqual(["多喝水"]);
+    expect(formatOutgoing("1. 多喝水\n2. 早点睡", { maxBubbles: 4 })).toEqual(["1. 多喝水\n2. 早点睡"]);
   });
 
   it("空内容返回空数组", () => {
