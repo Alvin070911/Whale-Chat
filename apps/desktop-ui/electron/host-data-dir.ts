@@ -6,7 +6,7 @@ export function resolveHostDataDir(
   env: NodeJS.ProcessEnv,
   home: string,
 ): string {
-  const pathApi = platform === "win32" ? path.win32 : path;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
   const override = env.WHALE_DATA_DIR;
   if (override && override.trim()) return pathApi.resolve(override.trim());
 
