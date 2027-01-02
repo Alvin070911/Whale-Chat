@@ -5,7 +5,7 @@ import {
 } from "../src/index.js";
 
 const samples: WireFrame[] = [
-  { type: "hello", deviceId: "dev-1", deviceName: "手机", platform: "android", appVersion: "1.5.0", since: 42, clientNonce: "client-nonce", proof: "client-proof", fullSyncPending: true },
+  { type: "hello", deviceId: "dev-1", deviceName: "手机", platform: "android", appVersion: "2.0.0", since: 42, clientNonce: "client-nonce", proof: "client-proof", fullSyncPending: true },
   { type: "welcome", serverName: "ALVIN-PC", cursor: 128, paired: true },
   { type: "pair.request", token: "t1", deviceName: "手机", devicePublicKey: "abc", clientNonce: "client-nonce" },
   { type: "pair.ok", deviceId: "dev-1", serverPublicKey: "srv", pairedAt: 1763000000000, clientNonce: "client-nonce", nonce: "nonce", ciphertext: "ciphertext", tag: "tag" },

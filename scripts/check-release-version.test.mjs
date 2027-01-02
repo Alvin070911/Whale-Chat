@@ -49,20 +49,20 @@ test("release version guard accepts the aligned release metadata", (t) => {
   const root = makeFixture(t);
   const result = runGuard(root);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /Release versions are consistent: 1\.5\.0/);
+  assert.match(result.stdout, /Release versions are consistent: 2\.0\.0/);
 });
 
 test("release version guard rejects an Android versionName mismatch", (t) => {
   const root = makeFixture(t);
-  replaceOnce({ root, relative: "apps/android-kotlin/app/build.gradle.kts" }, 'versionName = "1.5.0"', 'versionName = "1.4.0"');
+  replaceOnce({ root, relative: "apps/android-kotlin/app/build.gradle.kts" }, 'versionName = "2.0.0"', 'versionName = "1.4.0"');
   const result = runGuard(root);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Android versionName is 1\.4\.0, expected 1\.5\.0/);
+  assert.match(result.stderr, /Android versionName is 1\.4\.0, expected 2\.0\.0/);
 });
 
 test("release version guard rejects a stale Android runtime appVersion", (t) => {
   const root = makeFixture(t);
-  replaceOnce({ root, relative: "apps/android-kotlin/app/src/main/java/com/whalechat/whalechat/net/WhaleClient.kt" }, 'appVersion = "1.5.0"', 'appVersion = "1.4.0"');
+  replaceOnce({ root, relative: "apps/android-kotlin/app/src/main/java/com/whalechat/whalechat/net/WhaleClient.kt" }, 'appVersion = "2.0.0"', 'appVersion = "1.4.0"');
   const result = runGuard(root);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Android runtime appVersion is 1\.4\.0/);
@@ -70,7 +70,7 @@ test("release version guard rejects a stale Android runtime appVersion", (t) => 
 
 test("release version guard rejects reuse of the already released Android versionCode", (t) => {
   const root = makeFixture(t);
-  replaceOnce({ root, relative: "apps/android-kotlin/app/build.gradle.kts" }, "versionCode = 10", "versionCode = 9");
+  replaceOnce({ root, relative: "apps/android-kotlin/app/build.gradle.kts" }, "versionCode = 11", "versionCode = 9");
   const result = runGuard(root);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /versionCode must be at least 10/);

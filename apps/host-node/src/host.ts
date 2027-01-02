@@ -1826,7 +1826,7 @@ export class HostService extends EventEmitter {
           type: "error",
           body: {
             code: "client_upgrade_required",
-            message: "客户端版本过旧。请同时升级 Windows 主机与 Android 到 v1.5.0，再重新扫描二维码配对。",
+            message: "客户端版本过旧。请同时升级 Windows 主机与 Android 到 v2.0.0，再重新扫描二维码配对。",
           },
         });
         socket.close(4001, "client_upgrade_required");

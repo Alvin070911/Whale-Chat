@@ -484,7 +484,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("每次已配对 WebSocket 重连都会换新 AES-GCM 会话密钥", async () => {
-    const client = await pairNew("会话密钥轮换手机", "1.5.0");
+    const client = await pairNew("会话密钥轮换手机", "2.0.0");
     const previousChannel = client.channel;
     if (!previousChannel || !client.deviceId) throw new Error("pairing did not establish a secure channel");
     const previousFirstFrame = previousChannel.seal(frameToJson({ type: "ping" }));
@@ -495,7 +495,7 @@ describe("host-node 与手机端协议互通", () => {
       deviceId: client.deviceId,
       deviceName: "会话密钥轮换手机",
       platform: "android",
-      appVersion: "1.5.0",
+      appVersion: "2.0.0",
       since: 0,
     });
     const reconnectedWelcome = await reconnected.waitFor("welcome");
@@ -517,7 +517,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("拒绝重放已成功使用过的客户端握手随机数", async () => {
-    const paired = await pairNew("重放防护手机", "1.5.0");
+    const paired = await pairNew("重放防护手机", "2.0.0");
     if (!paired.deviceId || !paired.master) throw new Error("paired device credentials missing");
     const nonce = randomBytes(32);
     const hello: WireFrame = {
@@ -525,7 +525,7 @@ describe("host-node 与手机端协议互通", () => {
       deviceId: paired.deviceId,
       deviceName: "重放防护手机",
       platform: "android",
-      appVersion: "1.5.0",
+      appVersion: "2.0.0",
       since: 0,
     };
     const first = await TestClient.connect(host.wsPort, paired.identity);
@@ -555,7 +555,7 @@ describe("host-node 与手机端协议互通", () => {
       deviceId: paired.deviceId,
       deviceName: "伪造设备",
       platform: "android",
-      appVersion: "1.5.0",
+      appVersion: "2.0.0",
       since: 0,
     });
     const denied = await attacker.waitFor("error");
@@ -585,7 +585,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("all authenticated new-handshake devices receive realtime deletion frames regardless of appVersion", async () => {
-    const modern = await pairNew("新版本手机", "1.5.0");
+    const modern = await pairNew("新版本手机", "2.0.0");
     const lowReported = await pairNew("伪报旧版本手机", "0.2.0");
     const message = await host.sendText("用于验证删除帧不受自报版本影响");
     host.deleteMessage(message.id);
@@ -795,7 +795,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("消息删除发生在异步媒体增强期间时，不会被迟到的消息重新插入", async () => {
-    const client = await pairNew("异步删除竞态设备", "1.5.0");
+    const client = await pairNew("异步删除竞态设备", "2.0.0");
     if (!client.deviceId) throw new Error("paired device ID missing");
     const service = host as unknown as {
       onIncomingMessage: (message: WhaleMessage, deviceId?: string) => Promise<void>;
@@ -828,7 +828,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("设备撤销配对后，异步媒体增强中的旧消息不能再写入数据库", async () => {
-    const client = await pairNew("撤销竞态设备", "1.5.0");
+    const client = await pairNew("撤销竞态设备", "2.0.0");
     if (!client.deviceId) throw new Error("paired device ID missing");
     const deviceId = client.deviceId;
     const service = host as unknown as {
@@ -947,7 +947,7 @@ describe("host-node 与手机端协议互通", () => {
   });
 
   it("Android 协议客户端离线期间发生删除，使用原身份重连后收到删除快照并 ACK", async () => {
-    const original = await pairNew("离线重连测试手机", "1.5.0", false);
+    const original = await pairNew("离线重连测试手机", "2.0.0", false);
     const paired = original.take("pair.ok").find((frame) => frame.type === "pair.ok");
     expect(paired?.type).toBe("pair.ok");
     if (!paired || paired.type !== "pair.ok") throw new Error("配对响应缺少设备身份");
@@ -993,7 +993,7 @@ describe("host-node 与手机端协议互通", () => {
       deviceId: paired.deviceId,
       deviceName: "离线重连测试手机",
       platform: "android",
-      appVersion: "1.5.0",
+      appVersion: "2.0.0",
       since: previousCursor,
       lastMessageId: previousMessageId ?? undefined,
       deletionGeneration: initialSnapshot.generation,
@@ -1917,7 +1917,7 @@ describe("HostService WebSocket lifecycle", () => {
       const oldMessage = await host2.sendText("重配对后仍须保持删除");
       host2.beginPairing();
       original = await TestClient.connect(host2.wsPort);
-      await original.pair(host2.pairingCode!, "长期离线设备", "1.5.0", false);
+      await original.pair(host2.pairingCode!, "长期离线设备", "2.0.0", false);
       const firstSnapshot = await original.waitFor("deletion.snapshot");
       if (firstSnapshot.type !== "deletion.snapshot") throw new Error("initial snapshot missing");
       original.send({
@@ -1956,7 +1956,7 @@ describe("HostService WebSocket lifecycle", () => {
       host2.beginPairing();
       renewed = await TestClient.connect(host2.wsPort);
       renewed.identity = original.identity;
-      await renewed.pair(host2.pairingCode!, "长期离线设备重新配对", "1.5.0", false);
+      await renewed.pair(host2.pairingCode!, "长期离线设备重新配对", "2.0.0", false);
       const newPair = renewed.take("pair.ok").find((frame) => frame.type === "pair.ok");
       expect(newPair?.type).toBe("pair.ok");
       if (!newPair || newPair.type !== "pair.ok") throw new Error("new pair identity missing");

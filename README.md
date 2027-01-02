@@ -92,7 +92,7 @@
 
 去 **[Releases](https://github.com/Alvin070911/Whale-Chat/releases)** 下载。
 
-> v1.4.0 是当前已发布版本。PR #7 的 v1.5.0 仍是候选代码，尚未发布；v1.5.0 使用新安全握手，Windows Host 与 Android 必须同时升级，升级后重新扫码配对。不要把 PR CI 或开发构建当成正式安装包。
+> v1.4.0 是当前已发布版本。v2.0.0 仍是候选版本，尚未发布；v2.0.0 使用新安全握手，Windows Host 与 Android 必须同时升级，升级后重新扫码配对。不要把开发构建当成正式安装包。
 
 - 本仓库提供的版本全部采用 **Apache License 2.0** 并重新打包；功能与版本号不变，安装包校验值以 Releases 页面为准。
 - **后续版本**统一采用 Apache License 2.0。
@@ -209,7 +209,7 @@ cd apps/android-kotlin
 
 ## 发版
 
-1. 改版本号：根 `package.json`、`apps/desktop-ui/package.json`、`apps/host-node/package.json`、`apps/android-kotlin/app/build.gradle.kts`（`versionName` / `versionCode`）、`installer/whalechat-electron.iss`
+1. 改版本号：根 `package.json`、`apps/desktop-ui/package.json`、`apps/host-node/package.json`、`apps/android-kotlin/app/build.gradle.kts`（`versionName` / `versionCode`）、Android 运行时 `WhaleClient.kt` / `Wire.kt` 的 `appVersion`、`installer/whalechat-electron.iss`；同步 `package-lock.json`，再运行 `node scripts/check-release-version.mjs`
 2. 把 `CHANGELOG.md` 的「未发布」挪到新版本号下；`RELEASE_NOTES.md` 写本版简介
 3. 提交后打标签并推送：
 
