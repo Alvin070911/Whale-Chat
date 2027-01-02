@@ -268,30 +268,48 @@ fun WhaleRoot(client: WhaleClient) {
     }
 
     var paired by remember { mutableStateOf(client.paired) }
+    var pairingOpen by remember { mutableStateOf(false) }
     val status by client.status.collectAsState()
     val pending by Whale.pendingPair.collectAsState()
 
     LaunchedEffect(status) {
-        if (status == ClientStatus.Connected) paired = true
+        if (status == ClientStatus.Connected) {
+            paired = true
+            pairingOpen = false
+        }
     }
 
     LaunchedEffect(pending, localNetworkGranted) {
-        if (!localNetworkGranted) return@LaunchedEffect
         val uri = pending ?: return@LaunchedEffect
+        pairingOpen = true
+        if (!localNetworkGranted) return@LaunchedEffect
         Whale.pendingPair.value = null
         runCatching { client.pair(PairingPayload.parse(uri)) }
     }
 
     Box(Modifier.fillMaxSize()) {
-        if (!paired) {
-            ConnectScreen(
-                client = client,
-                onConnected = { paired = true },
-                localNetworkGranted = localNetworkGranted,
-                requestLocalNetwork = requestLocalNetwork,
-            )
-        } else {
-            HomeScreen(client = client, onUnpaired = { paired = false })
+        HomeScreen(
+            client = client,
+            paired = paired,
+            onUnpaired = { paired = false },
+            onOpenPairing = { pairingOpen = true },
+        )
+        if (pairingOpen) {
+            Surface(
+                color = WhaleColors.current.bg,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                ConnectScreen(
+                    client = client,
+                    onConnected = {
+                        paired = true
+                        pairingOpen = false
+                    },
+                    onClose = { pairingOpen = false },
+                    localNetworkGranted = localNetworkGranted,
+                    requestLocalNetwork = requestLocalNetwork,
+                )
+            }
         }
     }
 }
@@ -302,6 +320,7 @@ fun WhaleRoot(client: WhaleClient) {
 private fun ConnectScreen(
     client: WhaleClient,
     onConnected: () -> Unit,
+    onClose: () -> Unit,
     localNetworkGranted: Boolean,
     requestLocalNetwork: () -> Unit,
 ) {
@@ -332,6 +351,10 @@ private fun ConnectScreen(
 
     LaunchedEffect(status) {
         if (status == ClientStatus.Connected) onConnected()
+    }
+
+    androidx.activity.compose.BackHandler(enabled = true) {
+        if (scanOpen) scanOpen = false else onClose()
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -421,6 +444,16 @@ private fun ConnectScreen(
             Text(error ?: "", color = WhaleColors.current.danger, fontSize = 12.sp)
         }
     }
+
+        TextButton(
+            onClick = onClose,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 8.dp, top = 4.dp),
+        ) {
+            Text("‹ 返回主菜单", color = WhaleColors.current.text, fontSize = 14.sp)
+        }
 
         if (scanOpen) {
             ScanScreen(

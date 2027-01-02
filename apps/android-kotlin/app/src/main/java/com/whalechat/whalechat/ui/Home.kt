@@ -49,7 +49,12 @@ import com.whalechat.whalechat.protocol.effectiveLanguage
 
 /** 首页：底部五个 Tab —— 聊天 / 联系人 / 动态 / 日历 / 我的。 */
 @Composable
-fun HomeScreen(client: WhaleClient, onUnpaired: () -> Unit) {
+fun HomeScreen(
+    client: WhaleClient,
+    paired: Boolean,
+    onUnpaired: () -> Unit,
+    onOpenPairing: () -> Unit,
+) {
     var tab by remember { mutableStateOf(0) }
     // 深链 whale://shot/space|contacts|calendar|mine|chat 直接切到对应 tab（diary 兼容旧链接）
     val shot by Whale.shotPage.collectAsState()
@@ -101,6 +106,29 @@ fun HomeScreen(client: WhaleClient, onUnpaired: () -> Unit) {
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            if (!paired) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(WhaleColors.current.accent.copy(alpha = 0.12f))
+                        .clickable { onOpenPairing() }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "未连接电脑 · 当前显示本地数据",
+                        fontSize = 12.sp,
+                        color = WhaleColors.current.text,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "扫码配对 ›",
+                        fontSize = 12.sp,
+                        color = WhaleColors.current.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
             Box(Modifier.weight(1f)) {
                 when (tab) {
                     0 -> ChatListTab(client) { openChatId = it }
