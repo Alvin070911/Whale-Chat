@@ -116,7 +116,7 @@ AI 功能需要另外安装 **DSH Desktop** 与鲸聊插件，见下文。
 | [v1.1.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.1.0) | 2026-12-26 | 日历/任务/提醒、到点提醒与早报、Android 正式签名 | Apache 2.0（重新发布） |
 | [v1.0.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.0.0) | 2026-12-11 | 首发 | Apache 2.0（重新发布） |
 
-> 各版本完整更新内容见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/版本更新.md](docs/版本更新.md)。
+> v2.1.0 候选版本（DeepSeek 状态、自动说说、导出优化、完整备份迁移、Markdown 渲染）正在审核中，尚未发布；完整更新内容见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/版本更新.md](docs/版本更新.md)。
 
 ## 快速开始
 

@@ -143,7 +143,7 @@ export interface PendingRestore {
 export function currentAppVersion(): string {
   const raw = (process.env.WHALECHAT_VERSION ?? "").trim();
   if (/^\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(raw)) return raw;
-  return "2.0.0";
+  return "2.1.0";
 }
 
 /** 递归剔除设置里已知的密钥字段；DeepSeek 密钥本身单独存放在文件，不写入 settings.json。 */

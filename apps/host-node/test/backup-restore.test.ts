@@ -168,7 +168,7 @@ describe("完整备份创建与恢复（端到端）", () => {
 
     const inspected = await api(target, "POST", "/backup/inspect", { file: targetFile });
     expect(inspected.status).toBe(200);
-    expect(inspected.body).toMatchObject({ ok: true, encrypted: true, compatible: true, appVersion: "2.0.0" });
+    expect(inspected.body).toMatchObject({ ok: true, encrypted: true, compatible: true, appVersion: "2.1.0" });
     expect(inspected.body.includes.deviceIdentity).toBe(true);
 
     // 错误密码：不改动当前数据。
@@ -223,7 +223,7 @@ describe("完整备份创建与恢复（端到端）", () => {
     expect(restored.apiToken).not.toBe(sourceToken);
     const health = await api(restored, "GET", "/health");
     expect(health.body.restore).toMatchObject({ previousDir: status.body.lastRestore.previousDir });
-    expect(health.body.appVersion).toBe("2.0.0");
+    expect(health.body.appVersion).toBe("2.1.0");
 
     // 会话/消息/人格。
     const conversations = restored.store.conversations();
@@ -481,7 +481,7 @@ describe("完整备份创建与恢复（端到端）", () => {
     const status = await api(host, "GET", "/backup/status");
     expect(status.status).toBe(200);
     expect(status.body).toMatchObject({ ok: true, busy: null, pending: false, staged: null });
-    expect(status.body.appVersion).toBe("2.0.0");
+    expect(status.body.appVersion).toBe("2.1.0");
     // 备份创建后，discard 只能删除 tmp 下的备份文件，不能删任意路径。
     const created = await api(host, "POST", "/backup/create", { password: PASSWORD, includeDeviceIdentity: false });
     expect(created.status).toBe(200);
@@ -501,7 +501,7 @@ describe("完整备份创建与恢复（端到端）", () => {
     const restoreDir = path.join(root, "restore");
     mkdirSync(path.join(restoreDir, "staging-deadbeef"), { recursive: true });
     writeFileSync(path.join(restoreDir, "pending.json"), JSON.stringify({
-      id: "deadbeef", stagingDir: "staging-deadbeef", createdAt: Date.now(), backup: { appVersion: "2.0.0" },
+      id: "deadbeef", stagingDir: "staging-deadbeef", createdAt: Date.now(), backup: { appVersion: "2.1.0" },
     }));
     expect(readPendingRestore(paths)).not.toBeNull();
     const outcome = applyPendingRestore(paths);

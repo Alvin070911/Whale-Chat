@@ -1144,7 +1144,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                         deviceId = deviceId,
                         name = prefs.deviceName,
                         platform = "android",
-                        appVersion = "2.0.0",
+                        appVersion = "2.1.0",
                         since = prefs.hostSyncCursor,
                         clientNonceBase64 = Base64.encode(clientNonce),
                         proofBase64 = Base64.encode(proof),

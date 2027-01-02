@@ -88,7 +88,7 @@ object Wire {
         deviceName: String,
         publicKeyBase64: String,
         clientNonceBase64: String,
-        appVersion: String = "2.0.0",
+        appVersion: String = "2.1.0",
     ): String =
         frame(
             "pair.request",

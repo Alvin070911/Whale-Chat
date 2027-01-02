@@ -15,7 +15,19 @@
 
 ---
 
-## 2.0.0（待发布）
+## 2.1.0（待发布）
+
+> 功能与体验更新版本；安全握手与配对协议未变，覆盖升级保留现有配对；Windows 安装包仍未签名；Android versionCode 14。
+
+- 版本：桌面 / 主机 / 安装包 **2.1.0**；Android versionName **2.1.0**、versionCode **14**。
+- 大肥鱼自动发说说（#3）：DSH 插件默认每天 1 条、最短间隔 4 小时、安静时段 23–07、仅主机在线、重启按当天记录去重；桌面「设置 → AI → 行为」可调/关闭；聊天中“发个说说/发条动态/写条说说/发朋友圈”等明确指令可靠发布并只回短确认，指令原文不入聊天；主机创建说说后广播 SSE/WS，桌面空间与 Android 动态刷新显示。
+- DeepSeek 服务状态（#2）：主机读取 `status.deepseek.com` 官方状态接口（ETag、轮询、超时、退避、新鲜度校验）；桌面与 Android AI 聊天标题旁状态徽标、非正常状态公告框、手动刷新、点击打开状态页；状态未知不伪装正常；自绘 SVG 图标入库，不使用 Emoji；不阻塞聊天。
+- 聊天记录导出（#4）：桌面端多选 ZIP / Markdown / 长图；ZIP 含 聊天记录.md、聊天记录长图.png、assets/；单独 Markdown 内嵌图片与缩略图；修复图片/表情包/链接卡片在 Markdown 与长图中缺失；通过主进程安全 IPC 读取媒体（`/media` 维持无 CORS）；导出改为当前会话完整历史；长图 Canvas 上限与资源大小/数量限制、可定位错误。
+- 完整备份与换电脑迁移（#5）：`设置 → 连接与更新` 一键 `.whalebackup`（DB 快照、media、settings、人格/全局配置、日历缓存）；密码加密 scrypt + AES-256-GCM 分块认证；API 密钥默认排除，仅加密且勾选时包含 DeepSeek key；身份/TLS 仅加密且勾选时包含；恢复前校验版本/密码/完整性/DB/媒体引用，仅写 staging，失败不改现有数据；确认后备份当前数据到 `restore/previous-*` 再重启换入；桌面面板含校验摘要、确认、重启/放弃。
+- 对话 Markdown（#8）：桌面 react-markdown + GFM 渲染表格/粗体/标题/列表/引用/代码/链接；Android 零依赖 Markdown 渲染与 `SelectionContainer` 选择；消息可选中复制（Android 标题栏「多选」保留批量删除）；主机对 Markdown 消息跳过链接卡片/直链拆分；插件与人格允许并保留 Markdown（不再删除表格/标题/列表/粗体/代码块）；禁用原始 HTML、仅 http/https 链接、不自动加载远程图片；普通纯文本与链接卡片保持原逻辑。
+- 发布流程：Windows 签名保持可选（无证书时发布未签名包，`latest.json` 含 `unsigned: true`）；Android 正式签名强制；Release workflow 新增 Ubuntu 完整测试 `verify` 任务，Windows 任务运行 protocol、Host TLS/WSS 子集与 desktop 测试；修复 Windows 数据目录测试路径与新版 apksigner 指纹解析；发布说明与版本号同步到 2.1.0。
+- 已知限制：Windows 安装包未签名；Android 暂无聊天导出/完整备份；`.md` 附件内嵌预览未实现；未做真实 DSH 联调与真机 GUI 走查。
+## 2.0.0（2027-01-02）
 
 > 安全与恢复修复版本，主版本升级。旧版 Android 与新版 Host 的握手不兼容；Windows Host 与 Android 必须同时升级，之后重新扫描二维码配对。不得复用已存在的 v1.4.0 tag。
 
