@@ -234,6 +234,7 @@ export default function CalendarPage({
         </div>
       </div>
 
+      <div className="cal-body">
       <section className="cal-section">
         <div className="cal-section-head">
           <div className="cal-section-title">
@@ -401,6 +402,7 @@ export default function CalendarPage({
           </div>
         )}
       </section>
+      </div>
 
       {preview && (
         <div className="backdrop" onClick={() => setPreview(null)}>
