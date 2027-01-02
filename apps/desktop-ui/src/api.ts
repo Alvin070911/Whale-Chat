@@ -47,7 +47,16 @@ declare global {
       onVideoProgress(handler: (payload: { jobId?: string; timeMs?: number }) => void): () => void;
       dshPlugin(action: "status" | "install" | "remove"): Promise<{
         ok: boolean;
-        status?: { installed: boolean; enabled: boolean; path: string; profile: string };
+        status?: {
+          installed: boolean;
+          enabled: boolean;
+          path: string;
+          profile: string;
+          /** 已安装副本是否落后于当前安装包内置插件（按文件指纹判断） */
+          updateAvailable?: boolean;
+          bundledVersion?: string;
+          installedVersion?: string | null;
+        };
         output?: string;
         reason?: string;
       }>;

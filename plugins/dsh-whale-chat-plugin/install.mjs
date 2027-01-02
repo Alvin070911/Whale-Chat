@@ -6,7 +6,8 @@
  *   node install.mjs --remove   卸载
  *   node install.mjs --status   看装没装
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +42,47 @@ function assertPackaged() {
   if (!existsSync(join(here, patch))) throw new Error('找不到 patch 文件：' + patch);
 }
 
+const PLUGIN_FILES = ['package.json', 'index.js', 'cordis.patch.yml', 'README.md'];
+
+/** 列出安装脚本会复制的插件文件（用于判断已安装副本是否落后于当前安装包）。 */
+function collectPluginFiles(root) {
+  const out = [];
+  for (const name of PLUGIN_FILES) {
+    if (existsSync(join(root, name))) out.push(name);
+  }
+  const asr = join(root, 'asr');
+  if (existsSync(asr)) {
+    const walk = (dir, rel) => {
+      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const relPath = rel ? rel + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) walk(join(dir, entry.name), relPath);
+        else if (entry.isFile()) out.push('asr/' + relPath);
+      }
+    };
+    walk(asr, '');
+  }
+  return out.sort();
+}
+
+function pluginFingerprint(root) {
+  const hash = createHash('sha256');
+  for (const rel of collectPluginFiles(root)) {
+    hash.update(rel);
+    hash.update('\0');
+    hash.update(readFileSync(join(root, rel)));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+function readVersion(root) {
+  try {
+    return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null;
+  } catch {
+    return null;
+  }
+}
 function isEnabled(json) {
   return (json?.dsh?.profile?.bundles ?? []).includes(PACKAGE_NAME);
 }
@@ -64,11 +106,23 @@ const action = process.argv.includes('--remove')
 const json = readManifest();
 
 if (action === 'status') {
+  const installed = existsSync(target);
+  let updateAvailable = false;
+  if (installed) {
+    try {
+      updateAvailable = pluginFingerprint(here) !== pluginFingerprint(target);
+    } catch {
+      updateAvailable = true;
+    }
+  }
   console.log(JSON.stringify({
     profile,
-    installed: existsSync(target),
+    installed,
     enabled: isEnabled(json),
     path: target,
+    bundledVersion: readVersion(here),
+    installedVersion: installed ? readVersion(target) : null,
+    updateAvailable,
   }, null, 2));
   process.exit(0);
 }

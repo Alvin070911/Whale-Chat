@@ -183,6 +183,7 @@ export default function SettingsDialog({
   onPrefs,
   onToast,
   onStickersChanged,
+  pluginNeedsRestart = false,
   inline = false,
 }: {
   health: Health | null;
@@ -193,6 +194,8 @@ export default function SettingsDialog({
   onToast: (text: string) => void;
   /** 表情包加删后通知外面：输入框面板和消息渲染都跟着刷新 */
   onStickersChanged?: () => void;
+  /** 桌面端已把新版插件文件同步进 DSH profile，等待重启 DSH Desktop */
+  pluginNeedsRestart?: boolean;
   /** 作为整页使用时不套弹窗外壳 */
   inline?: boolean;
   initialTab?: Tab;
@@ -293,7 +296,16 @@ const [busy, setBusy] = useState(false);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logOpen, setLogOpen] = useState(false);
   const [updating, setUpdating] = useState(false);
-  const [dshPlugin, setDshPlugin] = useState<{ installed: boolean; enabled: boolean; error?: string } | null>(null);
+  const [dshPlugin, setDshPlugin] = useState<{
+    installed: boolean;
+    enabled: boolean;
+    error?: string;
+    updateAvailable?: boolean;
+    bundledVersion?: string;
+    installedVersion?: string | null;
+  } | null>(null);
+  /** 本页刚点过安装/更新：等 DSH Desktop 重启 */
+  const [pluginUpdated, setPluginUpdated] = useState(false);
   const [storage, setStorage] = useState<{ mediaCount: number; dirBytes: number; dbBytes: number; orphanCount: number; orphanBytes: number } | null>(null);
   const [holidayInfo, setHolidayInfo] = useState<HolidayInfo | null>(null);
   // 打开设置就会读一次状态：先按「读取中」展示，避免闪一下「读不到」
@@ -1104,35 +1116,42 @@ const [busy, setBusy] = useState(false);
                       ? "检查中…"
                       : dshPlugin.error
                         ? "检测不到：" + dshPlugin.error
-                        : health?.pluginOnline
-                          ? "已安装 · 在线"
-                          : dshPlugin.enabled
-                            ? "已安装（等 DSH 重启 / 插件未连上）"
-                          : dshPlugin.installed
-                            ? "已拷贝，未启用"
-                            : "未安装"}
+                        : dshPlugin.updateAvailable
+                          ? "插件需要更新（当前安装包内置新版）"
+                          : dshPlugin?.installed && (pluginNeedsRestart || pluginUpdated)
+                            ? "已更新，重启 DSH Desktop 后生效"
+                            : health?.pluginOnline
+                              ? "已安装 · 在线"
+                              : dshPlugin.enabled
+                                ? "已安装（等 DSH 重启 / 插件未连上）"
+                              : dshPlugin.installed
+                                ? "已拷贝，未启用"
+                                : "未安装"}
                   </span>
                   <div className="row">
                     <button
                       className="btn"
                       onClick={async () => {
+                        const wasInstalled = Boolean(dshPlugin?.installed);
                         const result = await window.whale?.dshPlugin("install");
                         if (result?.ok) {
-                          onToast("插件已装好，重启 DSH Desktop 生效");
+                          setPluginUpdated(true);
+                          onToast(wasInstalled ? "插件已更新，重启 DSH Desktop 生效" : "插件已装好，重启 DSH Desktop 生效");
                           const next = await window.whale?.dshPlugin("status");
                           if (next?.status) setDshPlugin(next.status);
                         } else {
-                          onToast("安装失败：" + (result?.reason ?? ""));
+                          onToast((wasInstalled ? "更新失败：" : "安装失败：") + (result?.reason ?? ""));
                         }
                       }}
                     >
-                      安装
+                      {dshPlugin?.updateAvailable ? "更新" : "安装"}
                     </button>
                     <button
                       className="btn"
                       onClick={async () => {
                         const result = await window.whale?.dshPlugin("remove");
                         if (result?.ok) {
+                          setPluginUpdated(false);
                           onToast("插件已卸载");
                           const next = await window.whale?.dshPlugin("status");
                           if (next?.status) setDshPlugin(next.status);

@@ -152,8 +152,16 @@ export default function App() {
   const [pairing, setPairing] = useState<PairingState | null>(null);
   const [unreadByChat, setUnreadByChat] = useState<Record<string, number>>({});
   const [failedSends, setFailedSends] = useState<{ id: string; chatId: string; text: string }[]>([]);
-  const [dshPlugin, setDshPlugin] = useState<{ installed: boolean; enabled: boolean } | null>(null);
+  const [dshPlugin, setDshPlugin] = useState<{
+    installed: boolean;
+    enabled: boolean;
+    updateAvailable?: boolean;
+    bundledVersion?: string;
+    installedVersion?: string | null;
+  } | null>(null);
   const [pluginBannerDismissed, setPluginBannerDismissed] = useState(false);
+  /** 已把新版插件文件复制进 DSH profile；DSH Desktop 需重启才会加载新代码 */
+  const [pluginNeedsRestart, setPluginNeedsRestart] = useState(false);
   const [shotTab, setShotTab] = useState<"look" | "deco" | "ai" | "notify" | "calendar" | undefined>(undefined);
   const [pluginInstalling, setPluginInstalling] = useState(false);
   const [active, setActive] = useState("chat");
@@ -616,12 +624,38 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    window.whale?.dshPlugin("status")
-      .then((result) => {
-        if (result?.status) setDshPlugin(result.status);
-      })
-      .catch(() => undefined);
-  }, []);
+    (async () => {
+      try {
+        const first = await window.whale?.dshPlugin("status");
+        let status = first?.status;
+        // 升级鲸聊后，DSH profile 里已安装的插件可能还是旧代码（同版本号也算旧）。
+        // 已安装时自动把当前安装包内置的新插件文件同步过去，并提示重启 DSH Desktop。
+        if (status?.installed && status.updateAvailable) {
+          const installed = await window.whale?.dshPlugin("install");
+          if (installed?.ok) {
+            const refreshed = await window.whale?.dshPlugin("status");
+            status = refreshed?.status ?? status;
+            setPluginNeedsRestart(true);
+            showToast("DSH 插件已更新，请重启 DSH Desktop 后生效");
+          } else {
+            showToast("DSH 插件更新失败：" + (installed?.reason ?? ""));
+          }
+        }
+        if (status) setDshPlugin(status);
+      } catch {
+        // 检测失败不影响聊天
+      }
+    })();
+  }, [showToast]);
+
+  // 如果更新插件时 DSH 没在线，后续它启动/重连即已加载新插件，不必再提示重启。
+  const lastPluginOnlineRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const online = health?.pluginOnline === true;
+    const prev = lastPluginOnlineRef.current;
+    lastPluginOnlineRef.current = online;
+    if (pluginNeedsRestart && prev === false && online) setPluginNeedsRestart(false);
+  }, [health?.pluginOnline, pluginNeedsRestart]);
 
   useEffect(() => {
     (async () => {
@@ -1255,16 +1289,20 @@ export default function App() {
                   {isAI && (
                     <span
                       className={
-                        "pill" + (dshPlugin && !dshPlugin.installed ? " warn" : health?.pluginOnline ? " ok" : " warn")
+                        "pill" + (dshPlugin && (!dshPlugin.installed || dshPlugin.updateAvailable) ? " warn" : health?.pluginOnline ? " ok" : " warn")
                       }
                     >
                       {dshPlugin && !dshPlugin.installed
                         ? "未安装插件"
-                        : health?.pluginOnline
-                          ? "插件在线"
-                          : dshPlugin?.enabled
-                            ? "插件离线"
-                            : "缺 DSH 插件"}
+                        : dshPlugin?.updateAvailable
+                          ? "插件需更新"
+                          : pluginNeedsRestart
+                            ? "插件待重启"
+                            : health?.pluginOnline
+                              ? "插件在线"
+                              : dshPlugin?.enabled
+                                ? "插件离线"
+                                : "缺 DSH 插件"}
                     </span>
                   )}
                   {!isAI && !health?.phoneOnline && <span className="pill warn">离线</span>}
@@ -1335,27 +1373,45 @@ export default function App() {
               </div>
             </header>
 
-            {conversation?.kind === "ai" && dshPlugin && !dshPlugin.installed && (
+            {conversation?.kind === "ai" && dshPlugin && (!dshPlugin.installed || dshPlugin.updateAvailable) && (
               <div className="plugin-banner">
-                <span className="plugin-banner-text">要安装插件（DeepSeek Harness）</span>
+                <span className="plugin-banner-text">
+                  {dshPlugin.installed ? "要更新插件（DeepSeek Harness）" : "要安装插件（DeepSeek Harness）"}
+                </span>
                 <button
                   className="plugin-banner-btn"
                   disabled={pluginInstalling}
                   onClick={async () => {
                     setPluginInstalling(true);
+                    const wasInstalled = dshPlugin.installed;
                     try {
-                      await window.whale?.dshPlugin("install");
+                      const installed = await window.whale?.dshPlugin("install");
+                      if (!installed?.ok) {
+                        showToast("插件更新失败：" + (installed?.reason ?? ""));
+                        return;
+                      }
                       const result = await window.whale?.dshPlugin("status");
                       if (result?.status) setDshPlugin(result.status);
-                      showToast("插件已安装，重启 DSH Desktop 后生效");
+                      setPluginNeedsRestart(true);
+                      showToast(wasInstalled ? "插件已更新，重启 DSH Desktop 后生效" : "插件已安装，重启 DSH Desktop 后生效");
                     } catch (error) {
-                      showToast("安装失败：" + (error instanceof Error ? error.message : String(error)));
+                      showToast("插件安装失败：" + (error instanceof Error ? error.message : String(error)));
                     } finally {
                       setPluginInstalling(false);
                     }
                   }}
                 >
-                  {pluginInstalling ? "安装中…" : "安装"}
+                  {pluginInstalling
+                    ? dshPlugin.installed ? "更新中…" : "安装中…"
+                    : dshPlugin.installed ? "更新" : "安装"}
+                </button>
+              </div>
+            )}
+            {conversation?.kind === "ai" && pluginNeedsRestart && (
+              <div className="plugin-banner">
+                <span className="plugin-banner-text">DSH 插件已更新，重启 DSH Desktop 后自动说说 / Markdown 等新功能生效</span>
+                <button className="plugin-banner-btn" onClick={() => setPluginNeedsRestart(false)}>
+                  知道了
                 </button>
               </div>
             )}
@@ -1684,6 +1740,7 @@ export default function App() {
             onToast={showToast}
             onEditPersona={() => setPersonaOpen(true)}
             onStickersChanged={handleStickersChanged}
+            pluginNeedsRestart={pluginNeedsRestart}
           />
         )}
 
@@ -1795,6 +1852,7 @@ export default function App() {
           onPrefs={setPrefs}
           onToast={showToast}
           onEditPersona={() => setPersonaOpen(true)}
+          pluginNeedsRestart={pluginNeedsRestart}
         />
       )}
 
