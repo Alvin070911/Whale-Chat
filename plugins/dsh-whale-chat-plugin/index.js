@@ -1136,13 +1136,48 @@ export function resolveSourceLanguage(text, providedSourceLang, targetLang = '')
   return detectSourceLanguage(text, targetLang);
 }
 
+/** 把代码块与行内代码替换成等长空格，保留原文长度/换行，用于忽略代码里的控制标记。 */
+export function maskCodeForMarkers(raw) {
+  return String(raw ?? '')
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/[^\n]/g, ' '))
+    .replace(/~~~[\s\S]*?~~~/g, (block) => block.replace(/[^\n]/g, ' '))
+    .replace(/`[^`\n]*`/g, (span) => ' '.repeat(span.length));
+}
+
+/** 移除代码区域之外匹配到的标记，返回其余正文（保持代码块内容不变）。 */
+function removeOutsideMatches(source, regexes) {
+  const masked = maskCodeForMarkers(source);
+  const ranges = [];
+  for (const re of regexes) {
+    for (const match of masked.matchAll(re)) {
+      const start = match.index ?? 0;
+      ranges.push([start, start + match[0].length]);
+    }
+  }
+  ranges.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    if (start < cursor) continue;
+    out += source.slice(cursor, start) + ' ';
+    cursor = end;
+  }
+  return out + source.slice(cursor);
+}
+
 /**
  * 这一轮该不该说话。
  * 模型想不出该接什么、或者对方只是收尾（晚安→晚安→晚安），就只回 [Skip]，
  * 插件这边一条消息都不发，别让两个人互相复读。
  */
 export function shouldSkipReply(raw) {
-  return /\[\s*(?:skip|跳过|不回复|别回)\s*\]/i.test(String(raw ?? ''));
+  const text = String(raw ?? '');
+  // 代码块 / 行内代码里的 [Skip] 只是示例文本（例如 Markdown 自我介绍里写“没啥说的就 [Skip]”），
+  // 不能当作控制指令；先遮掉代码区域再匹配。整条回复本身就是被反引号包住的 [Skip] 仍算跳过。
+  const masked = maskCodeForMarkers(text);
+  if (/\[\s*(?:skip|跳过|不回复|别回)\s*\]/i.test(masked)) return true;
+  const bare = text.trim().replace(/^[`"'“”‘’\s]+|[`"'“”‘’\s]+$/g, '');
+  return /^\[\s*(?:skip|跳过|不回复|别回)\s*\]$/i.test(bare);
 }
 
 /**
@@ -1221,18 +1256,22 @@ export function planOutgoing(raw) {
   const imageRe = /\[(?:图|画)[:：]\s*([^\]]+)\]/g;
   const stickerRe = /\[(?:表情|表情包|sticker)[:：]\s*([^\]]+)\]/g;
 
-  const voice = [...source.matchAll(voiceRe)].map((m) => m[1].trim()).filter(Boolean);
-  const image = [...source.matchAll(imageRe)].map((m) => m[1].trim()).filter(Boolean);
-  const rest = source.replace(voiceRe, ' ').replace(imageRe, ' ');
+  // Markdown 行内代码/代码块里的 [说:…] / [图:…] / [表情:…] 是示例内容，不是发送指令。
+  const search = maskCodeForMarkers(source);
+  const voice = [...search.matchAll(voiceRe)].map((m) => m[1].trim()).filter(Boolean);
+  const image = [...search.matchAll(imageRe)].map((m) => m[1].trim()).filter(Boolean);
+  const rest = removeOutsideMatches(source, [voiceRe, imageRe]);
 
   const parts = [];
   let cursor = 0;
-  for (const match of rest.matchAll(stickerRe)) {
-    const before = rest.slice(cursor, match.index).trim();
+  const restSearch = maskCodeForMarkers(rest);
+  for (const match of restSearch.matchAll(stickerRe)) {
+    const start = match.index ?? 0;
+    const before = rest.slice(cursor, start).trim();
     if (before) parts.push({ kind: 'text', text: before });
     const name = (match[1] ?? '').trim();
     if (name) parts.push({ kind: 'sticker', name });
-    cursor = match.index + match[0].length;
+    cursor = start + match[0].length;
   }
   const tail = rest.slice(cursor).trim();
   if (tail) parts.push({ kind: 'text', text: tail });
@@ -4132,7 +4171,7 @@ let chatMessageQueueRunning = false;
     const response = await apiFetch(api + '/plugin/hello', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.5.0' }),
+      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.5.1' }),
     });
     if (!response.ok) throw new Error('hello ' + response.status);
     return response.json();

@@ -497,7 +497,7 @@ describe("e2e：聊天里创建日历 + 查询注入", () => {
     });
     await h.waitOnline();
     // 版本 0.5.0：hello 里要带上
-    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.5.0" });
+    expect(h.requests.find((r) => r.path === "/plugin/hello").body).toEqual({ name: "dsh-whale-chat", version: "0.5.1" });
 
     h.sendUserText("ai:default", "明天有什么安排？顺便提醒我明天晚上九点吃药");
     const firstPrompt = await h.waitPrompt((p) => p.index === 0);

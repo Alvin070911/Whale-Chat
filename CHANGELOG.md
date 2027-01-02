@@ -26,7 +26,8 @@
 - 完整备份与换电脑迁移（#5）：`设置 → 连接与更新` 一键 `.whalebackup`（DB 快照、media、settings、人格/全局配置、日历缓存）；密码加密 scrypt + AES-256-GCM 分块认证；API 密钥默认排除，仅加密且勾选时包含 DeepSeek key；身份/TLS 仅加密且勾选时包含；恢复前校验版本/密码/完整性/DB/媒体引用，仅写 staging，失败不改现有数据；确认后备份当前数据到 `restore/previous-*` 再重启换入；桌面面板含校验摘要、确认、重启/放弃。
 - 对话 Markdown（#8）：桌面 react-markdown + GFM 渲染表格/粗体/标题/列表/引用/代码/链接；Android 零依赖 Markdown 渲染与 `SelectionContainer` 选择；消息可选中复制（Android 标题栏「多选」保留批量删除）；主机对 Markdown 消息跳过链接卡片/直链拆分；插件与人格允许并保留 Markdown（不再删除表格/标题/列表/粗体/代码块）；禁用原始 HTML、仅 http/https 链接、不自动加载远程图片；普通纯文本与链接卡片保持原逻辑。
 - 发布流程：Windows 签名保持可选（无证书时发布未签名包，`latest.json` 含 `unsigned: true`）；Android 正式签名强制；Release workflow 新增 Ubuntu 完整测试 `verify` 任务，Windows 任务运行 protocol、Host TLS/WSS 子集与 desktop 测试；修复 Windows 数据目录测试路径与新版 apksigner 指纹解析；发布说明与版本号同步到 2.1.0。
-- DSH 插件升级兼容：插件包版本升至 **0.5.0**；桌面端启动时检查已安装插件版本（低于 0.5.0 或文件内容不同都算旧），在 AI 聊天顶部（与安装插件相同位置）显示“DSH 插件需要更新（v旧 → v新）”并提供「更新」按钮，点击更新后提示重启 DSH Desktop；设置页显示插件版本、更新状态与更新按钮。修复从 v2.0.0 升级后插件仍是旧代码、自动说说与 Markdown 保留不生效的问题；新增安装状态测试。
+- DSH 插件升级兼容：插件包版本升至 **0.5.1**；桌面端启动时检查已安装插件版本（低于 0.5.1 或文件内容不同都算旧），在 AI 聊天顶部（与安装插件相同位置）显示“DSH 插件需要更新（v旧 → v新）”并提供「更新」按钮，点击更新后提示重启 DSH Desktop；设置页显示插件版本、更新状态与更新按钮。修复从 v2.0.0 升级后插件仍是旧代码、自动说说与 Markdown 保留不生效的问题；新增安装状态测试。
+- 修复 Markdown 控制标记误判：`shouldSkipReply` 与 `planOutgoing` 忽略围栏代码块和行内代码区域，代码块里的 `[Skip]` 不再导致整条回复被丢弃，行内代码里的 `[说:…]` / `[图:…]` / `[表情:…]` 不再被当作真实指令；新增 Markdown 自述回归测试。
 - 已知限制：Windows 安装包未签名；Android 暂无聊天导出/完整备份；`.md` 附件内嵌预览未实现；未做真实 DSH 联调与真机 GUI 走查。
 ## 2.0.0（2027-01-02）
 

@@ -53,7 +53,7 @@ describe("install.mjs：已安装插件文件更新检测", () => {
     const before = readStatus(profile);
     expect(before.installed).toBe(true);
     expect(before.updateAvailable).toBe(true);
-    expect(before.bundledVersion).toBe("0.5.0");
+    expect(before.bundledVersion).toBe("0.5.1");
 
     runInstall(profile);
     const after = readStatus(profile);

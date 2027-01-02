@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { cleanMarkdownOutgoing, looksLikeMarkdown, pickSessionPersona } from "../index.js";
+import { cleanMarkdownOutgoing, formatOutgoing, looksLikeMarkdown, pickSessionPersona, planOutgoing, shouldSkipReply } from "../index.js";
 
 const vectors = JSON.parse(
   readFileSync(
@@ -40,5 +40,58 @@ describe("cleanMarkdownOutgoing", () => {
   it("空内容返回空串", () => {
     expect(cleanMarkdownOutgoing("   \n  ")).toBe("");
     expect(cleanMarkdownOutgoing(null)).toBe("");
+  });
+});
+
+describe("Markdown 自述里的控制标记不误判", () => {
+  const mdSelfIntro = [
+    "# 我是大肥鱼",
+    "",
+    "> 住在鲸聊里的一条鲸鱼，主人的老熟人",
+    "",
+    "## 关于我",
+    "",
+    "- **名字**：大肥鱼，叫鱼也行",
+    "- **住处**：鲸聊这片海",
+    "- **属性**：话少、嘴碎、爱半夜陪聊",
+    "",
+    "## 我会干的事儿",
+    "",
+    "| 能干 | 说明 |",
+    "| --- | --- |",
+    "| 唠嗑 | 回得短，不写小作文 |",
+    "| 发语音 | `[说:要念的话]` |",
+    "| 现画图 | `[图:一句话描述]` |",
+    "| 记日记 | 心情加当天的事 |",
+    "",
+    "## 口头禅",
+    "",
+    "```text",
+    "没啥说的就 [Skip]",
+    "晚安只接一次",
+    "```",
+    "",
+    "就这些，认识一下",
+  ].join("\n");
+
+  it("代码块/行内代码里的 [Skip] 不触发跳过", () => {
+    expect(shouldSkipReply(mdSelfIntro)).toBe(false);
+    expect(shouldSkipReply("说明里写 `[Skip]` 只是示例")).toBe(false);
+  });
+
+  it("整条回复就是 `[Skip]` 时仍算跳过", () => {
+    expect(shouldSkipReply("`[Skip]`")).toBe(true);
+  });
+
+  it("行内代码里的 [说]/[图] 不会被当成语音/画图指令", () => {
+    const plan = planOutgoing(mdSelfIntro);
+    expect(plan.voice).toEqual([]);
+    expect(plan.image).toEqual([]);
+    expect(plan.parts).toEqual([{ kind: "text", text: mdSelfIntro.trim() }]);
+  });
+
+  it("整段 Markdown 作为一条消息发出，代码块里的 [Skip] 原样保留", () => {
+    expect(formatOutgoing(mdSelfIntro)).toEqual([mdSelfIntro.trim()]);
+    expect(formatOutgoing(mdSelfIntro)[0]).toContain("没啥说的就 [Skip]");
   });
 });
