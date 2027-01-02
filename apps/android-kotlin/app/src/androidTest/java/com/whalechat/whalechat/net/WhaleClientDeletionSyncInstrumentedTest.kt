@@ -400,7 +400,7 @@ class WhaleClientDeletionSyncInstrumentedTest {
                 name = "Test Host",
             )
             client.pair(payload)
-            assertTrue("pair after unpair did not send pair.request", firstPairRequest.await(20, TimeUnit.SECONDS))
+            assertTrue("pair after unpair did not send pair.request; clientError=${client.error.value}; status=${client.status.value}; requests=${server.requestCount}; host=${prefs.host}; port=${prefs.port}; pinValid=${HostCertificatePinning.isValidFingerprint(prefs.tlsCertSha256Fingerprint)}", firstPairRequest.await(20, TimeUnit.SECONDS))
 
             val mismatchDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             while (client.error.value?.contains("公钥与配对二维码不一致") != true &&
