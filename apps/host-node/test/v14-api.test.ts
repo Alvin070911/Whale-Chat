@@ -401,3 +401,68 @@ describe("v1.4 API：会话字段 / 人格题 / 翻译", () => {
     expect(String(refreshed.body.lastError ?? "")).toContain("404");
   });
 });
+
+describe("聊天记录全量导出字段（桌面端导出 #4）", () => {
+  it("/export?format=json&chatId= 按会话返回完整消息：含 replyTo、seq、status 与 payload.segments", async () => {
+    const { host, call } = await boot();
+    const created = await call("POST", "/conversations", { title: "导出测试" });
+    const chatId = created.body.conversation.id as string;
+    const other = await call("POST", "/conversations", { title: "其他会话" });
+    const otherId = other.body.conversation.id as string;
+    const first = await host.sendText("导出第一条", { chatId });
+    const second = await host.sendText("回复第一条", { chatId, replyTo: first.id });
+    await host.sendText("不应出现在本会话", { chatId: otherId });
+    host.store.insertImported({
+      id: "m_seg_export",
+      chatId,
+      sender: "dsh",
+      ts: first.ts + 10,
+      type: "text",
+      payload: {
+        type: "text",
+        text: "看 https://example.com/a",
+        segments: [
+          { type: "text", text: "看 " },
+          { type: "link", card: { url: "https://example.com/a", domain: "example.com", siteName: "示例站", kind: "web", title: "示例", description: "描述", imageMediaId: null } },
+        ],
+      },
+    });
+
+    const exported = await call("GET", "/export?format=json&chatId=" + encodeURIComponent(chatId));
+    expect(exported.status).toBe(200);
+    expect(exported.body.version).toBe(1);
+    expect(exported.body.conversations).toHaveLength(1);
+    const conversation = exported.body.conversations[0];
+    expect(conversation.id).toBe(chatId);
+    expect(conversation.title).toBe("导出测试");
+    const messages = conversation.messages as any[];
+    expect(messages.map((message) => message.id)).toEqual([first.id, second.id, "m_seg_export"]);
+    expect(messages[0]).toMatchObject({
+      id: first.id,
+      chatId,
+      sender: "pc",
+      status: "sent",
+      type: "text",
+      text: "导出第一条",
+    });
+    expect(typeof messages[0].seq).toBe("number");
+    expect(messages[0].payload).toMatchObject({ text: "导出第一条" });
+    expect(messages[1].replyTo).toBe(first.id);
+    const segmentMessage = messages[2];
+    expect(segmentMessage.sender).toBe("dsh");
+    expect(segmentMessage.payload.segments).toHaveLength(2);
+    expect(segmentMessage.payload.segments[1].card).toMatchObject({
+      url: "https://example.com/a",
+      title: "示例",
+      description: "描述",
+    });
+    expect(messages.some((message) => message.text === "不应出现在本会话")).toBe(false);
+    // 无会话过滤时仍导出全部会话（旧备份路径不受影响）
+    const all = await call("GET", "/export?format=json");
+    expect(all.status).toBe(200);
+    const allIds = (all.body.conversations as any[]).map((item) => item.id);
+    expect(allIds).toEqual(expect.arrayContaining([chatId, otherId]));
+    const exportedTarget = (all.body.conversations as any[]).find((item) => item.id === chatId);
+    expect(exportedTarget.messages).toHaveLength(3);
+  });
+});

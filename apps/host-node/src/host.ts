@@ -981,17 +981,23 @@ export class HostService extends EventEmitter {
       id: conversation.id,
       title: conversation.title,
       kind: conversation.kind,
-      messages: this.store.messagesOf(conversation.id, 100000).map((message) => ({
-        id: message.id,
-        sender: message.sender,
-        type: (message as unknown as { type?: string }).type ?? "text",
-        ts: message.ts,
-        text:
-          typeof (message.payload as { text?: string })?.text === "string"
-            ? (message.payload as { text?: string }).text
-            : "",
-        payload: message.payload,
-      })),
+      // 导出给桌面端渲染完整聊天记录：保留 messageToJson 的全部字段（seq/replyTo/status/payload.segments 等），
+      // 同时继续带 text 兼容旧导入/备份读取方。
+      messages: this.store.messagesOf(conversation.id, 100000).map((message) => {
+        const json = messageToJson(message) as Record<string, unknown>;
+        return {
+          ...json,
+          id: message.id,
+          sender: message.sender,
+          type: message.payload.type,
+          ts: message.ts,
+          payload: message.payload,
+          text:
+            typeof (message.payload as { text?: string })?.text === "string"
+              ? (message.payload as { text?: string }).text
+              : "",
+        };
+      }),
     }));
     if (format === "json") return { version: 1, exportedAt: Date.now(), conversations: payload };
     const escape = (value: string) =>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, mediaUrl, setApiBase, subscribe , setApiToken } from "./api";
+import { api, exportChatHistory, mediaUrl, readMediaBytes, setApiBase, subscribe , setApiToken } from "./api";
 import type {
   CalendarDueBatch,
   CalendarItem,
@@ -43,7 +43,8 @@ import NewAIConversationDialog from "./components/NewAIConversationDialog";
 import ChatSettingsDialog from "./components/ChatSettingsDialog";
 import { DeepSeekStatusBadge, DeepSeekStatusBanner } from "./components/DeepSeekStatus";
 import { ChatIcon, CheckAllIcon, ChevronLeft, CloseIcon, DownloadIcon, QrIcon, SearchIcon, SettingsIcon, TrashIcon, UserIcon } from "./Icons";
-import { chatToImage, chatToMarkdown } from "./export";
+import { buildExportArtifacts, type ExportArtifact, type ExportFormat } from "./export";
+import ExportDialog from "./components/ExportDialog";
 import { WhaleLogo } from "./Icons";
 import { previewText } from "./format";
 import { ConfirmHost, askConfirm } from "./confirm";
@@ -93,6 +94,39 @@ function dedupeConversations(list: ConversationInfo[] | undefined | null): Conve
     next.push(item);
   }
   return next;
+}
+
+function exportFormatLabel(format: ExportFormat): string {
+  if (format === "zip") return "ZIP";
+  if (format === "markdown") return "Markdown";
+  return "长图";
+}
+
+function exportSaveFilters(format: ExportFormat): { name: string; extensions: string[] }[] {
+  if (format === "zip") return [{ name: "ZIP 压缩包", extensions: ["zip"] }];
+  if (format === "markdown") return [{ name: "Markdown 文件", extensions: ["md"] }];
+  return [{ name: "PNG 图片", extensions: ["png"] }];
+}
+
+/** 保存导出产物：Electron 走系统保存对话框；浏览器调试环境退回 Blob 下载。 */
+async function saveExportArtifact(artifact: ExportArtifact): Promise<boolean> {
+  const bridge = typeof window !== "undefined" ? window.whale : undefined;
+  if (bridge?.saveFile) {
+    return bridge.saveFile({ name: artifact.name, data: artifact.data, filters: exportSaveFilters(artifact.format) });
+  }
+  if (typeof document === "undefined") return false;
+  const copy = new Uint8Array(artifact.data.byteLength);
+  copy.set(artifact.data);
+  const url = URL.createObjectURL(new Blob([copy.buffer], { type: artifact.mime }));
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = artifact.name;
+    anchor.click();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return true;
 }
 
 export default function App() {
@@ -213,6 +247,13 @@ export default function App() {
   const lastPickedRef = useRef<string | null>(null);
   /** 导出聊天记录的小菜单 */
   const [exportOpen, setExportOpen] = useState(false);
+  /** v2.1.0 #4：导出弹窗多选格式；busy 时显示进度并禁用关闭 */
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportProgress, setExportProgress] = useState("");
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
+  /** 防止同一帧连点「导出」重复启动两次导出 */
+  const exportRunningRef = useRef(false);
   /** 从搜索结果点进来时要定位并闪一下的那条消息 */
   const [focusId, setFocusId] = useState<string | null>(null);
   /** 正在编辑的消息 */
@@ -962,31 +1003,88 @@ export default function App() {
     }
   };
 
-  const exportMarkdown = async () => {
+  /**
+   * v2.1.0 #4：导出聊天记录。
+   * 先从 Host /export 取完整历史（不受界面 500 条缓存限制），再按所选格式生成产物：
+   * ZIP（md + 长图 + assets/）、单独 Markdown（内嵌图片）、单独长图；逐个弹出保存位置。
+   */
+  const handleExport = async (formats: ExportFormat[]) => {
+    if (exportBusy || exportRunningRef.current || formats.length === 0) return;
+    exportRunningRef.current = true;
+    setExportBusy(true);
+    setExportProgress("正在读取完整聊天记录…");
+    setExportError(null);
+    setExportWarning(null);
     try {
-      const text = chatToMarkdown(conversation, messages);
-      const data = new TextEncoder().encode(text);
-      const saved = await window.whale?.saveFile({
-        name: (conversation?.title ?? "聊天") + "-聊天记录.md",
-        data,
+      const chatId = conversation?.id ?? active;
+      let fullMessages = await exportChatHistory(chatId);
+      if (fullMessages.length === 0 && messages.length > 0) {
+        // 刚发出/尚未落库的消息可能不在服务端快照里：退回当前已加载消息，避免导出空文件。
+        fullMessages = messages;
+      }
+      setExportProgress("正在整理聊天记录…");
+      const result = await buildExportArtifacts({
+        conversation,
+        messages: fullMessages,
+        formats,
+        loadMedia: readMediaBytes,
+        now: Date.now(),
+        onProgress: (progress) => setExportProgress(progress.label),
       });
-      showToast(saved ? "已导出 Markdown" : "已取消");
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "导出失败");
-    }
-  };
 
-  const exportImage = async () => {
-    try {
-      showToast("正在画长图…");
-      const data = await chatToImage(conversation, messages);
-      const saved = await window.whale?.saveFile({
-        name: (conversation?.title ?? "聊天") + "-聊天记录.png",
-        data,
-      });
-      showToast(saved ? "已导出长图" : "已取消");
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "导出长图失败");
+      const saved: ExportFormat[] = [];
+      const canceled: ExportFormat[] = [];
+      const saveErrors: string[] = [];
+      for (const artifact of result.artifacts) {
+        try {
+          const ok = await saveExportArtifact(artifact);
+          if (ok) saved.push(artifact.format);
+          else canceled.push(artifact.format);
+        } catch (cause) {
+          saveErrors.push("保存 " + exportFormatLabel(artifact.format) + " 失败：" + (cause instanceof Error ? cause.message : String(cause)));
+        }
+      }
+      const errors = [...result.errors.map((item) => item.message), ...saveErrors];
+      if (errors.length) setExportError(errors.join("\n"));
+      if (result.warnings.length) {
+        setExportWarning("以下资源加载失败，已在导出内容中用占位替代：\n" + result.warnings.join("\n"));
+      }
+
+      const warnText = result.warnings.length ? "（" + result.warnings.length + " 个资源加载失败，已用占位）" : "";
+      if (saved.length === 0) {
+        if (errors.length) {
+          showToast("导出失败");
+          return;
+        }
+        if (canceled.length) {
+          setExportOpen(false);
+          showToast("已取消");
+          return;
+        }
+        setExportError("没有可保存的导出文件，请检查聊天记录后重试");
+        showToast("没有可保存的导出文件");
+        return;
+      }
+      if (errors.length) {
+        showToast("已保存 " + saved.map(exportFormatLabel).join("、") + "；其余导出失败" + warnText);
+        return;
+      }
+      if (result.warnings.length) {
+        // 有资源失败时保留弹窗展示可定位的 warning；文件本身已成功保存。
+        showToast("已导出 " + saved.map(exportFormatLabel).join("、") + warnText);
+        return;
+      }
+      setExportOpen(false);
+      const canceledText = canceled.length ? "；已取消 " + canceled.map(exportFormatLabel).join("、") : "";
+      showToast("已导出 " + saved.map(exportFormatLabel).join("、") + canceledText);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setExportError(message || "导出失败");
+      showToast(message || "导出失败");
+    } finally {
+      exportRunningRef.current = false;
+      setExportBusy(false);
+      setExportProgress("");
     }
   };
 
@@ -1209,7 +1307,16 @@ export default function App() {
                 >
                   <CheckAllIcon size={17} />
                 </button>
-                <button className="icon-btn" title="导出聊天记录" onClick={() => setExportOpen(true)}>
+                <button
+                  className="icon-btn"
+                  title="导出聊天记录"
+                  onClick={() => {
+                    setExportError(null);
+                    setExportWarning(null);
+                    setExportProgress("");
+                    setExportOpen(true);
+                  }}
+                >
                   <DownloadIcon size={17} />
                 </button>
                 <button className="icon-btn" title="配对手机" onClick={() => setDialog("pair")}><QrIcon size={17} /></button>
@@ -1741,43 +1848,20 @@ export default function App() {
       )}
 
       {exportOpen && (
-        <div className="backdrop" onClick={() => setExportOpen(false)}>
-          <div className="dialog" onClick={(event) => event.stopPropagation()}>
-            <div className="dialog-head">
-              <div className="dialog-title">导出聊天记录</div>
-            </div>
-            <div className="dialog-body">
-              <div style={{ fontSize: 13, lineHeight: 1.7, marginBottom: 12 }}>
-                「{conversation?.title ?? "聊天"}」共 {messages.length} 条，导出后自己选存哪儿。
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  className="btn"
-                  onClick={() => {
-                    setExportOpen(false);
-                    void exportMarkdown();
-                  }}
-                >
-                  导出 Markdown
-                </button>
-                <button
-                  className="btn"
-                  onClick={() => {
-                    setExportOpen(false);
-                    void exportImage();
-                  }}
-                >
-                  导出长图（PNG）
-                </button>
-              </div>
-            </div>
-            <div className="dialog-foot">
-              <button className="btn" onClick={() => setExportOpen(false)}>
-                取消
-              </button>
-            </div>
-          </div>
-        </div>
+        <ExportDialog
+          conversation={conversation}
+          loadedCount={messages.length}
+          busy={exportBusy}
+          progress={exportProgress}
+          error={exportError}
+          warning={exportWarning}
+          onClose={() => {
+            if (!exportBusy) setExportOpen(false);
+          }}
+          onExport={(formats) => {
+            void handleExport(formats);
+          }}
+        />
       )}
 
       {msgMenu && (

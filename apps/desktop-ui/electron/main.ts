@@ -7,6 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { homedir } from "node:os";
 import { resolveHostDataDir } from "./host-data-dir.js";
+import { readMediaFile } from "./media-read.js";
 import { fileURLToPath } from "node:url";
 import {
   isOfficialReleaseFeedUrl,
@@ -433,11 +434,30 @@ function registerIpc(): void {
 
   ipcMain.handle("file:read", (_event, filePath: string) => readFileSync(filePath));
 
-  ipcMain.handle("file:save", async (_event, payload: { name: string; data: Uint8Array }) => {
+  // 聊天记录导出：读取本机媒体库里的原图/表情包字节，避免渲染进程对无 CORS 的 /media 发起跨源 fetch。
+  ipcMain.handle("media:read", (_event, mediaId: unknown) =>
+    readMediaFile(path.join(hostDataDirectory, "media"), mediaId),
+  );
+
+  ipcMain.handle("file:save", async (_event, payload: { name: string; data: Uint8Array; filters?: { name: string; extensions: string[] }[] }) => {
     if (!win) return false;
+    const filters = Array.isArray(payload.filters)
+      ? payload.filters
+          .filter((item) => item && typeof item.name === "string" && Array.isArray(item.extensions))
+          .map((item) => ({
+            name: item.name,
+            extensions: item.extensions
+              .filter((ext): ext is string => typeof ext === "string")
+              .map((ext) => ext.replace(/^\./, ""))
+              .filter(Boolean),
+          }))
+          .filter((item) => item.extensions.length > 0)
+          .slice(0, 6)
+      : [];
     const result = await dialog.showSaveDialog(win, {
       title: "保存文件",
       defaultPath: path.join(app.getPath("downloads"), payload.name),
+      ...(filters.length ? { filters } : {}),
     });
     if (result.canceled || !result.filePath) return false;
     writeFileSync(result.filePath, Buffer.from(payload.data));
