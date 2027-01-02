@@ -219,7 +219,9 @@ cd apps/android-kotlin
 
 CI 会自动跑测试、打 exe / APK、生成 `latest.json`，一并挂到 Release。桌面端「检查更新」读的就是这个 `latest.json`。
 
-Android 正式签名通过仓库 Secrets 提供：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；没有配置时自动退回 debug 签名（只适合本地调试，不能覆盖升级）。
+Android 正式签名通过仓库 Secrets 提供：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；Release workflow 缺少这些 secrets 时会失败，不会回退到 debug 签名。
+
+Windows 发布签名通过 `WINDOWS_SIGNING_CERT_BASE64`、`WINDOWS_SIGNING_CERT_PASSWORD` 配置：两者齐全时自动签名并验证 Authenticode；两者都未配置时 Release workflow 仍会构建并发布**未签名**安装包（`latest.json` 标记 `"unsigned": true`），用户会看到 SmartScreen 提示。只配置其中一个 secret 或签名校验失败时工作流失败。详见 [生产发布签名要求](docs/security/release-signing.md)。
 
 ## 数据、日志与备份
 

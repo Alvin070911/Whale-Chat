@@ -48,92 +48,114 @@ jobs:
           Invoke-Step "ui build" "npm run build:ui"
       - name: 安装 Inno Setup
         run: choco install innosetup --no-progress -y
-      - name: 构建并签名 Windows 应用与安装器
+      - name: 构建并（可选）签名 Windows 应用与安装器
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64) -or
-              [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
-            throw "Windows production signing secrets are required. Refusing to publish an unsigned installer."
+          $hasCert = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64)
+          $hasPassword = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)
+          if ($hasCert -xor $hasPassword) {
+            throw "Windows signing secrets are incomplete: configure both WINDOWS_SIGNING_CERT_BASE64 and WINDOWS_SIGNING_CERT_PASSWORD, or neither to publish an unsigned installer."
+          }
+          $signed = $hasCert -and $hasPassword
+          if (-not $signed) {
+            Write-Host "::warning title=Unsigned Windows build::Windows signing secrets are not configured. Building an UNSIGNED installer; SmartScreen warnings are expected and the release will be marked unsigned."
           }
 
           $certPath = Join-Path $env:RUNNER_TEMP "whalechat-windows-signing.pfx"
+          $thumbprint = ""
           try {
-            $encoded = $env:WINDOWS_SIGNING_CERT_BASE64 -replace "\s", ""
-            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($encoded))
-            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-              $certPath,
-              $env:WINDOWS_SIGNING_CERT_PASSWORD,
-              [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
-            )
-            if (-not $cert.HasPrivateKey) {
-              throw "The configured Windows signing certificate has no private key."
-            }
-            $thumbprint = $cert.Thumbprint.ToUpperInvariant()
-            if ($thumbprint -notmatch '^[A-F0-9]{40}$') {
-              throw "The configured Windows signing certificate thumbprint is invalid."
-            }
-            $env:WHALECHAT_WINDOWS_SIGNER_THUMBPRINT = $thumbprint
-            "WHALECHAT_WINDOWS_SIGNER_THUMBPRINT=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Write-Host "Windows signing certificate subject: $($cert.Subject)"
-            $sdkBin = Join-Path ([Environment]::GetEnvironmentVariable("ProgramFiles(x86)")) "Windows Kits\10\bin"
-            $signtool = Get-ChildItem -Path $sdkBin -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { $_.Directory.Name -eq "x64" } |
-              Sort-Object -Property @{ Expression = { [version]$_.Directory.Parent.Name } } -Descending |
-              Select-Object -First 1
-            if (-not $signtool) {
-              throw "Windows SDK signtool.exe was not found."
-            }
-
             $version = (Get-Content -LiteralPath "apps/desktop-ui/package.json" -Raw | ConvertFrom-Json).version
-            # Build the staged app directory first. Sign the application binary before
-            # Inno Setup embeds it, so the installed executable retains its signature.
-            $env:WHALE_SKIP_ISCC = "1"
-            $out = & cmd /c "npm run package 2>&1" | Tee-Object -Variable lines
-            if ($LASTEXITCODE -ne 0) {
-              $tail = ($lines | Select-Object -Last 10) -join " ⏎ "
-              Write-Host "::error::npm run package 失败 :: $tail"
-              throw "package failed"
-            }
-
-            $appExe = Join-Path $PWD "build/WhaleChat-win32-x64/WhaleChat.exe"
-            if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-              throw "Packaged WhaleChat executable was not produced: $appExe"
-            }
-
-            function Sign-And-Verify([string]$FilePath) {
-              & $signtool.FullName sign /fd SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr "http://timestamp.digicert.com" /td SHA256 /v $FilePath
-              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed: $FilePath" }
-              & $signtool.FullName verify /pa /all /v $FilePath
-              if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $FilePath" }
-              $signature = Get-AuthenticodeSignature -FilePath $FilePath
-              if ($signature.Status -ne "Valid" -or -not $signature.SignerCertificate) {
-                throw "Windows does not report a valid Authenticode signature: $FilePath ($($signature.Status))"
-              }
-              if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-                throw "Authenticode signer does not match the configured production certificate: $FilePath"
-              }
-              Write-Host "Verified signed artifact: $FilePath ($($signature.SignerCertificate.Subject))"
-            }
-
-            Sign-And-Verify $appExe
-
-            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if (-not $iscc) { throw "没找到 ISCC.exe" }
-            New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-            & $iscc.FullName (Join-Path $PWD "installer/whalechat-electron.iss")
-            if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
-
             $setup = Join-Path $PWD "dist/WhaleChatSetup-$version.exe"
-            if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
-              throw "Signed Windows setup artifact is missing: $setup"
+
+            if ($signed) {
+              $encoded = $env:WINDOWS_SIGNING_CERT_BASE64 -replace "\s", ""
+              [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($encoded))
+              $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                $certPath,
+                $env:WINDOWS_SIGNING_CERT_PASSWORD,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+              )
+              if (-not $cert.HasPrivateKey) {
+                throw "The configured Windows signing certificate has no private key."
+              }
+              $thumbprint = $cert.Thumbprint.ToUpperInvariant()
+              if ($thumbprint -notmatch '^[A-F0-9]{40}$') {
+                throw "The configured Windows signing certificate thumbprint is invalid."
+              }
+              $env:WHALECHAT_WINDOWS_SIGNER_THUMBPRINT = $thumbprint
+              "WHALECHAT_WINDOWS_SIGNER_THUMBPRINT=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "Windows signing certificate subject: $($cert.Subject)"
+              $sdkBin = Join-Path ([Environment]::GetEnvironmentVariable("ProgramFiles(x86)")) "Windows Kits\10\bin"
+              $signtool = Get-ChildItem -Path $sdkBin -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.Directory.Name -eq "x64" } |
+                Sort-Object -Property @{ Expression = { [version]$_.Directory.Parent.Name } } -Descending |
+                Select-Object -First 1
+              if (-not $signtool) {
+                throw "Windows SDK signtool.exe was not found."
+              }
+
+              # Build the staged app directory first. Sign the application binary before
+              # Inno Setup embeds it, so the installed executable retains its signature.
+              $env:WHALE_SKIP_ISCC = "1"
+              $out = & cmd /c "npm run package 2>&1" | Tee-Object -Variable lines
+              if ($LASTEXITCODE -ne 0) {
+                $tail = ($lines | Select-Object -Last 10) -join " ⏎ "
+                Write-Host "::error::npm run package 失败 :: $tail"
+                throw "package failed"
+              }
+
+              $appExe = Join-Path $PWD "build/WhaleChat-win32-x64/WhaleChat.exe"
+              if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+                throw "Packaged WhaleChat executable was not produced: $appExe"
+              }
+
+              function Sign-And-Verify([string]$FilePath) {
+                & $signtool.FullName sign /fd SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr "http://timestamp.digicert.com" /td SHA256 /v $FilePath
+                if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed: $FilePath" }
+                & $signtool.FullName verify /pa /all /v $FilePath
+                if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $FilePath" }
+                $signature = Get-AuthenticodeSignature -FilePath $FilePath
+                if ($signature.Status -ne "Valid" -or -not $signature.SignerCertificate) {
+                  throw "Windows does not report a valid Authenticode signature: $FilePath ($($signature.Status))"
+                }
+                if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+                  throw "Authenticode signer does not match the configured production certificate: $FilePath"
+                }
+                Write-Host "Verified signed artifact: $FilePath ($($signature.SignerCertificate.Subject))"
+              }
+
+              Sign-And-Verify $appExe
+
+              $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if (-not $iscc) { throw "没找到 ISCC.exe" }
+              New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+              & $iscc.FullName (Join-Path $PWD "installer/whalechat-electron.iss")
+              if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
+
+              if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+                throw "Signed Windows setup artifact is missing: $setup"
+              }
+              Sign-And-Verify $setup
+            } else {
+              $out = & cmd /c "npm run package 2>&1" | Tee-Object -Variable lines
+              if ($LASTEXITCODE -ne 0) {
+                $tail = ($lines | Select-Object -Last 10) -join " ⏎ "
+                Write-Host "::error::npm run package 失败 :: $tail"
+                throw "package failed"
+              }
+              if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+                throw "Unsigned Windows setup artifact is missing: $setup"
+              }
+              "WHALECHAT_ALLOW_UNSIGNED_WINDOWS=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "Unsigned Windows installer built: $setup"
             }
-            Sign-And-Verify $setup
-            @{ signerThumbprint = $thumbprint } |
+
+            @{ signed = $signed; signerThumbprint = $thumbprint } |
               ConvertTo-Json -Compress |
               Set-Content -LiteralPath "dist/windows-signing-metadata.json" -Encoding utf8
           }
@@ -245,12 +267,29 @@ jobs:
           mkdir -p dist
           cp artifacts/windows-setup/WhaleChatSetup-*.exe dist/
           cp artifacts/android-apk/*.apk dist/
-          signer_thumbprint="$(node -e "const fs=require('node:fs');const value=JSON.parse(fs.readFileSync('artifacts/windows-setup/windows-signing-metadata.json','utf8'));process.stdout.write(String(value.signerThumbprint||''))")"
-          if [[ ! "$signer_thumbprint" =~ ^[A-Fa-f0-9]{40}$ ]]; then
-            echo "::error::Windows signing metadata is missing or malformed."
+          metadata="artifacts/windows-setup/windows-signing-metadata.json"
+          if [[ ! -f "$metadata" ]]; then
+            echo "::error::Windows signing metadata file is missing."
             exit 1
           fi
-          export WHALECHAT_WINDOWS_SIGNER_THUMBPRINT="${signer_thumbprint^^}"
+          signed="$(node -e "const fs=require('node:fs');const value=JSON.parse(fs.readFileSync('$metadata','utf8'));process.stdout.write(String(value.signed))")"
+          signer_thumbprint="$(node -e "const fs=require('node:fs');const value=JSON.parse(fs.readFileSync('$metadata','utf8'));process.stdout.write(String(value.signerThumbprint||''))")"
+          if [[ "$signed" == "true" ]]; then
+            if [[ ! "$signer_thumbprint" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+              echo "::error::Windows signing metadata is missing or malformed."
+              exit 1
+            fi
+            export WHALECHAT_WINDOWS_SIGNER_THUMBPRINT="${signer_thumbprint^^}"
+            unset WHALECHAT_ALLOW_UNSIGNED_WINDOWS
+            echo "Windows signing mode: signed (publisher ${signer_thumbprint^^})"
+          elif [[ "$signed" == "false" && -z "$signer_thumbprint" ]]; then
+            export WHALECHAT_ALLOW_UNSIGNED_WINDOWS=1
+            unset WHALECHAT_WINDOWS_SIGNER_THUMBPRINT
+            echo "::warning title=Unsigned Windows release::Publishing an unsigned Windows installer; latest.json omits signerThumbprint and is marked unsigned."
+          else
+            echo "::error::Windows signing metadata is missing or inconsistent (signed=$signed)."
+            exit 1
+          fi
           node scripts/release.mjs
       - name: 发布到 Release
         uses: softprops/action-gh-release@v2

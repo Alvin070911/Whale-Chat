@@ -655,9 +655,6 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
       if (!isOfficialReleaseFeedUrl(feedUrl)) {
         return { ok: false, reason: "更新源必须使用 Whale-Chat 官方 GitHub Releases 地址" };
       }
-      if (!/^[A-F0-9]{40}$/.test(EXPECTED_WINDOWS_SIGNER_THUMBPRINT)) {
-        return { ok: false, reason: "当前安装包没有内置可信的 Windows 发布者证书指纹，拒绝自动更新" };
-      }
       const response = await fetch(feedUrl, { cache: "no-store" });
       if (!response.ok) return { ok: false, reason: "拉取失败 " + response.status };
       if (!isTrustedGitHubAssetResponseUrl(response.url || feedUrl)) {
@@ -689,23 +686,28 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
 
       const target = path.join(app.getPath("temp"), "WhaleChatSetup-" + info.version + ".exe");
       writeFileSync(target, buffer);
-      try {
-        if (process.platform !== "win32") throw new Error("Authenticode verification is available only on Windows");
-        const escapedPath = target.replace(/'/g, "''");
-        const expectedThumbprint = EXPECTED_WINDOWS_SIGNER_THUMBPRINT;
-        const command =
-          "$signature = Get-AuthenticodeSignature -LiteralPath '" + escapedPath + "'; " +
-          "if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or " +
-          "$signature.SignerCertificate.Thumbprint.ToUpperInvariant() -ne '" + expectedThumbprint + "') { exit 1 }; exit 0";
-        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
-          encoding: "utf8",
-          timeout: 20000,
-          windowsHide: true,
-          stdio: "pipe",
-        });
-      } catch {
-        rmSync(target, { force: true });
-        return { ok: false, reason: "安装包 Authenticode 签名或发布者证书验证失败" };
+      // 有内置指纹的正式构建必须验证 Authenticode；未签名构建在清单无签名时只依赖
+      // 官方 GitHub 源 + SHA-256，若清单提供发布者指纹则按该指纹验证 Authenticode。
+      const expectedPublisher = EXPECTED_WINDOWS_SIGNER_THUMBPRINT || info.signerThumbprint;
+      if (expectedPublisher) {
+        try {
+          if (process.platform !== "win32") throw new Error("Authenticode verification is available only on Windows");
+          const escapedPath = target.replace(/'/g, "''");
+          const expectedThumbprint = expectedPublisher;
+          const command =
+            "$signature = Get-AuthenticodeSignature -LiteralPath '" + escapedPath + "'; " +
+            "if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or " +
+            "$signature.SignerCertificate.Thumbprint.ToUpperInvariant() -ne '" + expectedThumbprint + "') { exit 1 }; exit 0";
+          execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+            encoding: "utf8",
+            timeout: 20000,
+            windowsHide: true,
+            stdio: "pipe",
+          });
+        } catch {
+          rmSync(target, { force: true });
+          return { ok: false, reason: "安装包 Authenticode 签名或发布者证书验证失败" };
+        }
       }
       quitting = true;
       spawn(target, ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], { detached: true, stdio: "ignore" }).unref();

@@ -74,8 +74,14 @@ export function validateUpdateManifest(raw: unknown, expectedSigner: unknown): M
   if (!/^[a-f0-9]{64}$/.test(sha256)) {
     return { ok: false, reason: "更新清单缺少有效 SHA-256" };
   }
-  if (!/^[A-F0-9]{40}$/.test(expected) || signerThumbprint !== expected) {
-    return { ok: false, reason: "更新清单签名发布者与当前应用信任的证书不一致" };
+  // 有内置发布者指纹的正式构建仍强制指纹匹配；未签名构建没有内置指纹，
+  // 接受无签名清单（只校验官方源与 SHA-256），也接受带有效指纹的清单以迁移到未来签名版本。
+  if (expected) {
+    if (!/^[A-F0-9]{40}$/.test(expected) || signerThumbprint !== expected) {
+      return { ok: false, reason: "更新清单签名发布者与当前应用信任的证书不一致" };
+    }
+  } else if (signerThumbprint && !/^[A-F0-9]{40}$/.test(signerThumbprint)) {
+    return { ok: false, reason: "更新清单中的发布者证书指纹无效" };
   }
   return {
     ok: true,

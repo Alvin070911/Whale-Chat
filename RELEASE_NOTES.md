@@ -9,6 +9,7 @@
 - 桌面 / 主机 / 安装包 **2.0.0**；Android **2.0.0**（versionCode **13**）。
 - Android 安装包名称：`whalechat-kotlin-2.0.0.apk`（versionName 2.0.0 / versionCode 13）。
 - DSH 插件协议仍使用现有 0.4.0 接口；主机与 Android 安全握手字段已更新。
+- **Windows 安装包签名状态：** 本次发布未配置 Windows 代码签名证书，`WhaleChatSetup-2.0.0.exe` 为未签名安装包；`latest.json` 含 `"unsigned": true`、不含 `signerThumbprint`。首次下载/安装会看到 Windows SmartScreen“未知发布者”提示；Android APK 仍使用正式签名。
 
 ## 本次分支合并更新说明
 
@@ -52,8 +53,10 @@
 
 ## 发布验证状态
 
-- 正式 Windows PFX 与 Android keystore 必须由 Release workflow secrets 提供；缺少密钥或证书校验失败时，Release workflow 会 fail closed。
-- 本说明不会把 PR CI 通过等同于正式签名 Release 已验收。正式发布状态以新 tag 对应的 Release workflow、签名资产和干净设备升级验收为准。
+- Windows 安装包签名：配置 `WINDOWS_SIGNING_CERT_BASE64` 与 `WINDOWS_SIGNING_CERT_PASSWORD` 时 Release workflow 自动签名并验证 Authenticode；当前仓库未配置这两个 Windows secrets，因此 **v2.0.0 的 Windows 安装包为未签名包**（`latest.json` 标记 `"unsigned": true`、不包含 `signerThumbprint`）。首次下载/安装会出现 Windows SmartScreen“未知发布者”提示。
+- Android 正式签名仍强制由仓库 secrets 提供；缺少或证书不匹配时 Release workflow 会失败。
+- 未签名 Windows 构建的自动更新仍要求官方 GitHub Release 源并校验 SHA-256；如果后续清单提供发布者指纹，会校验安装包 Authenticode 并迁移到签名版本。有签名的正式构建则强制要求发布者指纹匹配与 Authenticode。
+- 本说明不会把 PR CI 通过等同于正式签名 Release 已验收。Windows 签名状态以 Release 说明和 `latest.json` 为准；正式签名 Windows 发布仍需配置受信任的代码签名证书并重新构建。
 
 ## 许可
 

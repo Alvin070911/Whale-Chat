@@ -28,7 +28,8 @@
 - P1：修复 Android 解除配对 / 主机身份不匹配后的重新配对状态；修复手机全量同步清库风险与 Host 备份回滚游标碰撞；修复 AI 会话删除的跨设备权限和永久删除账本。
 - P2：贴纸下载统一走 TLS 证书固定客户端；启动时迁移旧密钥；Keystore 失效时先清理旧 identity.enc 再允许新配对。
 - S-01：DeepSeek 保存密钥不能被重定向到另一个自定义 endpoint；生产 HTTP 请求强制 HTTPS、校验 DNS 全部结果并固定连接地址。
-- S-02：桌面自动更新锁定官方 Release 源，强制 SHA-256 与 Authenticode 发布者指纹匹配；手机不能覆盖 updateFeed。
+- S-02：桌面自动更新锁定官方 Release 源，强制 SHA-256；有签名的正式构建强制 Authenticode 发布者指纹匹配，未签名构建按 SHA-256 更新并可在清单提供发布者指纹时迁移到签名版本；手机不能覆盖 updateFeed。
+- 发布流程：Windows 签名改为可选——配置 Windows 签名 secrets 时自动签名并验证 Authenticode，未配置时仍可构建和发布明确标记的未签名安装包（`latest.json` 含 `unsigned: true`）；只配置一个 secret 或校验失败仍失败。Android 正式签名保持强制。
 - 回归测试：覆盖手机删除拒绝 / 桌面永久删除账本、Host rollback cursor identity、手机历史合并保留、DeepSeek endpoint 密钥隔离 / 私网 DNS 拒绝、更新清单 / 发布者信任策略、IPv6 字面量及 Keystore 迁移。
 
 ## 1.4.0（2026-12-29）

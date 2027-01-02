@@ -26,11 +26,23 @@ describe("Windows updater trust policy", () => {
     expect(isOfficialInstallerUrl("https://attacker.example/WhaleChatSetup-2.0.0.exe", manifest.version)).toBe(false);
   });
 
-  it("requires a well-formed hash and the build-pinned Authenticode signer", () => {
+  it("keeps signed builds pinned to their embedded Authenticode signer", () => {
     expect(validateUpdateManifest(manifest, signer).ok).toBe(true);
     expect(validateUpdateManifest({ ...manifest, sha256: "" }, signer).ok).toBe(false);
     expect(validateUpdateManifest({ ...manifest, signerThumbprint: "F".repeat(40) }, signer).ok).toBe(false);
-    expect(validateUpdateManifest(manifest, "").ok).toBe(false);
+    expect(validateUpdateManifest({ ...manifest, signerThumbprint: "" }, signer).ok).toBe(false);
+    expect(validateUpdateManifest({ ...manifest, signerThumbprint: undefined }, signer).ok).toBe(false);
+  });
+
+  it("allows unsigned builds to consume unsigned manifests by hash only", () => {
+    expect(validateUpdateManifest({ ...manifest, signerThumbprint: "" }, "").ok).toBe(true);
+    expect(validateUpdateManifest({ ...manifest, signerThumbprint: undefined }, "").ok).toBe(true);
+    expect(validateUpdateManifest({ ...manifest, sha256: "" }, "").ok).toBe(false);
+  });
+
+  it("lets unsigned builds move to a future signed release", () => {
+    expect(validateUpdateManifest(manifest, "").ok).toBe(true);
+    expect(validateUpdateManifest({ ...manifest, signerThumbprint: "not-a-thumbprint" }, "").ok).toBe(false);
   });
 
   it("only trusts HTTPS GitHub asset redirect hosts", () => {
