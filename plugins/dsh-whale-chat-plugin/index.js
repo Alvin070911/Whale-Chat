@@ -4132,7 +4132,7 @@ let chatMessageQueueRunning = false;
     const response = await apiFetch(api + '/plugin/hello', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.4.0' }),
+      body: JSON.stringify({ name: 'dsh-whale-chat', version: '0.5.0' }),
     });
     if (!response.ok) throw new Error('hello ' + response.status);
     return response.json();

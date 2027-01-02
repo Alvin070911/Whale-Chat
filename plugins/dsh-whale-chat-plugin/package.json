@@ -1,6 +1,6 @@
 {
   "name": "dsh-whale-chat",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "鲸聊（WhaleChat）DSH 插件：让 DSH 收发鲸聊消息",

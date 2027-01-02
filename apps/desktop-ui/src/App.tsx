@@ -624,29 +624,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const first = await window.whale?.dshPlugin("status");
-        let status = first?.status;
-        // 升级鲸聊后，DSH profile 里已安装的插件可能还是旧代码（同版本号也算旧）。
-        // 已安装时自动把当前安装包内置的新插件文件同步过去，并提示重启 DSH Desktop。
-        if (status?.installed && status.updateAvailable) {
-          const installed = await window.whale?.dshPlugin("install");
-          if (installed?.ok) {
-            const refreshed = await window.whale?.dshPlugin("status");
-            status = refreshed?.status ?? status;
-            setPluginNeedsRestart(true);
-            showToast("DSH 插件已更新，请重启 DSH Desktop 后生效");
-          } else {
-            showToast("DSH 插件更新失败：" + (installed?.reason ?? ""));
-          }
-        }
-        if (status) setDshPlugin(status);
-      } catch {
-        // 检测失败不影响聊天
-      }
-    })();
-  }, [showToast]);
+    // 更新软件后检查已安装插件版本：低于当前安装包内置插件版本（或文件内容不同）时，
+    // 在 AI 聊天顶部（原“安装插件”位置）提示更新，由用户点击“更新”后再提示重启 DSH。
+    window.whale?.dshPlugin("status")
+      .then((result) => {
+        if (result?.status) setDshPlugin(result.status);
+      })
+      .catch(() => undefined);
+  }, []);
 
   // 如果更新插件时 DSH 没在线，后续它启动/重连即已加载新插件，不必再提示重启。
   const lastPluginOnlineRef = useRef<boolean | null>(null);
@@ -1376,7 +1361,13 @@ export default function App() {
             {conversation?.kind === "ai" && dshPlugin && (!dshPlugin.installed || dshPlugin.updateAvailable) && (
               <div className="plugin-banner">
                 <span className="plugin-banner-text">
-                  {dshPlugin.installed ? "要更新插件（DeepSeek Harness）" : "要安装插件（DeepSeek Harness）"}
+                  {dshPlugin.installed
+                    ? "DSH 插件需要更新" +
+                      (dshPlugin.installedVersion && dshPlugin.bundledVersion
+                        ? "（v" + dshPlugin.installedVersion + " → v" + dshPlugin.bundledVersion + "）"
+                        : "") +
+                      "，更新后需重启 DSH Desktop"
+                    : "要安装插件（DeepSeek Harness）"}
                 </span>
                 <button
                   className="plugin-banner-btn"

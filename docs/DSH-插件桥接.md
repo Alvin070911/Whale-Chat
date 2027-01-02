@@ -96,6 +96,7 @@ node install.mjs --remove   # 卸载（DSH 重启后生效）
 
 - 日志：`%USERPROFILE%\.dsh\whale-chat-plugin.log`
 - 插件 0.4.0（v1.4.0 起）：已安装到 desktop profile；覆盖安装后需重启 DSH Desktop。插件日志里会有 `已安装/翻译` 等新记录；安装脚本：`cd plugins/dsh-whale-chat-plugin && node install.mjs`
+- 插件 0.5.0（v2.1.0 起）：新增自动发说说、对话 Markdown 保留、DeepSeek 状态帧等。桌面端启动时比较已安装版本与安装包内置版本（0.5.0）；旧版会在 AI 聊天顶部提示“DSH 插件需要更新（v旧 → v新）”，确认更新后需重启 DSH Desktop 生效。
 - 「插件离线」：DSH 重启了没 / 插件装进 desktop profile 没 / `node install.mjs --status`
 - AI 不回复：看日志里有没有 `收到 ai:… seq=…`；没有就是主机没推过来（检查 pluginOnline、SSE 事件流）
 - 语音不响：先确认 `dsh-voice-studio` 已装且在 DSH 里注册了 `voice_studio` 工具（旧版 `dsh-dfy-voice` 注册 `dfy_voice`），

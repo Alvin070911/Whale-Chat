@@ -76,6 +76,16 @@ function pluginFingerprint(root) {
   return hash.digest('hex');
 }
 
+function compareVersions(left, right) {
+  const parse = (value) => String(value ?? '').replace(/^v/i, '').split(/[.+-]/).map((part) => Number.parseInt(part, 10) || 0);
+  const a = parse(left);
+  const b = parse(right);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return 0;
+}
 function readVersion(root) {
   try {
     return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null;
@@ -107,21 +117,28 @@ const json = readManifest();
 
 if (action === 'status') {
   const installed = existsSync(target);
-  let updateAvailable = false;
+  const bundledVersion = readVersion(here);
+  const installedVersion = installed ? readVersion(target) : null;
+  let contentDiffers = false;
   if (installed) {
     try {
-      updateAvailable = pluginFingerprint(here) !== pluginFingerprint(target);
+      contentDiffers = pluginFingerprint(here) !== pluginFingerprint(target);
     } catch {
-      updateAvailable = true;
+      contentDiffers = true;
     }
   }
+  // 版本号优先；同版本但文件内容不同（热修复/旧副本）也视为需要更新。
+  const versionOutdated = Boolean(installedVersion && bundledVersion && compareVersions(installedVersion, bundledVersion) < 0);
+  const updateAvailable = installed && (versionOutdated || contentDiffers);
   console.log(JSON.stringify({
     profile,
     installed,
     enabled: isEnabled(json),
     path: target,
-    bundledVersion: readVersion(here),
-    installedVersion: installed ? readVersion(target) : null,
+    bundledVersion,
+    installedVersion,
+    versionOutdated,
+    contentDiffers,
     updateAvailable,
   }, null, 2));
   process.exit(0);

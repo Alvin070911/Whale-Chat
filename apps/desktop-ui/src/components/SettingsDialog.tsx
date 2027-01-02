@@ -1117,7 +1117,10 @@ const [busy, setBusy] = useState(false);
                       : dshPlugin.error
                         ? "检测不到：" + dshPlugin.error
                         : dshPlugin.updateAvailable
-                          ? "插件需要更新（当前安装包内置新版）"
+                          ? "插件需要更新" +
+                            (dshPlugin.installedVersion && dshPlugin.bundledVersion
+                              ? "（v" + dshPlugin.installedVersion + " → v" + dshPlugin.bundledVersion + "）"
+                              : "（当前安装包内置新版）")
                           : dshPlugin?.installed && (pluginNeedsRestart || pluginUpdated)
                             ? "已更新，重启 DSH Desktop 后生效"
                             : health?.pluginOnline

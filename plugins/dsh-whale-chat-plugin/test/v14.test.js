@@ -23,9 +23,9 @@ process.env.WHALE_PLUGIN_LOG_FILE = "off";
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"));
 
-describe("v0.4.0：版本号", () => {
-  it("package.json 版本升到 0.4.0（hello 版本在 e2e 里验证）", () => {
-    expect(pkg.version).toBe("0.4.0");
+describe("v0.5.0：版本号", () => {
+  it("package.json 版本升到 0.5.0（hello 版本在 e2e 里验证）", () => {
+    expect(pkg.version).toBe("0.5.0");
   });
 });
 
