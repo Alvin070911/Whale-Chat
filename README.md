@@ -109,6 +109,7 @@ AI 功能需要另外安装 **DSH Desktop** 与鲸聊插件，见下文。
 
 | 版本 | 发布日期 | 主要内容 | 许可 |
 |---|---|---|---|
+| [v2.0.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v2.0.0) | 2027-01-02 | 传输安全、同步恢复、删除账本、主题跟随、日历响应式；Windows 安装包未签名 | Apache 2.0 |
 | [v1.4.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.4.0) | 2026-12-29 | 对话翻译与 DeepSeek 来源、重做新建 AI 对话、人格卡/人格选择题、节日/节气展示与自动更新、月历 3 字修复 | Apache 2.0（重新发布） |
 | [v1.3.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.3.0) | 2026-12-27 | 链接卡片、直链文件/图片/视频 | Apache 2.0（重新发布） |
 | [v1.2.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.2.0) | 2026-12-27 | 大肥鱼发文件、AI 任务条 | Apache 2.0（重新发布） |
