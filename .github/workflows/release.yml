@@ -90,6 +90,10 @@ jobs:
           try {
             $version = (Get-Content -LiteralPath "apps/desktop-ui/package.json" -Raw | ConvertFrom-Json).version
             $setup = Join-Path $PWD "dist/WhaleChatSetup-$version.exe"
+            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $iscc) { throw "没找到 ISCC.exe" }
+            $env:WHALE_ISCC = $iscc.FullName
 
             if ($signed) {
               $encoded = $env:WINDOWS_SIGNING_CERT_BASE64 -replace "\s", ""
@@ -150,9 +154,6 @@ jobs:
 
               Sign-And-Verify $appExe
 
-              $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-              if (-not $iscc) { throw "没找到 ISCC.exe" }
               New-Item -ItemType Directory -Path "dist" -Force | Out-Null
               & $iscc.FullName (Join-Path $PWD "installer/whalechat-electron.iss")
               if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
