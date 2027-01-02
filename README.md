@@ -92,7 +92,7 @@
 
 去 **[Releases](https://github.com/Alvin070911/Whale-Chat/releases)** 下载。
 
-> v1.4.0 是当前已发布版本。v2.0.0 仍是候选版本，尚未发布；v2.0.0 使用新安全握手，Windows Host 与 Android 必须同时升级，升级后重新扫码配对。不要把开发构建当成正式安装包。
+> **v2.1.0 是当前已发布版本**（2027-01-03）。v2.1.0 沿用 v2.0.0 的安全握手与配对协议，正常覆盖升级后保留现有配对；Windows 与 Android 仍建议一起升级。Windows 安装包为未签名包（SmartScreen 会提示未知发布者），Android APK 使用正式签名。不要把开发构建当成正式安装包。
 
 - 本仓库提供的版本全部采用 **Apache License 2.0** 并重新打包；功能与版本号不变，安装包校验值以 Releases 页面为准。
 - **后续版本**统一采用 Apache License 2.0。
@@ -109,6 +109,7 @@ AI 功能需要另外安装 **DSH Desktop** 与鲸聊插件，见下文。
 
 | 版本 | 发布日期 | 主要内容 | 许可 |
 |---|---|---|---|
+| [v2.1.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v2.1.0) | 2027-01-03 | DeepSeek 状态、自动说说、导出优化、完整备份迁移、Markdown 渲染；Windows 安装包未签名 | Apache 2.0 |
 | [v2.0.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v2.0.0) | 2027-01-02 | 传输安全、同步恢复、删除账本、主题跟随、日历响应式；Windows 安装包未签名 | Apache 2.0 |
 | [v1.4.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.4.0) | 2026-12-29 | 对话翻译与 DeepSeek 来源、重做新建 AI 对话、人格卡/人格选择题、节日/节气展示与自动更新、月历 3 字修复 | Apache 2.0（重新发布） |
 | [v1.3.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.3.0) | 2026-12-27 | 链接卡片、直链文件/图片/视频 | Apache 2.0（重新发布） |
@@ -116,7 +117,7 @@ AI 功能需要另外安装 **DSH Desktop** 与鲸聊插件，见下文。
 | [v1.1.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.1.0) | 2026-12-26 | 日历/任务/提醒、到点提醒与早报、Android 正式签名 | Apache 2.0（重新发布） |
 | [v1.0.0](https://github.com/Alvin070911/Whale-Chat/releases/tag/v1.0.0) | 2026-12-11 | 首发 | Apache 2.0（重新发布） |
 
-> v2.1.0 候选版本（DeepSeek 状态、自动说说、导出优化、完整备份迁移、Markdown 渲染）正在审核中，尚未发布；完整更新内容见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/版本更新.md](docs/版本更新.md)。
+> v2.1.0 已发布（DeepSeek 状态、自动说说、导出优化、完整备份迁移、Markdown 渲染）；完整更新内容见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/版本更新.md](docs/版本更新.md)。
 
 ## 快速开始
 

@@ -8,7 +8,7 @@
 
 - 桌面 / 主机 / 安装包 **2.1.0**；Android **2.1.0**（versionCode **14**）。
 - Android 安装包名称：`whalechat-kotlin-2.1.0.apk`（versionName 2.1.0 / versionCode 14），使用与 v1.x / v2.0.0 相同的正式证书签名，可直接覆盖升级。
-- Windows 安装包名称：`WhaleChatSetup-2.1.0.exe`（未签名，仅供审核/手动确认安装）。
+- Windows 安装包名称：`WhaleChatSetup-2.1.0.exe`（未签名；SmartScreen 会提示未知发布者，选择“仍要运行”并核对 SHA-256）。
 - DSH 插件包升级到 **0.5.1**（接口兼容现有 0.4.0）。
 
 ## 本次更新
@@ -78,9 +78,9 @@
 
 ## 发布验证状态
 
-- 本版本已完成桌面、主机、插件与 Android 自动化测试（详见 `CHANGELOG.md` 与审核说明）；尚未完成真实 DSH 桌面联调、Windows GUI 交互与 Android 真机界面人工走查，需在审核中验收。
+- 本版本已完成桌面、主机、插件与 Android 自动化测试（详见 `CHANGELOG.md`）；PR CI 与 Release 预演全部通过，用户已审核确认发布。真实 DSH 桌面联调、Windows GUI 交互与 Android 真机界面仅做了针对性验证，完整界面走查仍建议继续。
 - Android 正式签名 secrets 已配置，Release workflow 会校验 APK 证书；Windows 未配置签名 secrets，按 `docs/security/release-signing.md` 允许的未签名回退发布。
-- 本说明不会把 PR CI 通过等同于正式签名 Release 已验收；实际签名状态以 Release 资产与 `latest.json` 为准。
+- PR CI 与 Release 预演通过不等同于正式发布验收；实际资产哈希、签名状态与发布结果以 Release 页面与 `latest.json` 为准。
 
 ## 许可
 
