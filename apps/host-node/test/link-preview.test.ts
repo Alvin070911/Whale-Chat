@@ -1,6 +1,7 @@
+import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 
-import { LinkPreviewer, type LinkResolution } from "../src/link-preview.js";
+import { LinkPreviewer, fetchPinned, isPrivateIp, pinnedLookupResult, type LinkResolution } from "../src/link-preview.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
 const PDF = Buffer.from("%PDF-1.4\nhello pdf\n");
@@ -327,6 +328,123 @@ describe("直链资源 → 原生消息", () => {
     ]);
     const outputs = await previewer.enrich("https://example.com/big.png");
     expect(outputs).toEqual([{ type: "text", text: "https://example.com/big.png" }]);
+  });
+});
+
+describe("固定 DNS HTTP 传输集成", () => {
+  it("只解析一次并连接到固定 IP，同时保留原始 Host", async () => {
+    let receivedHost = "";
+    const server = createServer((request, response) => {
+      receivedHost = request.headers.host ?? "";
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end("pinned transport");
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("本地测试服务器未绑定端口");
+    let resolveCalls = 0;
+    try {
+      const response = await fetchPinned(
+        `http://example.test:${address.port}/pinned`,
+        undefined,
+        true,
+        async (hostname) => {
+          expect(hostname).toBe("example.test");
+          resolveCalls += 1;
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("pinned transport");
+      expect(resolveCalls).toBe(1);
+      expect(receivedHost).toBe(`example.test:${address.port}`);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("DNS 返回列表中混入私网地址时，在建立连接前整体拒绝", async () => {
+    let resolveCalls = 0;
+    await expect(fetchPinned(
+      "http://example.test/",
+      undefined,
+      false,
+      async () => {
+        resolveCalls += 1;
+        return [
+          { address: "8.8.8.8", family: 4 },
+          { address: "127.0.0.1", family: 4 },
+        ];
+      },
+    )).rejects.toThrow("内网/本机地址不抓取");
+    expect(resolveCalls).toBe(1);
+  });
+
+  it("调用方取消请求时会中止底层 HTTP socket", async () => {
+    const server = createServer((_request, response) => {
+      const timer = setTimeout(() => response.end("too late"), 1000);
+      timer.unref();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("本地测试服务器未绑定端口");
+    const controller = new AbortController();
+    try {
+      const pending = fetchPinned(
+        `http://example.test:${address.port}/slow`,
+        { signal: controller.signal },
+        true,
+        async () => [{ address: "127.0.0.1", family: 4 }],
+      );
+      setTimeout(() => controller.abort(), 30);
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe("固定 DNS lookup 回调", () => {
+  it("按 Node 的 all 选项返回地址数组或单地址", () => {
+    expect(pinnedLookupResult("203.0.113.10", 4, false)).toBe("203.0.113.10");
+    expect(pinnedLookupResult("203.0.113.10", 4, true)).toEqual([
+      { address: "203.0.113.10", family: 4 },
+    ]);
+  });
+});
+
+describe("IP 地址分类", () => {
+  it("拒绝 IPv4 特殊网段及各种 IPv4 嵌入式 IPv6 绕过形式", () => {
+    for (const address of [
+      "192.0.0.8",
+      "192.88.99.1",
+      "::ffff:192.168.1.1",
+      "::ffff:c0a8:0101",
+      "0:0:0:0:0:ffff:c0a8:0101",
+      "2002:c0a8:0101::1",
+      "64:ff9b::c0a8:0101",
+      "64:ff9b:1::c0a8:0101",
+      "fc00::1",
+      "fe80::1",
+      "2001:db8::1",
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+      "2001:100::1",
+    ]) {
+      expect(isPrivateIp(address), address).toBe(true);
+    }
+    expect(isPrivateIp("8.8.8.8")).toBe(false);
+    expect(isPrivateIp("2001:4860:4860::8888")).toBe(false);
+    expect(isPrivateIp("[2001:4860:4860::8888]")).toBe(false);
+    expect(isPrivateIp("[fd00::1]")).toBe(true);
+    expect(isPrivateIp("2001:4860:4860::8888")).toBe(false);
   });
 });
 

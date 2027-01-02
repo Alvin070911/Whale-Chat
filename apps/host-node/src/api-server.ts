@@ -4,7 +4,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { MessagePayload, WhaleMessage, messageToJson } from "@whale/protocol";
 import { HostService, TranslationError, conversationFieldsFrom } from "./host.js";
 import { CalendarError } from "./calendar.js";
-import { readBody } from "./media-server.js";
+import { contentDisposition, isValidMediaId, readBody, readMediaMime } from "./media-server.js";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
   PersonaQuizError,
@@ -39,15 +39,34 @@ export class LocalApiServer {
   async start(port: number): Promise<void> {
     const server = createServer((request, response) => {
       this.handle(request, response).catch((error) => {
-        this.json(response, 500, { error: String(error) });
+        // A peer may abort an upload while readBody is consuming the stream.
+        // Never write to a destroyed/already-finished response.
+        if (response.destroyed || response.writableEnded) return;
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        const tooLarge = error && typeof error === "object" && "name" in error &&
+          (error as { name?: string }).name === "RequestBodyTooLargeError";
+        const malformed = error instanceof SyntaxError;
+        this.json(response, tooLarge ? 413 : malformed ? 400 : 500, {
+          error: tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : "服务器内部错误",
+        });
       });
     });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
       server.listen(port, "127.0.0.1", () => resolve());
     });
-    // SSE 是长连接：不让 Node 默认的 5 分钟请求超时把它掐掉（DSH 插件那条流以前每 5 分钟断一次）
-    server.requestTimeout = 0;
+    // requestTimeout bounds request-body reception, not the lifetime of an SSE
+    // response. Keep SSE streams alive while preventing stalled/slow request bodies.
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 120_000;
+    server.keepAliveTimeout = 5_000;
+    server.maxConnections = 64;
     this.server = server;
     this.host.on("event", this.onHostEvent);
     this.heartbeat = setInterval(() => {
@@ -85,11 +104,13 @@ export class LocalApiServer {
       }
     }
     this.pluginClients.clear();
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-    });
+    const server = this.server;
     this.server = null;
+    if (!server) return;
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // A slow or abandoned request body must not hold HostService disposal forever.
+    server.closeAllConnections();
+    await closed;
   }
 
   private onHostEvent = (event: { type: string; data?: unknown }): void => {
@@ -126,7 +147,7 @@ export class LocalApiServer {
   };
 
   private json(response: ServerResponse, status: number, body: unknown): void {
-    if (response.writableEnded) return;
+    if (response.destroyed || response.writableEnded) return;
     const text = JSON.stringify(body);
     response.writeHead(status, {
       "content-type": "application/json; charset=utf-8",
@@ -140,9 +161,24 @@ export class LocalApiServer {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const route = url.pathname;
 
-    // 改状态的请求必须带令牌（GET 的图片/资源保持开放，<img> 带不了 header）
-    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS") {
-      if (!this.host.checkToken(request.headers as Record<string, string | string[] | undefined>)) {
+    // 本地 API 的所有数据接口都必须带令牌。只公开内容寻址的媒体文件和内置装扮静态资源，
+    // 因为它们会被 <img> 直接加载，无法附加自定义请求头。
+    const publicAsset =
+      (request.method === "GET" || request.method === "HEAD") &&
+      (route.startsWith("/media/") || route.startsWith("/deco/"));
+    // 浏览器原生 EventSource 不支持自定义请求头；仅允许这两个 SSE 路由从查询参数接收令牌。
+    // 其他路由即使带 ?token= 也不会绕过 x-whale-token 校验。
+    let authHeaders = request.headers as Record<string, string | string[] | undefined>;
+    if (
+      request.method === "GET" &&
+      (route === "/events" || route === "/plugin/events") &&
+      !authHeaders["x-whale-token"]
+    ) {
+      const streamToken = url.searchParams.get("token");
+      if (streamToken) authHeaders = { ...authHeaders, "x-whale-token": streamToken };
+    }
+    if (request.method !== "OPTIONS" && !publicAsset) {
+      if (!this.host.checkToken(authHeaders)) {
         this.json(response, 401, { error: "缺少或错误的 x-whale-token" });
         return;
       }
@@ -152,9 +188,19 @@ export class LocalApiServer {
       response.writeHead(204, {
         "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-        "access-control-allow-headers": "content-type,authorization",
+        "access-control-allow-headers": "content-type,authorization,x-whale-token",
       });
       response.end();
+      return;
+    }
+
+    if (request.method === "POST" && route === "/security/api-token/rotate") {
+      try {
+        const token = this.host.rotateApiToken();
+        this.json(response, 200, { ok: true, token });
+      } catch {
+        this.json(response, 500, { error: "无法安全轮换本地 API 令牌" });
+      }
       return;
     }
 
@@ -229,7 +275,7 @@ export class LocalApiServer {
       );
       this.pluginClients.add(response);
       this.host.attachPlugin("dsh-whale-chat");
-      request.on("close", () => {
+      response.on("close", () => {
         this.pluginClients.delete(response);
         this.host.detachPlugin();
       });
@@ -247,7 +293,7 @@ export class LocalApiServer {
       this.clients.add(response);
       // UI 上线：让 host 刷出离线期间攒下的 calendar-due 批次，并立刻跑一次到点检查
       this.host.setUiOnline(true);
-      request.on("close", () => {
+      response.on("close", () => {
         this.clients.delete(response);
         // 最后一个 UI 断开才算离线；插件 /plugin/events 不参与 uiOnline
         this.host.setUiOnline(this.clients.size > 0);
@@ -310,7 +356,7 @@ export class LocalApiServer {
         const payload = JSON.parse(raw) as Record<string, unknown>;
         this.json(response, 200, { ok: true, ...this.host.importChats(payload) });
       } catch (error) {
-        this.json(response, 400, { error: "JSON 读不动：" + String(error) });
+        this.json(response, 400, { error: "导入失败，请检查 JSON 格式和文件内容" });
       }
       return;
     }
@@ -676,6 +722,10 @@ export class LocalApiServer {
 
 if (request.method === "GET" && route.startsWith("/media/")) {
       const id = route.slice("/media/".length);
+      if (!isValidMediaId(id)) {
+        this.json(response, 404, { error: "媒体不存在" });
+        return;
+      }
       const record = this.host.mediaRecord(id);
       const file = this.host.mediaPathFor(id);
       if (!record || !existsSync(file)) {
@@ -683,13 +733,20 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         return;
       }
       const stat = statSync(file);
+      const mime = readMediaMime(file);
+      const inline = mime === "image/png" || mime === "image/jpeg" ||
+        mime === "image/gif" || mime === "image/webp" || mime === "image/avif";
       response.writeHead(200, {
-        "content-type": record.mime,
+        "content-type": mime,
         "content-length": String(stat.size),
-        "access-control-allow-origin": "*",
-        "cache-control": "public, max-age=31536000, immutable",
+        "content-disposition": contentDisposition(record.name, inline ? "inline" : "attachment"),
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        // <img> can display a same-origin/loopback resource without CORS. Do not
+        // grant arbitrary websites script-readable access to private chat media.
+        "cache-control": "private, no-store",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
     // ---- 装扮资源（给渲染进程直接用，和 47801 的 /deco 同一份文件） ----
@@ -711,7 +768,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "cache-control": "public, max-age=31536000, immutable",
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -926,7 +983,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "content-length": String(size),
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -1007,7 +1064,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "cache-control": "public, max-age=31536000, immutable",
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -1182,7 +1239,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         "content-length": String(size),
         "access-control-allow-origin": "*",
       });
-      createReadStream(file).pipe(response);
+      this.pipeFile(file, response);
       return;
     }
 
@@ -1427,7 +1484,7 @@ if (request.method === "GET" && route.startsWith("/media/")) {
         const lines = text.split("\n").filter((line) => line.length > 0);
         this.json(response, 200, { path: this.host.paths.logPath, lines: lines.slice(-tail) });
       } catch (error) {
-        this.json(response, 200, { path: this.host.paths.logPath, lines: [], error: String(error) });
+        this.json(response, 500, { lines: [], error: "日志读取失败" });
       }
       return;
     }
@@ -1493,10 +1550,9 @@ if (request.method === "GET" && route.startsWith("/media/")) {
   }
 
   private messagesAfter(after: number, from: string | null, chatId: string | null): WhaleMessage[] {
-    let found = this.host.messages.filter((m) => m.seq > after);
-    if (chatId) found = found.filter((m) => m.chatId === chatId);
-    if (from) found = found.filter((m) => m.sender === from);
-    return found;
+    // The in-memory host.messages list is intentionally capped for UI rendering.
+    // Incremental history must read SQLite so clients can catch up beyond that window.
+    return this.host.store.afterFiltered(after, { from, chatId, limit: 500 });
   }
 
   /** 日历接口错误 → JSON：业务校验 400 / 不存在 404、请求体坏了 400、其余 500。 */
@@ -1510,7 +1566,14 @@ if (request.method === "GET" && route.startsWith("/media/")) {
       this.json(response, 400, { error: "请求体不是合法的 JSON 对象" });
       return;
     }
-    this.json(response, 500, { error: message });
+    this.json(response, 500, { error: "服务器内部错误" });
+  }
+
+  private pipeFile(file: string, response: ServerResponse): void {
+    const stream = createReadStream(file);
+    stream.on("error", () => response.destroy());
+    response.on("close", () => stream.destroy());
+    stream.pipe(response);
   }
 
   private async body(request: IncomingMessage): Promise<Record<string, unknown>> {

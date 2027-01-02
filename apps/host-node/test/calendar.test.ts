@@ -1429,6 +1429,7 @@ describe("calendarTick：到点 / 错过 / 批处理", () => {
 describe("早报（calendarMorningCheck）", () => {
   it("今天有安排：按开始时间（空的最后）生成固定摘要；只当天一次；不产生 calendar-due", async () => {
     const host = newHost();
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     host.uiOnline = true;
     const day = today();
@@ -1461,6 +1462,7 @@ describe("早报（calendarMorningCheck）", () => {
 
   it("今天没有安排也标记 meta，不重复补发", async () => {
     const host = newHost();
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     const day = today();
     await host.calendarMorningCheck(localDateTimeMs(day, "08:30"));
@@ -1475,6 +1477,7 @@ describe("早报（calendarMorningCheck）", () => {
 
   it("时间窗口：早于 morningTime 不发；08:00 整点发；12:00 含；12:01 不补发", async () => {
     const host = newHost();
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     const day = today();
     host.createCalendarItem({ kind: "reminder", title: "吃药", date: day, startTime: "21:00" });
@@ -1503,6 +1506,7 @@ describe("早报（calendarMorningCheck）", () => {
 
   it("自定义 morningTime；关闭开关不发；calendarChatMode=off 不影响早报", async () => {
     const host = newHost();
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     const day = today();
     host.createCalendarItem({ kind: "reminder", title: "吃药", date: day, startTime: "21:00" });
@@ -1516,6 +1520,7 @@ describe("早报（calendarMorningCheck）", () => {
 
     // 关闭早报：不发、不标记 meta
     const host2 = newHost();
+    host2.prefs.calendarFestivalGreetings = false;
     const log2 = listen(host2);
     host2.createCalendarItem({ kind: "reminder", title: "吃药", date: day, startTime: "21:00" });
     host2.prefs.calendarMorningEnabled = false;
@@ -1530,6 +1535,7 @@ describe("早报（calendarMorningCheck）", () => {
 
     // calendarChatMode=off 只控制到点提醒，不影响早报
     const host3 = newHost();
+    host3.prefs.calendarFestivalGreetings = false;
     const log3 = listen(host3);
     host3.createCalendarItem({ kind: "reminder", title: "吃药", date: day, startTime: "21:00" });
     host3.prefs.calendarChatMode = "off";
@@ -1541,6 +1547,8 @@ describe("早报（calendarMorningCheck）", () => {
 
   it("插件在线 + AI 会话：发 calendar-chat(kind=morning, date=今天)，不直接发；claim 取消兜底", async () => {
     const host = newHost();
+    // This test isolates the morning summary path; holiday greetings have separate coverage.
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     const day = today();
     const event = host.createCalendarItem({ kind: "event", title: "开会", date: day, startTime: "09:00" }).item;
@@ -1567,6 +1575,8 @@ describe("早报（calendarMorningCheck）", () => {
 
   it("插件在线 + AI 会话：早报未 claim 时 45 秒后兜底发摘要", async () => {
     const host = newHost();
+    // This test isolates the morning summary path; holiday greetings have separate coverage.
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     const day = today();
     host.createCalendarItem({ kind: "event", title: "开会", date: day, startTime: "09:00" });
@@ -1587,6 +1597,8 @@ describe("早报（calendarMorningCheck）", () => {
 
   it("插件在线但会话不是 AI（ai:default 被删）：早报发到主聊天固定摘要", async () => {
     const host = newHost();
+    // This test isolates the morning summary path; holiday greetings have separate coverage.
+    host.prefs.calendarFestivalGreetings = false;
     const log = listen(host);
     const day = today();
     await host.deleteConversation("ai:default");

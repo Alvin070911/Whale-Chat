@@ -19,6 +19,7 @@
 | React / React DOM | 18.3.1 | MIT | 界面；`node_modules/react/LICENSE`、`node_modules/react-dom/LICENSE` |
 | qrcode | 1.5.4 | MIT | 配对二维码；`node_modules/qrcode/LICENSE` |
 | ws | 8.23.0 | MIT | 主机 WebSocket；`node_modules/ws/LICENSE` |
+| selfsigned | 5.5.0；`apps/host-node` 直接依赖 | MIT | 生成主机自签名 TLS 证书；<https://github.com/jfromaniello/selfsigned>；代码随主机 `host.mjs` bundle，传递依赖版本与许可见根 `package-lock.json` |
 | chinese-days | 2.0.0 | MIT | 同上（主机打包） |
 | esbuild | 0.24.2 | MIT | 构建工具；`node_modules/esbuild/LICENSE.md` |
 | Vite | 5.4.21 | MIT | 界面构建；`node_modules/vite/LICENSE.md` |

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +10,9 @@ import {
   WhaleIdentity,
   WireFrame,
   b64,
+  createClientHelloProof,
   deriveSessionSecret,
+  unwrapSessionSecret,
   frameFromJson,
   frameToJson,
   fromB64,
@@ -45,11 +48,12 @@ class TestClient {
   channel: SecureChannel | null = null;
   master: Buffer | null = null;
   received: WireFrame[] = [];
+  private pendingClientNonce: Buffer | null = null;
 
   private constructor(private readonly socket: WebSocket) {}
 
   static async connect(port: number): Promise<TestClient> {
-    const socket = new WebSocket("ws://127.0.0.1:" + port);
+    const socket = new WebSocket("wss://127.0.0.1:" + port, { rejectUnauthorized: false, servername: "whalechat.local" });
     await new Promise<void>((resolve, reject) => {
       socket.once("open", () => resolve());
       socket.once("error", reject);
@@ -66,15 +70,46 @@ class TestClient {
       this.received.push(frameFromJson(this.channel.open(json)));
       return;
     }
+    if (json["type"] === "session.init") {
+      const body = json["body"] as Record<string, string>;
+      const nonce = this.pendingClientNonce;
+      if (!this.master || !nonce || body.clientNonce !== b64(nonce)) return;
+      const sessionKey = unwrapSessionSecret(this.master, nonce, {
+        nonce: body.nonce, ciphertext: body.ciphertext, tag: body.tag,
+      });
+      this.channel = SecureChannel.forClient(sessionKey);
+      this.pendingClientNonce = null;
+      return;
+    }
     const frame = frameFromJson(json);
     if (frame.type === "pair.ok") {
+      const nonce = this.pendingClientNonce;
+      if (!nonce || frame.clientNonce !== b64(nonce)) throw new Error("pair handshake nonce mismatch");
       this.master = deriveSessionSecret(this.identity, fromB64(frame.serverPublicKey));
-      this.channel = SecureChannel.forClient(this.master);
+      const sessionKey = unwrapSessionSecret(this.master, nonce, {
+        nonce: frame.nonce, ciphertext: frame.ciphertext, tag: frame.tag,
+      });
+      this.channel = SecureChannel.forClient(sessionKey);
+      this.pendingClientNonce = null;
     }
     this.received.push(frame);
   }
 
   sendPlain(frame: WireFrame): void {
+    if (frame.type === "hello" || frame.type === "pair.request") {
+      const nonce = randomBytes(32);
+      this.pendingClientNonce = nonce;
+      this.channel = null;
+      const withNonce = frame.type === "hello"
+        ? {
+            ...frame,
+            clientNonce: b64(nonce),
+            proof: b64(this.master ? createClientHelloProof(this.master, frame.deviceId, nonce) : randomBytes(32)),
+          } as WireFrame
+        : { ...frame, clientNonce: b64(nonce) } as WireFrame;
+      this.socket.send(JSON.stringify(frameToJson(withNonce)));
+      return;
+    }
     this.socket.send(JSON.stringify(frameToJson(frame)));
   }
 
@@ -94,7 +129,25 @@ class TestClient {
       deviceName: name,
       devicePublicKey: this.identity.publicKeyBase64,
     });
-    await this.waitFor("welcome");
+    const welcome = await this.waitFor("welcome");
+    if (welcome.type === "welcome" && welcome.fullSyncRequired) {
+      const snapshot = await this.waitFor("deletion.snapshot");
+      if (snapshot.type !== "deletion.snapshot") throw new Error("initial deletion snapshot missing");
+      this.send({
+        type: "deletion.snapshot.ack",
+        snapshotId: snapshot.snapshotId,
+        generation: snapshot.generation,
+        through: snapshot.through,
+      });
+      this.send({ type: "ping" });
+      await this.waitFor("pong");
+      this.send({ type: "sync.req", after: 0, limit: 500 });
+      const sync = await this.waitFor("sync.res");
+      if (sync.type !== "sync.res") throw new Error("initial history sync missing");
+      this.send({ type: "sync.complete", generation: snapshot.generation, cursor: welcome.cursor });
+      const ack = await this.waitFor("sync.complete.ack");
+      if (ack.type !== "sync.complete.ack") throw new Error("initial full sync ACK missing");
+    }
   }
 
   async waitFor(type: string, timeoutMs = 4000): Promise<WireFrame> {

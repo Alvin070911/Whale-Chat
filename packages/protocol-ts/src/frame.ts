@@ -140,16 +140,21 @@ export interface FrameBase { frameId?: string }
 
 export interface HelloFrame extends FrameBase {
   type: "hello"; deviceId: string; deviceName: string; platform: string;
-  appVersion: string; since: number;
+  appVersion: string; since: number; clientNonce?: string; proof?: string;
+  lastMessageId?: string;
+  deletionGeneration?: string; deletionCursor?: number; fullSyncPending?: boolean;
 }
 export interface WelcomeFrame extends FrameBase {
   type: "welcome"; serverName: string; cursor: number; paired: boolean;
+  deletionGeneration?: string; deletionSequence?: number; deletionFence?: number;
+  deletionSyncRequired?: boolean; fullSyncRequired?: boolean; preserveLocalHistory?: boolean;
 }
 export interface PairRequestFrame extends FrameBase {
-  type: "pair.request"; token: string; deviceName: string; devicePublicKey: string;
+  type: "pair.request"; token: string; deviceName: string; devicePublicKey: string; appVersion?: string; clientNonce?: string;
 }
 export interface PairOkFrame extends FrameBase {
   type: "pair.ok"; deviceId: string; serverPublicKey: string; pairedAt: number;
+  clientNonce: string; nonce: string; ciphertext: string; tag: string;
 }
 export interface MessageFrame extends FrameBase { type: "msg"; message: WhaleMessage }
 export interface AckFrame extends FrameBase {
@@ -160,12 +165,29 @@ export interface SyncRequestFrame extends FrameBase { type: "sync.req"; after: n
 export interface SyncResponseFrame extends FrameBase {
   type: "sync.res"; messages: WhaleMessage[]; cursor: number; hasMore: boolean;
 }
+export interface SyncCompleteFrame extends FrameBase {
+  type: "sync.complete"; generation: string; cursor: number;
+}
+export interface SyncCompleteAckFrame extends FrameBase {
+  type: "sync.complete.ack"; generation: string; cursor: number;
+}
 export interface ConversationsFrame extends FrameBase {
   type: "conversations"; conversations: ConversationInfo[];
 }
 export interface DeleteFrame extends FrameBase { type: "delete"; messageId: string; chatId: string }
 /** 删除墓碑：手机重连时拿这份列表清掉本地残留（主机已经删掉的消息）。 */
 export interface DeletionsFrame extends FrameBase { type: "deletions"; ids: string[] }
+export interface DeletionsAckFrame extends FrameBase { type: "deletions.ack"; ids: string[] }
+/** Complete deletion snapshot page; the client ACKs only after all pages are committed locally. */
+export interface DeletionSnapshotFrame extends FrameBase {
+  type: "deletion.snapshot";
+  snapshotId: string; generation: string; through: number;
+  page: number; pages: number; ids: string[];
+}
+export interface DeletionSnapshotAckFrame extends FrameBase {
+  type: "deletion.snapshot.ack";
+  snapshotId: string; generation: string; through: number;
+}
 export interface CallFrame extends FrameBase {
   type: "call"; callId: string; signal: CallSignal; media: string;
   sdp?: string; candidate?: string;
@@ -211,8 +233,8 @@ export interface ErrorFrame extends FrameBase { type: "error"; code: string; mes
 
 export type WireFrame =
   | HelloFrame | WelcomeFrame | PairRequestFrame | PairOkFrame | MessageFrame
-  | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | ConversationsFrame
-  | DeleteFrame | DeletionsFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
+  | AckFrame | TypingFrame | SyncRequestFrame | SyncResponseFrame | SyncCompleteFrame | SyncCompleteAckFrame | ConversationsFrame
+  | DeleteFrame | DeletionsFrame | DeletionsAckFrame | DeletionSnapshotFrame | DeletionSnapshotAckFrame | CallFrame | SpaceFrame | DecoFrame | CalendarFrame | PingFrame | PongFrame | ErrorFrame
   | ConversationCreateFrame | ConversationCreatedFrame | TranslationFrame;
 
 export function frameToJson(frame: WireFrame): Json {
@@ -234,13 +256,34 @@ function bodyToJson(frame: WireFrame): Json {
       return {
         deviceId: frame.deviceId, deviceName: frame.deviceName, platform: frame.platform,
         appVersion: frame.appVersion, since: frame.since,
+        ...(frame.clientNonce !== undefined ? { clientNonce: frame.clientNonce } : {}),
+        ...(frame.proof !== undefined ? { proof: frame.proof } : {}),
+        ...(frame.lastMessageId !== undefined ? { lastMessageId: frame.lastMessageId } : {}),
+        ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
+        ...(frame.deletionCursor !== undefined ? { deletionCursor: frame.deletionCursor } : {}),
+        ...(frame.fullSyncPending !== undefined ? { fullSyncPending: frame.fullSyncPending } : {}),
       };
     case "welcome":
-      return { serverName: frame.serverName, cursor: frame.cursor, paired: frame.paired };
+      return {
+        serverName: frame.serverName, cursor: frame.cursor, paired: frame.paired,
+        ...(frame.deletionGeneration !== undefined ? { deletionGeneration: frame.deletionGeneration } : {}),
+        ...(frame.deletionSequence !== undefined ? { deletionSequence: frame.deletionSequence } : {}),
+        ...(frame.deletionFence !== undefined ? { deletionFence: frame.deletionFence } : {}),
+        ...(frame.deletionSyncRequired !== undefined ? { deletionSyncRequired: frame.deletionSyncRequired } : {}),
+        ...(frame.fullSyncRequired !== undefined ? { fullSyncRequired: frame.fullSyncRequired } : {}),
+        ...(frame.preserveLocalHistory !== undefined ? { preserveLocalHistory: frame.preserveLocalHistory } : {}),
+      };
     case "pair.request":
-      return { token: frame.token, deviceName: frame.deviceName, devicePublicKey: frame.devicePublicKey };
+      return {
+        token: frame.token, deviceName: frame.deviceName, devicePublicKey: frame.devicePublicKey,
+        ...(frame.appVersion ? { appVersion: frame.appVersion } : {}),
+        ...(frame.clientNonce !== undefined ? { clientNonce: frame.clientNonce } : {}),
+      };
     case "pair.ok":
-      return { deviceId: frame.deviceId, serverPublicKey: frame.serverPublicKey, pairedAt: frame.pairedAt };
+      return {
+        deviceId: frame.deviceId, serverPublicKey: frame.serverPublicKey, pairedAt: frame.pairedAt,
+        clientNonce: frame.clientNonce, nonce: frame.nonce, ciphertext: frame.ciphertext, tag: frame.tag,
+      };
     case "msg":
       return messageToJson(frame.message);
     case "ack":
@@ -254,6 +297,9 @@ function bodyToJson(frame: WireFrame): Json {
         messages: frame.messages.map(messageToJson),
         cursor: frame.cursor, hasMore: frame.hasMore,
       };
+    case "sync.complete":
+    case "sync.complete.ack":
+      return { generation: frame.generation, cursor: frame.cursor };
     case "conversations":
       return { conversations: frame.conversations.map(conversationToJson) };
     case "translation":
@@ -276,7 +322,15 @@ function bodyToJson(frame: WireFrame): Json {
     case "delete":
       return { messageId: frame.messageId, chatId: frame.chatId };
     case "deletions":
+    case "deletions.ack":
       return { ids: frame.ids };
+    case "deletion.snapshot":
+      return {
+        snapshotId: frame.snapshotId, generation: frame.generation, through: frame.through,
+        page: frame.page, pages: frame.pages, ids: frame.ids,
+      };
+    case "deletion.snapshot.ack":
+      return { snapshotId: frame.snapshotId, generation: frame.generation, through: frame.through };
     case "space":
     case "deco":
     case "calendar":
@@ -314,6 +368,12 @@ export function frameFromJson(json: Json): WireFrame {
         platform: reqString(body, "platform"),
         appVersion: optString(body, "appVersion") ?? "",
         since: optInt(body, "since") ?? 0,
+        clientNonce: reqNonEmptyString(body, "clientNonce"),
+        proof: reqNonEmptyString(body, "proof"),
+        lastMessageId: optString(body, "lastMessageId"),
+        deletionGeneration: optString(body, "deletionGeneration"),
+        deletionCursor: optInt(body, "deletionCursor"),
+        fullSyncPending: optBool(body, "fullSyncPending"),
       };
     case "welcome":
       return {
@@ -321,6 +381,12 @@ export function frameFromJson(json: Json): WireFrame {
         serverName: reqString(body, "serverName"),
         cursor: reqInt(body, "cursor"),
         paired: optBool(body, "paired") ?? true,
+        deletionGeneration: optString(body, "deletionGeneration"),
+        deletionSequence: optInt(body, "deletionSequence"),
+        deletionFence: optInt(body, "deletionFence"),
+        deletionSyncRequired: optBool(body, "deletionSyncRequired"),
+        fullSyncRequired: optBool(body, "fullSyncRequired"),
+        preserveLocalHistory: optBool(body, "preserveLocalHistory"),
       };
     case "pair.request":
       return {
@@ -328,6 +394,8 @@ export function frameFromJson(json: Json): WireFrame {
         token: reqNonEmptyString(body, "token"),
         deviceName: reqString(body, "deviceName"),
         devicePublicKey: reqNonEmptyString(body, "devicePublicKey"),
+        appVersion: optString(body, "appVersion") ?? "",
+        clientNonce: reqNonEmptyString(body, "clientNonce"),
       };
     case "pair.ok":
       return {
@@ -335,6 +403,10 @@ export function frameFromJson(json: Json): WireFrame {
         deviceId: reqNonEmptyString(body, "deviceId"),
         serverPublicKey: reqNonEmptyString(body, "serverPublicKey"),
         pairedAt: reqInt(body, "pairedAt"),
+        clientNonce: reqNonEmptyString(body, "clientNonce"),
+        nonce: reqNonEmptyString(body, "nonce"),
+        ciphertext: reqNonEmptyString(body, "ciphertext"),
+        tag: reqNonEmptyString(body, "tag"),
       };
     case "msg":
       return { ...base, type, message: messageFromJson(body) };
@@ -351,12 +423,23 @@ export function frameFromJson(json: Json): WireFrame {
         chatId: reqNonEmptyString(body, "chatId"),
         typing: reqBool(body, "typing"),
       };
-    case "sync.req":
+    case "sync.req": {
+      const after = reqInt(body, "after");
+      const limit = optInt(body, "limit") ?? 200;
+      if (after < 0) throw new ProtocolError("sync cursor 不能为负数", "after");
+      if (limit < 1 || limit > 2_000) throw new ProtocolError("sync page limit 必须在 1 到 2000 之间", "limit");
+      return { ...base, type, after, limit };
+    }
+    case "sync.complete":
+    case "sync.complete.ack": {
+      const cursor = reqInt(body, "cursor");
+      if (cursor < 0) throw new ProtocolError("full sync cursor 无效", "cursor");
       return {
         ...base, type,
-        after: reqInt(body, "after"),
-        limit: optInt(body, "limit") ?? 200,
+        generation: reqNonEmptyString(body, "generation"),
+        cursor,
       };
+    }
     case "sync.res": {
       const raw = body["messages"];
       if (!Array.isArray(raw)) throw new ProtocolError("messages 应为数组", "messages");
@@ -412,10 +495,38 @@ export function frameFromJson(json: Json): WireFrame {
         messageId: reqNonEmptyString(body, "messageId"),
         chatId: reqString(body, "chatId"),
       };
-    case "deletions": {
+    case "deletions":
+    case "deletions.ack": {
       const raw = body["ids"];
       const list = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
       return { ...base, type, ids: list };
+    }
+    case "deletion.snapshot": {
+      const raw = body["ids"];
+      if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+        throw new ProtocolError("deletion snapshot ids 应为字符串数组", "ids");
+      }
+      const page = reqInt(body, "page");
+      const pages = reqInt(body, "pages");
+      const through = reqInt(body, "through");
+      if (pages < 1 || page < 0 || page >= pages || through < 0) {
+        throw new ProtocolError("deletion snapshot 页信息无效", "page");
+      }
+      return {
+        ...base, type, snapshotId: reqNonEmptyString(body, "snapshotId"),
+        generation: reqNonEmptyString(body, "generation"), through, page, pages,
+        ids: raw as string[],
+      };
+    }
+    case "deletion.snapshot.ack": {
+      const through = reqInt(body, "through");
+      if (through < 0) throw new ProtocolError("deletion snapshot cursor 无效", "through");
+      return {
+        ...base, type,
+        snapshotId: reqNonEmptyString(body, "snapshotId"),
+        generation: reqNonEmptyString(body, "generation"),
+        through,
+      };
     }
     case "space":
     case "deco":

@@ -5,13 +5,14 @@ import 'package:cryptography/cryptography.dart'
 
 import 'errors.dart';
 
-/// 二维码里的配对信息：`whale://pair?h=<ip>&p=<port>&t=<token>&k=<base64 公钥>`。
+/// QR pairing data. The TLS fingerprint binds WSS/HTTPS to the scanned host.
 class PairingPayload {
   const PairingPayload({
     required this.host,
     required this.port,
     required this.token,
     required this.publicKeyBase64,
+    required this.tlsCertSha256Fingerprint,
     this.name = '',
   });
 
@@ -21,13 +22,16 @@ class PairingPayload {
   final String host;
   final int port;
 
-  /// 一次性配对 token，5 分钟有效。
+  /// One-time pairing token, valid for five minutes.
   final String token;
 
-  /// 主机 X25519 公钥（base64）。
+  /// Host X25519 public key (base64).
   final String publicKeyBase64;
 
-  /// 主机显示名。
+  /// SHA-256 fingerprint of the host TLS certificate (lowercase hex).
+  final String tlsCertSha256Fingerprint;
+
+  /// Host display name.
   final String name;
 
   Uri toUri() => Uri(
@@ -38,6 +42,7 @@ class PairingPayload {
           'p': '$port',
           't': token,
           'k': publicKeyBase64,
+          'f': tlsCertSha256Fingerprint,
           if (name.isNotEmpty) 'n': name,
         },
       );
@@ -46,29 +51,51 @@ class PairingPayload {
 
   static PairingPayload parse(String raw) {
     final uri = Uri.tryParse(raw.trim());
-    if (uri == null || uri.scheme != scheme) {
+    if (uri == null ||
+        uri.scheme != scheme ||
+        uri.host != hostAndPath ||
+        uri.path.isNotEmpty) {
       throw const ProtocolException('不是鲸聊配对二维码', field: 'qr');
     }
+
     final host = uri.queryParameters['h'];
     final port = int.tryParse(uri.queryParameters['p'] ?? '');
     final token = uri.queryParameters['t'];
     final key = uri.queryParameters['k'];
-    if (host == null || host.isEmpty || port == null || port <= 0 || port > 65535) {
+    final fingerprints = uri.queryParametersAll['f'] ?? const <String>[];
+    final fingerprint = fingerprints.length == 1
+        ? fingerprints.single.toLowerCase()
+        : null;
+
+    if (host == null ||
+        host.isEmpty ||
+        port == null ||
+        port <= 0 ||
+        port > 65535) {
       throw const ProtocolException('配对二维码缺少主机信息', field: 'qr');
     }
     if (token == null || token.isEmpty || key == null || key.isEmpty) {
       throw const ProtocolException('配对二维码缺少 token 或公钥', field: 'qr');
     }
+    if (fingerprint == null ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(fingerprint)) {
+      throw const ProtocolException(
+        '配对二维码缺少或包含无效的 TLS 证书指纹，请重新扫码',
+        field: 'qr',
+      );
+    }
+
     return PairingPayload(
       host: host,
       port: port,
       token: token,
       publicKeyBase64: key,
+      tlsCertSha256Fingerprint: fingerprint,
       name: uri.queryParameters['n'] ?? '',
     );
   }
 
-  /// 把 base64 公钥转成 X25519 公钥对象。
+  /// Decode the base64 host key into an X25519 public key.
   SimplePublicKey toPublicKey() {
     final bytes = base64DecodeSafe(publicKeyBase64);
     if (bytes.length != 32) {
@@ -78,7 +105,7 @@ class PairingPayload {
   }
 }
 
-/// base64 解码，容忍 URL-safe 变体与缺省 padding。
+/// Decode base64 while accepting URL-safe variants and missing padding.
 List<int> base64DecodeSafe(String value) {
   var normalized = value.replaceAll('-', '+').replaceAll('_', '/');
   while (normalized.length % 4 != 0) {

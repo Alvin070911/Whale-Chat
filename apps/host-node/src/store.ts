@@ -1,8 +1,9 @@
 import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
 import {
   MessageStatus, WhaleMessage, messageFromJson, messageToJson, toMessageStatus,
 } from "@whale/protocol";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { CalendarAuthor, CalendarKind, CalendarRepeat, CalendarRow } from "./calendar.js";
 
@@ -289,6 +290,22 @@ export class MessageStore {
   static open(dbPath: string): MessageStore {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
+    try {
+      // Migrations are serialized across processes and committed as one unit. If any
+      // migration fails, rollback the schema/data changes and close this connection.
+      db.exec("PRAGMA busy_timeout = 10000;");
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("BEGIN IMMEDIATE;");
+      const addColumnIfMissing = (table: string, column: string, definition: string): void => {
+        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+        if (!exists) return;
+        const columns = db.prepare("PRAGMA table_info(" + JSON.stringify(table) + ")").all() as { name: string }[];
+        if (!columns.some((item) => item.name === column)) {
+          db.exec("ALTER TABLE " + JSON.stringify(table) + " ADD COLUMN " + definition);
+        }
+      };
+    // Wait for other host processes/workers holding SQLite write locks instead of failing immediately.
+    db.exec("PRAGMA busy_timeout = 10000;");
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec(`
       CREATE TABLE IF NOT EXISTS messages (
@@ -305,16 +322,14 @@ export class MessageStore {
       );
     `);
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);");
-    try {
-      db.exec("UPDATE messages SET chat_id = 'chat' WHERE chat_id = 'main'");
-    } catch {
-      // 老库可能没有 messages 表
-    }
-    try {
-      db.exec("ALTER TABLE messages ADD COLUMN reasoning TEXT");
-    } catch {
-      // 已经有了
-    }
+    // Keep the sync cursor independent from message rows so deleting the newest message cannot rewind it.
+    db.exec("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);");
+    db.exec(
+      "INSERT INTO app_meta(key, value) VALUES('message_seq', COALESCE((SELECT MAX(seq) FROM messages), 0)) " +
+        "ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+    );
+    db.exec("UPDATE messages SET chat_id = 'chat' WHERE chat_id = 'main'");
+    addColumnIfMissing("messages", "reasoning", "reasoning TEXT");
     db.exec(`
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
@@ -326,48 +341,19 @@ export class MessageStore {
       announce TEXT NOT NULL DEFAULT ''
       );
     `);
-    try {
-      db.exec("ALTER TABLE messages ADD COLUMN sender_id TEXT");
-    } catch {
-      // 已经有了
-    }
-    try {
-      db.exec("ALTER TABLE messages ADD COLUMN edited_at INTEGER");
-    } catch {
-      // 已经有了
-    }
-    try {
-      try { db.exec("ALTER TABLE guestbook ADD COLUMN reply_to TEXT"); } catch { /* 已有 */ }
-    try { db.exec("ALTER TABLE conversations ADD COLUMN announce TEXT NOT NULL DEFAULT ''"); } catch { /* 已有 */ }
-    db.exec("ALTER TABLE conversations ADD COLUMN members TEXT NOT NULL DEFAULT '[]'");
-    } catch {
-      // 老库已经有这一列
-    }
+    addColumnIfMissing("messages", "sender_id", "sender_id TEXT");
+    addColumnIfMissing("messages", "edited_at", "edited_at INTEGER");
+    addColumnIfMissing("conversations", "announce", "announce TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "members", "members TEXT NOT NULL DEFAULT '[]'");
     // 本对话自己的设置（拟人行为 / 音色）：空 = 跟随全局
-    try {
-      db.exec("ALTER TABLE conversations ADD COLUMN behavior TEXT NOT NULL DEFAULT ''");
-    } catch {
-      // 已有
-    }
-    try {
-      db.exec("ALTER TABLE conversations ADD COLUMN voice TEXT NOT NULL DEFAULT ''");
-    } catch {
-      // 已有
-    }
+    addColumnIfMissing("conversations", "behavior", "behavior TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "voice", "voice TEXT NOT NULL DEFAULT ''");
     // v1.4 本对话设置：人格卡 / 对方语言 / 关系 / 对方头像 / 自动翻译
-    for (const sql of [
-      "ALTER TABLE conversations ADD COLUMN persona TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN language TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN relationship TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN avatar_media_id TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE conversations ADD COLUMN auto_translate INTEGER NOT NULL DEFAULT 1",
-    ]) {
-      try {
-        db.exec(sql);
-      } catch {
-        // 已有
-      }
-    }
+    addColumnIfMissing("conversations", "persona", "persona TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "language", "language TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "relationship", "relationship TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "avatar_media_id", "avatar_media_id TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing("conversations", "auto_translate", "auto_translate INTEGER NOT NULL DEFAULT 1");
     db.exec(`
       CREATE TABLE IF NOT EXISTS message_translations (
         message_id TEXT NOT NULL,
@@ -392,6 +378,14 @@ export class MessageStore {
         public_key TEXT NOT NULL,
         paired_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS device_hello_nonces (
+        device_id TEXT NOT NULL,
+        nonce_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, nonce_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_hello_nonces_created
+        ON device_hello_nonces(created_at);
     `);
     db.exec(`
       CREATE TABLE IF NOT EXISTS media (
@@ -452,7 +446,88 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         created_at INTEGER NOT NULL
       );
     `);
+    addColumnIfMissing("guestbook", "reply_to", "reply_to TEXT");
     db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+    // Durable deletion tombstones must not be truncated: an offline peer may miss
+    // more than 500 deletions before it reconnects.
+    db.exec("CREATE TABLE IF NOT EXISTS deleted_messages (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)");
+    // Keep a compact permanent idempotency ledger after delivery ACKs are collected.
+    // This prevents a delayed retry from resurrecting a message whose delivery tombstone was ACKed.
+    db.exec("CREATE TABLE IF NOT EXISTS deleted_message_ids (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)");
+    // Track deletion delivery per paired device: one phone must not ACK another phone's tombstones.
+    db.exec("CREATE TABLE IF NOT EXISTS deletion_acks (message_id TEXT NOT NULL, device_id TEXT NOT NULL, PRIMARY KEY (message_id, device_id))");
+    const legacyDeleted = db.prepare("SELECT value FROM meta WHERE key = 'deleted_ids'").get();
+    if (legacyDeleted) {
+      try {
+        const ids = JSON.parse(text(legacyDeleted, "value"));
+        if (Array.isArray(ids)) {
+          const insertDeleted = db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)");
+          ids.forEach((id, index) => {
+            if (typeof id === "string" && id.length > 0) insertDeleted.run(id, Date.now() + index);
+          });
+        }
+      } catch {
+        // Ignore malformed legacy metadata; new tombstones use the dedicated table.
+      }
+      db.prepare("DELETE FROM meta WHERE key = 'deleted_ids'").run();
+    }
+    db.exec("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) SELECT id, deleted_at FROM deleted_messages");
+    // Ordered deletion events provide a durable generation/sequence checkpoint.
+    // The permanent ID ledger remains authoritative; this log is not compacted yet.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS deletion_events (
+        seq INTEGER PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('deleted', 'restored')),
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_deletion_events_message ON deletion_events(message_id, seq);
+      CREATE TABLE IF NOT EXISTS deletion_devices (
+        device_id TEXT PRIMARY KEY,
+        generation TEXT NOT NULL,
+        acknowledged_seq INTEGER NOT NULL DEFAULT 0,
+        delivered_seq INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    const generationRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_generation'").get() as Row | undefined;
+    if (!generationRow) {
+      db.prepare("INSERT INTO meta(key, value) VALUES('deletion_generation', ?)").run(randomUUID());
+    }
+    const sequenceRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_sequence'").get() as Row | undefined;
+    if (!sequenceRow) db.prepare("INSERT INTO meta(key, value) VALUES('deletion_sequence', '0')").run();
+    const fenceRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_compacted_through'").get() as Row | undefined;
+    if (!fenceRow) db.prepare("INSERT INTO meta(key, value) VALUES('deletion_compacted_through', '0')").run();
+    const eventSchemaRow = db.prepare("SELECT value FROM meta WHERE key = 'deletion_event_schema'").get() as Row | undefined;
+    if (!eventSchemaRow) {
+      // Backfill the currently active legacy IDs exactly once. Historical IDs remain
+      // protected by deleted_message_ids; no TTL or automatic compaction is enabled.
+      const existingSequenceRow = db.prepare(
+        "SELECT value FROM meta WHERE key = 'deletion_sequence'",
+      ).get() as { value: string } | undefined;
+      let sequence = existingSequenceRow ? Number(existingSequenceRow.value) : 0;
+      if (!Number.isSafeInteger(sequence) || sequence < 0) {
+        throw new Error("invalid persisted deletion sequence");
+      }
+      const insertEvent = db.prepare(
+        "INSERT OR IGNORE INTO deletion_events(seq, message_id, action, created_at) VALUES(?, ?, 'deleted', ?)",
+      );
+      const legacyRows = db.prepare(
+        "SELECT id, deleted_at FROM deleted_message_ids ORDER BY deleted_at ASC, rowid ASC",
+      ).all() as Row[];
+      for (const row of legacyRows) {
+        sequence += 1;
+        insertEvent.run(sequence, text(row, "id"), int(row, "deleted_at"));
+      }
+      db.prepare("UPDATE meta SET value = ? WHERE key = 'deletion_sequence'").run(String(sequence));
+      db.prepare("INSERT INTO meta(key, value) VALUES('deletion_event_schema', '1')").run();
+    }
+    const currentGeneration = String(
+      (db.prepare("SELECT value FROM meta WHERE key = 'deletion_generation'").get() as { value: string }).value,
+    );
+    db.prepare(
+      "INSERT OR IGNORE INTO deletion_devices(device_id, generation, acknowledged_seq, delivered_seq) " +
+      "SELECT device_id, ?, 0, 0 FROM peers",
+    ).run(currentGeneration);
     db.exec(`
       CREATE TABLE IF NOT EXISTS stickers (
       id TEXT PRIMARY KEY,
@@ -512,11 +587,7 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       );
     `);
     // 每天的心情：老库没有这一列就补上（空 = 没记）
-    try {
-      db.exec("ALTER TABLE diaries ADD COLUMN mood TEXT NOT NULL DEFAULT ''");
-    } catch {
-      // 已经有了
-    }
+    addColumnIfMissing("diaries", "mood", "mood TEXT NOT NULL DEFAULT ''");
     db.exec("CREATE INDEX IF NOT EXISTS idx_diaries_date ON diaries(date);");
     // ---- 日历 / 任务 / 提醒 ----
     // 老库自动补表：只新增，不动已有表的数据
@@ -551,7 +622,13 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         PRIMARY KEY (series_id, date)
       );
     `);
-    return new MessageStore(db, dbPath);
+      db.exec("COMMIT;");
+      return new MessageStore(db, dbPath);
+    } catch (error) {
+      try { db.exec("ROLLBACK;"); } catch { /* transaction may not have started or may already be rolled back */ }
+      try { db.close(); } catch { /* preserve the original migration error */ }
+      throw error;
+    }
   }
 
   /** 完整性自检：返回 "ok" 或 SQLite 给出的原因。 */
@@ -591,8 +668,6 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       const existing = this.listBackups(dir);
       if (existing[0] && Date.now() - existing[0].at < minGapMs) return null;
       mkdirSync(dir, { recursive: true });
-      // 先合并 WAL，保证复制出来的文件是完整的
-      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
       const now = new Date();
       const stamp =
         now.getFullYear().toString() +
@@ -601,9 +676,13 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         "-" +
         String(now.getHours()).padStart(2, "0") +
         String(now.getMinutes()).padStart(2, "0") +
-        String(now.getSeconds()).padStart(2, "0");
+        String(now.getSeconds()).padStart(2, "0") +
+        "-" +
+        String(now.getMilliseconds()).padStart(3, "0");
       const target = path.join(dir, "whalechat-" + stamp + ".db");
-      copyFileSync(this.dbPath, target);
+      // VACUUM INTO creates a consistent SQLite snapshot, including committed WAL pages.
+      // Copying only the main file after a best-effort checkpoint can silently omit concurrent WAL writes.
+      this.db.prepare("VACUUM INTO ?").run(target);
       const bytes = statSync(target).size;
       for (const old of this.listBackups(dir).slice(keep)) rmSync(old.file, { force: true });
       return { file: target, bytes };
@@ -626,31 +705,221 @@ CREATE TABLE IF NOT EXISTS moment_comments (
       .prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(key, value);
   }
-  /** 删除过的消息 id（墓碑）：手机端重连后按这个把本地残留清掉。 */
+  private appendDeletionEvent(id: string, action: "deleted" | "restored"): number {
+    const next = this.deletionLedgerState().currentSequence + 1;
+    this.db.prepare(
+      "INSERT INTO deletion_events(seq, message_id, action, created_at) VALUES(?, ?, ?, ?)",
+    ).run(next, id, action, Date.now());
+    this.setMeta("deletion_sequence", String(next));
+    return next;
+  }
+
+  /** Durable deletion tombstone and ordered event: peers may be offline indefinitely. */
   recordDeletion(id: string): void {
-    const current = this.deletedMessageIds();
-    if (current.includes(id)) return;
-    // 只留最近 500 条，够覆盖对端离线期间删掉的东西
-    const next = [id, ...current].slice(0, 500);
-    this.setMeta("deleted_ids", JSON.stringify(next));
+    if (!id) return;
+    const deletedAt = Date.now();
+    this.transaction(() => {
+      if (!this.hasDeletion(id)) {
+        this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+        this.appendDeletionEvent(id, "deleted");
+      }
+      this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+    });
   }
 
-  /** 撤销删除时要把墓碑也撤掉，不然对端重连还会被删一次。 */
+  /** True for both pending tombstones and IDs whose delivery tombstone was already ACKed. */
+  hasDeletion(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM deleted_message_ids WHERE id = ?").get(id);
+  }
+
+  /** Undoing a deletion appends a restoration event; the sequence itself never rewinds. */
   forgetDeletion(id: string): void {
-    const current = this.deletedMessageIds();
-    if (!current.includes(id)) return;
-    this.setMeta("deleted_ids", JSON.stringify(current.filter((item) => item !== id)));
+    this.transaction(() => {
+      if (this.hasDeletion(id)) this.appendDeletionEvent(id, "restored");
+      this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM deleted_message_ids WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM deletion_acks WHERE message_id = ?").run(id);
+    });
   }
 
-  deletedMessageIds(): string[] {
-    const raw = this.getMeta("deleted_ids");
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-    } catch {
-      return [];
-    }
+  /** Return only tombstones that the specified paired device has not acknowledged yet. */
+  deletedMessageIds(deviceId?: string): string[] {
+    const rows = deviceId
+      ? this.db.prepare(
+          "SELECT d.id FROM deleted_messages d WHERE NOT EXISTS " +
+            "(SELECT 1 FROM deletion_acks a WHERE a.message_id = d.id AND a.device_id = ?) " +
+            "ORDER BY d.deleted_at DESC, d.rowid DESC",
+        ).all(deviceId)
+      : this.db.prepare("SELECT id FROM deleted_messages ORDER BY deleted_at DESC, rowid DESC").all();
+    return rows.map((row) => text(row, "id"));
+  }
+
+  /** All historical deleted IDs, including tombstones already ACKed by every currently paired device. */
+  allDeletedMessageIds(): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM deleted_message_ids ORDER BY deleted_at DESC, rowid DESC")
+      .all() as Row[];
+    return rows.map((row) => text(row, "id"));
+  }
+
+  /** Durable host deletion checkpoint used by the staged generation/fence rollout. */
+  deletionLedgerState(): { generation: string; currentSequence: number; compactedThrough: number } {
+    const generation = this.getMeta("deletion_generation");
+    if (!generation) throw new Error("deletion ledger generation is missing");
+    const parse = (key: string): number => {
+      const value = Number(this.getMeta(key) ?? "0");
+      if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid deletion ledger value: " + key);
+      return value;
+    };
+    return {
+      generation,
+      currentSequence: parse("deletion_sequence"),
+      compactedThrough: parse("deletion_compacted_through"),
+    };
+  }
+
+  /**
+   * Rotate the host epoch after a detected database rollback. Preserve the permanent
+   * ID ledger, rebuild a contiguous snapshot sequence, and invalidate every peer cursor.
+   */
+  rotateDeletionGenerationForRestore(): { generation: string; currentSequence: number; compactedThrough: number } {
+    const generation = randomUUID();
+    this.transaction(() => {
+      this.db.exec("DELETE FROM deletion_events");
+      this.setMeta("deletion_generation", generation);
+      this.setMeta("deletion_sequence", "0");
+      this.setMeta("deletion_compacted_through", "0");
+      this.db.prepare(
+        "UPDATE deletion_devices SET generation = ?, acknowledged_seq = 0, delivered_seq = 0",
+      ).run(generation);
+      const deleted = this.db.prepare(
+        "SELECT id, deleted_at FROM deleted_message_ids ORDER BY deleted_at ASC, rowid ASC",
+      ).all() as Row[];
+      for (const row of deleted) {
+        this.appendDeletionEvent(text(row, "id"), "deleted");
+      }
+    });
+    return this.deletionLedgerState();
+  }
+
+  deletionEventsAfter(
+    sequence: number,
+    limit = 500,
+  ): { sequence: number; messageId: string; action: "deleted" | "restored"; createdAt: number }[] {
+    const rows = this.db.prepare(
+      "SELECT seq, message_id, action, created_at FROM deletion_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+    ).all(Math.max(0, Math.floor(sequence)), safeQueryLimit(limit, 500)) as Row[];
+    return rows.map((row) => ({
+      sequence: int(row, "seq"),
+      messageId: text(row, "message_id"),
+      action: text(row, "action") as "deleted" | "restored",
+      createdAt: int(row, "created_at"),
+    }));
+  }
+
+  /** Record the highest event sequence actually sent to a currently paired device. */
+  markDeletionEventsDelivered(deviceId: string, generation: string, through: number): boolean {
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
+          through < state.compactedThrough || through > state.currentSequence ||
+          !this.findPeer(deviceId)) return false;
+      const result = this.db.prepare(
+        "UPDATE deletion_devices SET delivered_seq = MAX(delivered_seq, ?) WHERE device_id = ? AND generation = ?",
+      ).run(through, deviceId, generation);
+      if (Number(result.changes) > 0) return true;
+      const existing = this.db.prepare(
+        "SELECT delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+      ).get(deviceId, generation) as Row | undefined;
+      return !!existing && int(existing, "delivered_seq") >= through;
+    });
+  }
+
+  /** Accept only monotonic ACKs bounded by the sequence the host actually delivered. */
+  acknowledgeDeletionCursor(deviceId: string, generation: string, through: number): boolean {
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      if (!deviceId || generation !== state.generation || !Number.isSafeInteger(through) ||
+          through < state.compactedThrough || through > state.currentSequence) return false;
+      const current = this.db.prepare(
+        "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+      ).get(deviceId, generation) as Row | undefined;
+      if (!current) return false;
+      const acknowledged = int(current, "acknowledged_seq");
+      const delivered = int(current, "delivered_seq");
+      if (through < acknowledged || through > delivered) return false;
+      this.db.prepare(
+        "UPDATE deletion_devices SET acknowledged_seq = ? WHERE device_id = ? AND generation = ?",
+      ).run(through, deviceId, generation);
+      // A generation-bound snapshot contains every currently deleted ID through this
+      // sequence. Persist the equivalent per-message ACKs as well, so the legacy
+      // pending-tombstone query cannot resend IDs already covered by the snapshot.
+      this.db.prepare(
+        "INSERT OR IGNORE INTO deletion_acks(message_id, device_id) " +
+          "SELECT d.id, ? FROM deleted_messages d " +
+          "JOIN (SELECT message_id, MAX(seq) AS latest_seq FROM deletion_events GROUP BY message_id) latest " +
+          "ON latest.message_id = d.id " +
+          "JOIN deletion_events event ON event.message_id = latest.message_id AND event.seq = latest.latest_seq " +
+          "WHERE latest.latest_seq <= ? AND event.action = 'deleted'",
+      ).run(deviceId, through);
+      return true;
+    });
+  }
+
+  /** A reconnect cursor must match this host generation and cannot exceed its durable ACK. */
+  validateDeletionCursor(
+    deviceId: string,
+    generation: string | null | undefined,
+    cursor: number,
+  ): { valid: boolean; reason: "ok" | "unknown-device" | "generation-mismatch" | "invalid-cursor" | "below-fence" | "ahead-of-ack" | "stale-cursor" } {
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      if (!this.findPeer(deviceId)) return { valid: false, reason: "unknown-device" };
+      if (!generation || generation !== state.generation) return { valid: false, reason: "generation-mismatch" };
+      if (!Number.isSafeInteger(cursor) || cursor < 0) return { valid: false, reason: "invalid-cursor" };
+      if (cursor < state.compactedThrough) return { valid: false, reason: "below-fence" };
+      const row = this.db.prepare(
+        "SELECT acknowledged_seq, delivered_seq FROM deletion_devices WHERE device_id = ? AND generation = ?",
+      ).get(deviceId, generation) as Row | undefined;
+      if (!row || cursor < int(row, "acknowledged_seq")) return { valid: false, reason: "stale-cursor" };
+      if (cursor > int(row, "delivered_seq")) return { valid: false, reason: "ahead-of-ack" };
+      return { valid: true, reason: "ok" };
+    });
+  }
+
+  /** Safe checkpoint candidate: the minimum contiguous ACK among every still-authorized device. */
+  deletionCompactionCandidate(): number {
+    return this.transaction(() => {
+      const state = this.deletionLedgerState();
+      const peers = this.listPeers();
+      if (peers.length === 0) return state.currentSequence;
+      const cursors = this.db.prepare(
+        "SELECT device_id, acknowledged_seq FROM deletion_devices WHERE generation = ?",
+      ).all(state.generation) as Row[];
+      const byDevice = new Map(cursors.map((row) => [text(row, "device_id"), int(row, "acknowledged_seq")]));
+      return peers.reduce((minimum, peer) => Math.min(minimum, byDevice.get(peer.deviceId) ?? 0), state.currentSequence);
+    });
+  }
+
+  /** ACKs are scoped to the authenticated socket's device; retain a tombstone until every paired device applies it. */
+  acknowledgeDeletions(deviceId: string, ids: string[]): void {
+    if (!deviceId || ids.length === 0) return;
+    this.transaction(() => {
+      const insert = this.db.prepare(
+        "INSERT OR IGNORE INTO deletion_acks(message_id, device_id) " +
+          "SELECT id, ? FROM deleted_messages WHERE id = ?",
+      );
+      for (const id of new Set(ids)) insert.run(deviceId, id);
+      this.db.exec(
+        "DELETE FROM deleted_messages WHERE EXISTS (SELECT 1 FROM peers) AND NOT EXISTS (" +
+          "SELECT 1 FROM peers p WHERE NOT EXISTS (" +
+          "SELECT 1 FROM deletion_acks a WHERE a.message_id = deleted_messages.id AND a.device_id = p.device_id))",
+      );
+      this.db.exec(
+        "DELETE FROM deletion_acks WHERE NOT EXISTS (" +
+          "SELECT 1 FROM deleted_messages d WHERE d.id = deletion_acks.message_id)",
+      );
+    });
   }
 
   /** 装扮选择（每个 owner 一行：pc 是本机，其余是设备 id）。 */
@@ -675,22 +944,54 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     return this.db.prepare("SELECT id, size FROM media").all() as { id: string; size: number }[];
   }
 
-  /** 仍被引用的媒体 id：消息、头像、自定义装饰。 */
+  /** 仍被引用的媒体 id：聊天消息、日记、空间相册、会话/用户头像、表情包和自定义装饰。 */
   referencedMediaIds(): Set<string> {
     const ids = new Set<string>();
-    const messages = this.db.prepare("SELECT payload FROM messages").all() as { payload: string }[];
-    for (const row of messages) {
-      const payload = row.payload ?? "";
-      for (const key of ["mediaId", "thumbMediaId"]) {
-        const match = new RegExp('"' + key + '"\\s*:\\s*"([^"]+)"').exec(payload);
-        if (match) ids.add(match[1]);
+    const collectMessagePayload = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) collectMessagePayload(item);
+        return;
       }
+      if (!value || typeof value !== "object") return;
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        if ((key === "mediaId" || key === "thumbMediaId") && typeof item === "string" && item) {
+          ids.add(item);
+        } else {
+          collectMessagePayload(item);
+        }
+      }
+    };
+    const collectJson = (raw: string, visit: (value: unknown) => void): void => {
+      try {
+        visit(JSON.parse(raw));
+      } catch {
+        // Ignore malformed legacy JSON; it cannot safely identify a media reference.
+      }
+    };
+
+    // Conversation-specific counterpart avatars are stored outside the shared avatars table.
+    const conversationAvatars = this.db.prepare("SELECT avatar_media_id FROM conversations").all() as { avatar_media_id: string }[];
+    for (const row of conversationAvatars) if (row.avatar_media_id) ids.add(row.avatar_media_id);
+
+    const messages = this.db.prepare("SELECT payload FROM messages").all() as { payload: string }[];
+    for (const row of messages) collectJson(row.payload ?? "", collectMessagePayload);
+
+    const diaries = this.db.prepare("SELECT media FROM diaries").all() as { media: string }[];
+    for (const row of diaries) collectJson(row.media ?? "[]", collectMessagePayload);
+
+    // moments.images is a JSON array of media IDs rather than objects with mediaId keys.
+    const moments = this.db.prepare("SELECT images FROM moments").all() as { images: string }[];
+    for (const row of moments) {
+      collectJson(row.images ?? "[]", (value) => {
+        if (Array.isArray(value)) {
+          for (const id of value) if (typeof id === "string" && id) ids.add(id);
+        }
+      });
     }
-    for (const row of this.db.prepare("SELECT media_id FROM avatars").all() as { media_id: string }[]) {
-      ids.add(row.media_id);
-    }
-    for (const row of this.db.prepare("SELECT media_id FROM deco_custom").all() as { media_id: string }[]) {
-      ids.add(row.media_id);
+
+    for (const table of ["avatars", "deco_custom", "stickers", "photos"]) {
+      const rows = this.db.prepare("SELECT media_id FROM " + table).all() as { media_id: string }[];
+      for (const row of rows) if (row.media_id) ids.add(row.media_id);
     }
     return ids;
   }
@@ -803,22 +1104,30 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
   /** 事务包装：要么全成要么全不成（SQLite 同步 API，失败会抛出）。 */
   transaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) return fn();
-    this.db.exec("BEGIN IMMEDIATE");
-    this.txDepth += 1;
+    const depth = this.txDepth;
+    const savepoint = "whale_tx_" + depth;
+    if (depth === 0) this.db.exec("BEGIN IMMEDIATE");
+    else this.db.exec("SAVEPOINT " + savepoint);
+    this.txDepth = depth + 1;
     try {
       const result = fn();
-      this.db.exec("COMMIT");
+      if (depth === 0) this.db.exec("COMMIT");
+      else this.db.exec("RELEASE SAVEPOINT " + savepoint);
       return result;
     } catch (error) {
       try {
-        this.db.exec("ROLLBACK");
+        if (depth === 0) {
+          this.db.exec("ROLLBACK");
+        } else {
+          this.db.exec("ROLLBACK TO SAVEPOINT " + savepoint);
+          this.db.exec("RELEASE SAVEPOINT " + savepoint);
+        }
       } catch {
         // 回滚失败就别掩盖原始错误
       }
       throw error;
     } finally {
-      this.txDepth -= 1;
+      this.txDepth = depth;
     }
   }
 
@@ -1050,10 +1359,15 @@ CREATE TABLE IF NOT EXISTS moment_comments (
 
 
   maxSeq(): number {
-    const row = this.db.prepare("SELECT MAX(seq) AS m FROM messages").get() as Row | undefined;
-    if (!row) return 0;
-    const value = row["m"];
+    const row = this.db.prepare("SELECT value FROM app_meta WHERE key = 'message_seq'").get() as Row | undefined;
+    const value = row?.["value"];
     return typeof value === "number" ? value : 0;
+  }
+
+  /** Allocate and persist a global message sequence number. */
+  nextSeq(): number {
+    this.db.prepare("UPDATE app_meta SET value = value + 1 WHERE key = 'message_seq'").run();
+    return this.maxSeq();
   }
 
   insert(message: WhaleMessage): void {
@@ -1076,12 +1390,14 @@ CREATE TABLE IF NOT EXISTS moment_comments (
         message.senderId ?? null,
         message.editedAt ?? null,
       );
+    this.db.prepare("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'").run(message.seq);
   }
 
-  /** 编辑一条消息的正文：只改文本，时间戳和顺序都不动。 */
-  updateText(id: string, body: string): WhaleMessage | null {
-    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
-    if (!row) return null;
+  /** 编辑一条消息的正文，并推进全局同步序号，让离线设备也能拉到新版本。 */
+  updateText(id: string, body: string, seq: number): WhaleMessage | null {
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
+      if (!row) return null;
     const payload = JSON.parse(text(row, "payload")) as Record<string, unknown>;
     payload.text = body;
     // 改了文字后原来的链接卡片分段就过期了：退回纯文本（编辑不重新抓取），避免显示旧卡片
@@ -1090,13 +1406,15 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(id);
     const editedAt = Date.now();
     this.db
-      .prepare("UPDATE messages SET payload = ?, edited_at = ? WHERE id = ?")
-      .run(JSON.stringify(payload), editedAt, id);
+      .prepare("UPDATE messages SET payload = ?, edited_at = ?, seq = ? WHERE id = ?")
+      .run(JSON.stringify(payload), editedAt, seq, id);
+    this.db.prepare("UPDATE app_meta SET value = MAX(value, ?) WHERE key = 'message_seq'").run(seq);
     const current = rowToMessage(row);
     const nextPayload = { ...(current.payload as unknown as Record<string, unknown>) };
     nextPayload.text = body;
     delete nextPayload.segments;
-    return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt };
+      return { ...current, payload: nextPayload as unknown as typeof current.payload, editedAt, seq };
+    });
   }
 
   recent(limit = 200): WhaleMessage[] {
@@ -1109,7 +1427,26 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   after(seq: number, limit = 200): WhaleMessage[] {
     const rows = this.db
       .prepare("SELECT * FROM messages WHERE seq > ? ORDER BY seq ASC LIMIT ?")
-      .all(seq, limit) as Row[];
+      .all(seq, safeQueryLimit(limit, 200)) as Row[];
+    return rows.map(rowToMessage);
+  }
+
+  /** Incremental API history must query the full database, not the host's 500-message UI cache. */
+  afterFiltered(seq: number, options: { from?: string | null; chatId?: string | null; limit?: number } = {}): WhaleMessage[] {
+    const clauses = ["seq > ?"];
+    const values: (string | number)[] = [seq];
+    if (options.from) {
+      clauses.push("sender = ?");
+      values.push(options.from);
+    }
+    if (options.chatId) {
+      clauses.push("chat_id = ?");
+      values.push(options.chatId);
+    }
+    values.push(safeQueryLimit(options.limit ?? 500, 500));
+    const rows = this.db
+      .prepare(`SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
+      .all(...values) as Row[];
     return rows.map(rowToMessage);
   }
 
@@ -1158,11 +1495,46 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("DELETE FROM messages WHERE id = ?").run(id);
   }
 
+  /** Atomically remove a message and persist both its tombstone and ordered deletion event. */
+  deleteAndRecordDeletion(id: string): void {
+    if (!id) return;
+    const deletedAt = Date.now();
+    this.transaction(() => {
+      this.delete(id);
+      if (!this.hasDeletion(id)) {
+        this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+        this.appendDeletionEvent(id, "deleted");
+      }
+      this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(id, deletedAt);
+    });
+  }
+
+  /** Atomically restore an undone deletion and append its ordered restoration event. */
+  restoreDeletedMessage(message: WhaleMessage): void {
+    this.transaction(() => {
+      if (this.hasDeletion(message.id)) this.appendDeletionEvent(message.id, "restored");
+      this.insert(message);
+      this.db.prepare("DELETE FROM deleted_messages WHERE id = ?").run(message.id);
+      this.db.prepare("DELETE FROM deleted_message_ids WHERE id = ?").run(message.id);
+      this.db.prepare("DELETE FROM deletion_acks WHERE message_id = ?").run(message.id);
+    });
+  }
+
   messagesOf(chatId: string, limit = 300): WhaleMessage[] {
     const rows = this.db
       .prepare("SELECT * FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?")
       .all(chatId, limit) as Row[];
     return rows.map(rowToMessage).reverse();
+  }
+
+  messageIdsOf(chatId: string): string[] {
+    const rows = this.db.prepare("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq ASC").all(chatId) as { id: string }[];
+    return rows.map((row) => row.id);
+  }
+
+  messageIdAtSeq(sequence: number): string | null {
+    const row = this.db.prepare("SELECT id FROM messages WHERE seq = ? ORDER BY rowid DESC LIMIT 1").get(sequence) as { id: string } | undefined;
+    return row?.id ?? null;
   }
 
   messageById(id: string): WhaleMessage | null {
@@ -1295,6 +1667,26 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(updatedAt, id);
   }
 
+  /** Delete an AI conversation and persist every message tombstone in one transaction. */
+  deleteConversationAndRecordDeletions(id: string): string[] {
+    return this.transaction(() => {
+      const rows = this.db.prepare("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq ASC").all(id) as { id: string }[];
+      const messageIds = rows.map((row) => row.id);
+      const deletedAt = Date.now();
+      for (const messageId of messageIds) {
+        this.db.prepare("DELETE FROM message_translations WHERE message_id = ?").run(messageId);
+        this.db.prepare("DELETE FROM messages WHERE id = ?").run(messageId);
+        if (!this.hasDeletion(messageId)) {
+          this.db.prepare("INSERT OR IGNORE INTO deleted_message_ids(id, deleted_at) VALUES(?, ?)").run(messageId, deletedAt);
+          this.appendDeletionEvent(messageId, "deleted");
+        }
+        this.db.prepare("INSERT OR IGNORE INTO deleted_messages(id, deleted_at) VALUES(?, ?)").run(messageId, deletedAt);
+      }
+      this.db.prepare("DELETE FROM conversations WHERE id = ?").run(id);
+      return messageIds;
+    });
+  }
+
   deleteConversation(id: string): void {
     this.db
       .prepare("DELETE FROM message_translations WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)")
@@ -1324,11 +1716,34 @@ CREATE TABLE IF NOT EXISTS moment_comments (
     };
   }
 
-  /** 保存（或更新）一台设备，不再清掉其他设备。 */
+  /** 保存（或更新）一台设备，不再清掉其他设备；新设备 epoch 从当前 generation 的 0 游标开始。 */
   savePeer(peer: Peer): void {
-    this.db
-      .prepare("INSERT OR REPLACE INTO peers(device_id, name, public_key, paired_at) VALUES(?, ?, ?, ?)")
-      .run(peer.deviceId, peer.name, peer.publicKeyBase64, peer.pairedAt);
+    this.transaction(() => {
+      this.db
+        .prepare("INSERT OR REPLACE INTO peers(device_id, name, public_key, paired_at) VALUES(?, ?, ?, ?)")
+        .run(peer.deviceId, peer.name, peer.publicKeyBase64, peer.pairedAt);
+      const generation = this.deletionLedgerState().generation;
+      this.db.prepare(
+        "INSERT OR IGNORE INTO deletion_devices(device_id, generation, acknowledged_seq, delivered_seq) VALUES(?, ?, 0, 0)",
+      ).run(peer.deviceId, generation);
+    });
+  }
+
+  /**
+   * Atomically consume a fresh reconnect nonce. The nonce history is persisted
+   * across host restarts so a captured valid hello cannot be replayed later.
+   * Entries older than one year are pruned to keep the table bounded.
+   */
+  consumeDeviceHelloNonce(deviceId: string, nonceHash: string, now = Date.now()): boolean {
+    if (!deviceId || !nonceHash) return false;
+    return this.transaction(() => {
+      this.db.prepare("DELETE FROM device_hello_nonces WHERE created_at < ?")
+        .run(now - 365 * 24 * 60 * 60 * 1000);
+      const result = this.db.prepare(
+        "INSERT OR IGNORE INTO device_hello_nonces(device_id, nonce_hash, created_at) VALUES(?, ?, ?)",
+      ).run(deviceId, nonceHash, now);
+      return result.changes === 1;
+    });
   }
 
   /** 所有已配对设备（最新在前）。 */
@@ -1358,11 +1773,19 @@ CREATE TABLE IF NOT EXISTS moment_comments (
   }
 
   removePeer(deviceId: string): void {
-    this.db.prepare("DELETE FROM peers WHERE device_id = ?").run(deviceId);
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM peers WHERE device_id = ?").run(deviceId);
+      this.db.prepare("DELETE FROM deletion_devices WHERE device_id = ?").run(deviceId);
+      this.db.prepare("DELETE FROM device_hello_nonces WHERE device_id = ?").run(deviceId);
+    });
   }
 
   clearPeer(): void {
-    this.db.exec("DELETE FROM peers");
+    this.transaction(() => {
+      this.db.exec("DELETE FROM peers");
+      this.db.exec("DELETE FROM deletion_devices");
+      this.db.exec("DELETE FROM device_hello_nonces");
+    });
   }
 
   saveMedia(record: MediaRecord): void {
@@ -1566,4 +1989,11 @@ function rowToTranslation(row: Row): TranslationRow {
 
 export function messageStatus(value: unknown): MessageStatus {
   return toMessageStatus(value);
+}
+
+
+/** Keep caller-controlled SQL limits finite and positive. */
+function safeQueryLimit(value: number, fallback: number): number {
+  if (!Number.isSafeInteger(value) || value <= 0) return fallback;
+  return Math.min(value, 2_000);
 }

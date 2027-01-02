@@ -682,10 +682,11 @@ export class HolidayCalendarService implements HolidayCalendar {
   }
 
   close(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    // HostService supports stop → start on the same instance. Allow a later
+    // load() to recreate the auto-refresh timer after shutdown.
+    this.loadStarted = false;
   }
 
   // ---------- 查询 ----------

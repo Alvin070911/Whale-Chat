@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events";
-import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { WebSocket, WebSocketServer } from "ws";
-import { randomBytes, createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 
@@ -19,7 +20,10 @@ import {
   WhaleMessage,
   WireFrame,
   b64,
+  deriveMediaToken,
   deriveSessionSecret,
+  verifyClientHelloProof,
+  wrapSessionSecret,
   frameFromJson,
   frameToJson,
   fromB64,
@@ -124,8 +128,10 @@ export function conversationFieldsFrom(raw: Record<string, unknown>): Conversati
   return fields;
 }
 import { loadIdentity } from "./identity.js";
-import { MediaHttpServer } from "./media-server.js";
+import { MediaHttpServer, detectMediaMime, matchesMediaToken, sanitizeMediaName } from "./media-server.js";
+import { MediaStorage } from "./media-storage.js";
 import { LocalApiServer } from "./api-server.js";
+import { loadOrCreateHostTlsIdentity, type HostTlsIdentity } from "./tls-identity.js";
 
 export type HostState = "stopped" | "starting" | "running" | "failed";
 
@@ -142,6 +148,7 @@ export interface PairingSession {
   port: number;
   publicKeyBase64: string;
   deviceName: string;
+  tlsCertSha256Fingerprint: string;
 }
 
 export interface HostPrefs {
@@ -235,6 +242,8 @@ export interface HostServiceOptions {
   holidayNow?: () => number;
   holidayAutoRefresh?: boolean;
   holidayUpdateIntervalMs?: number;
+  /** Test/config override for the shared media storage quota. */
+  mediaMaxBytes?: number;
 }
 
 export interface ConversationExtra {
@@ -292,6 +301,8 @@ export class HostService extends EventEmitter {
   private readonly translationJobs = new Map<string, TranslationJob>();
   /** DeepSeek 直连：密钥只在主机内存/独立文件；进行中的请求可取消。 */
   private deepseekApiKey = "";
+  /** SHA-256-bound endpoint sidecar prevents a legacy prefs URL from redirecting a saved secret. */
+  private deepseekKeyBaseUrl = "";
   private readonly deepseekAborts = new Map<string, AbortController>();
   private readonly deepseekQueue: string[] = [];
   private deepseekRunning = 0;
@@ -325,7 +336,7 @@ export class HostService extends EventEmitter {
   /** 节假日/节气数据：内置 + 自动更新（holiday-cn）；供日历展示与早报祝福。 */
   readonly holiday: HolidayCalendar;
   private calendarTimer: NodeJS.Timeout | null = null;
-  private calendarLoopBusy = false;
+  private calendarLoopPromise: Promise<void> | null = null;
 
   /** 装扮目录（随安装包发布的静态资源清单）。 */
   catalog: DecoCatalog;
@@ -335,23 +346,42 @@ export class HostService extends EventEmitter {
   private pairing: PairingSession | null = null;
   private socket: WebSocket | null = null;
   /** 多设备：每条连接一个通道（密钥按各自公钥推导）。 */
-  private connections = new Map<WebSocket, { peer: Peer; channel: SecureChannel }>();
+  private connections = new Map<WebSocket, {
+    peer: Peer;
+    channel: SecureChannel;
+    appVersion: string;
+    deletionSyncRequired: boolean;
+    deletionSnapshotId: string | null;
+    deletionSnapshotAcked: boolean;
+    fullSyncRequired: boolean;
+    historySyncStarted: boolean;
+    historySyncReady: boolean;
+    historySyncCursor: number;
+    historySyncTarget: number;
+  }>();
   private channel: SecureChannel | null = null;
   private sessionSecret: Buffer | null = null;
   private maxSeq = 0;
-  /** 对端 App 版本，决定能不能发新帧（老 Flutter 客户端不认识 delete）。 */
-  private peerAppVersion = "";
   private frameQueue: Promise<void> = Promise.resolve();
+  private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private stopRequested = false;
+  private disposePromise: Promise<void> | null = null;
+  private disposed = false;
 
-  private wsServer: Server | null = null;
+  private wsServer: HttpsServer | null = null;
   private wss: WebSocketServer | null = null;
+  private tlsIdentity: HostTlsIdentity | null = null;
   private mediaServer: MediaHttpServer | null = null;
+  private readonly mediaStorage!: MediaStorage;
   private apiServer: LocalApiServer | null = null;
 
   constructor(paths: HostPaths, options: HostServiceOptions = {}) {
     super();
     this.paths = paths;
     this.store = MessageStore.open(paths.dbPath);
+    try {
+    this.mediaStorage = new MediaStorage({ store: this.store, mediaDir: this.paths.mediaDir, mediaMaxBytes: options.mediaMaxBytes });
     this.loadApiToken();
     this.identity = loadIdentity(paths);
     this.decoDir = resolveDecoDir();
@@ -392,6 +422,10 @@ export class HostService extends EventEmitter {
       dayInfo: (from, to) => this.holiday.days(from, to),
       festivalNames: (date) => this.holiday.festivalNames(date),
     });
+    } catch (error) {
+      try { this.store.close(); } catch { /* preserve the initialization error */ }
+      throw error;
+    }
   }
 
   /** 数据库自检 + 定期备份：静默丢数据是最难被发现的故障，启动时先兜一层。 */
@@ -474,27 +508,59 @@ export class HostService extends EventEmitter {
   private loadApiToken(): void {
     const file = path.join(this.paths.root, "api-token");
     try {
-      if (existsSync(file)) {
-        this.apiToken = readFileSync(file, "utf8").trim();
+      const info = lstatSync(file);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        throw new Error("本地 API 令牌必须是普通文件，拒绝跟随符号链接");
       }
-    } catch {
-      this.apiToken = "";
+      if (process.platform !== "win32") chmodSync(file, 0o600);
+      const stored = readFileSync(file, "utf8").trim();
+      if (!/^[a-f0-9]{48}$/i.test(stored)) {
+        throw new Error("本地 API 令牌文件格式无效，拒绝使用不安全的凭据");
+      }
+      this.apiToken = stored;
+    } catch (error) {
+      if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
+        throw error;
+      }
     }
     if (!this.apiToken) {
-      this.apiToken = randomBytes(24).toString("hex");
-      try {
-        writeFileSync(file, this.apiToken, "utf8");
-      } catch {
-        // 写不了就只在内存里用
-      }
+      const token = randomBytes(24).toString("hex");
+      // wx prevents overwriting a file created by another Host process at the same time.
+      writeFileSync(file, token, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(file, 0o600);
+      this.apiToken = token;
     }
   }
 
   /** 校验请求头里的令牌；只对会改状态的请求要求。 */
   checkToken(headers: Record<string, string | string[] | undefined>): boolean {
     const raw = headers["x-whale-token"];
-    const token = Array.isArray(raw) ? raw[0] : raw;
-    return !!token && token === this.apiToken;
+    // Reject duplicate header values instead of silently accepting the first.
+    if (typeof raw !== "string" || !raw || !this.apiToken) return false;
+    const supplied = Buffer.from(raw, "utf8");
+    const expected = Buffer.from(this.apiToken, "utf8");
+    return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+  }
+
+  /**
+   * Rotate the loopback API credential after suspected disclosure. The new
+   * token is persisted by atomic replacement and returned only to the caller
+   * that authenticated with the previous token; tokens are never logged.
+   */
+  rotateApiToken(): string {
+    const file = path.join(this.paths.root, "api-token");
+    const temporary = path.join(this.paths.root, ".api-token-" + randomBytes(12).toString("hex") + ".tmp");
+    const token = randomBytes(24).toString("hex");
+    try {
+      writeFileSync(temporary, token, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(temporary, 0o600);
+      renameSync(temporary, file);
+      this.apiToken = token;
+      return token;
+    } catch (error) {
+      try { unlinkSync(temporary); } catch { /* preserve the rotation error */ }
+      throw error;
+    }
   }
 
   /** 表情包：AI 按名字发。 */
@@ -651,24 +717,32 @@ export class HostService extends EventEmitter {
     this.calendarTimer.unref?.();
   }
 
-  private stopCalendarScheduler(): void {
+  private async stopCalendarScheduler(): Promise<void> {
     if (this.calendarTimer) clearInterval(this.calendarTimer);
     this.calendarTimer = null;
-    this.calendarLoopBusy = false;
+    // Do not let an already-running tick outlive stop()/dispose() and access
+    // the SQLite store after it has been closed.
+    const running = this.calendarLoopPromise;
+    if (running) await running;
   }
 
-  /** 每个 tick 跑：到点/错过 → 早报检查（串行，避免上一轮还没跑完又进来）。 */
-  private async runCalendarLoop(): Promise<void> {
-    if (this.calendarLoopBusy) return;
-    this.calendarLoopBusy = true;
-    try {
-      await this.calendarTick();
-      await this.calendarMorningCheck();
-    } catch (error) {
-      log(this.paths, "日历调度异常: " + String(error));
-    } finally {
-      this.calendarLoopBusy = false;
-    }
+  /** 每个 tick 跑：到点/错过 → 早报检查；同一时间只允许一个循环。 */
+  private runCalendarLoop(): Promise<void> {
+    if (this.calendarLoopPromise) return this.calendarLoopPromise;
+    const pending = (async () => {
+      try {
+        await this.calendarTick();
+        await this.calendarMorningCheck();
+      } catch (error) {
+        log(this.paths, "日历调度异常: " + String(error));
+      }
+    })();
+    this.calendarLoopPromise = pending;
+    void pending.then(
+      () => { if (this.calendarLoopPromise === pending) this.calendarLoopPromise = null; },
+      () => { if (this.calendarLoopPromise === pending) this.calendarLoopPromise = null; },
+    );
+    return pending;
   }
 
   // ---------------- 声音插件的音色列表 ----------------
@@ -910,11 +984,15 @@ export class HostService extends EventEmitter {
     } catch {
       dirBytes = mediaBytes;
     }
+    // SQLite WAL mode keeps recent writes in sidecar files until checkpoint.
+    // Count the full on-disk database footprint instead of only the main .db file.
     let dbBytes = 0;
-    try {
-      dbBytes = statSync(this.paths.dbPath).size;
-    } catch {
-      dbBytes = 0;
+    for (const file of [this.paths.dbPath, this.paths.dbPath + "-wal", this.paths.dbPath + "-shm"]) {
+      try {
+        dbBytes += statSync(file).size;
+      } catch {
+        // A sidecar may not exist when SQLite has checkpointed or closed it.
+      }
     }
     return { mediaCount: rows.length, mediaBytes, dirBytes, dbBytes, orphanCount, orphanBytes };
   }
@@ -1067,6 +1145,16 @@ export class HostService extends EventEmitter {
     return b64(this.identity.publicKeyBytes);
   }
 
+  /** Public certificate fingerprint included in each pairing QR code. */
+  get tlsCertSha256Fingerprint(): string | null {
+    return this.tlsIdentity?.fingerprint ?? null;
+  }
+
+  private requireTlsIdentity(): HostTlsIdentity {
+    if (!this.tlsIdentity) throw new Error("Host TLS identity has not been initialized");
+    return this.tlsIdentity;
+  }
+
   get deviceName(): string {
     return this.prefs.deviceName && this.prefs.deviceName.trim()
       ? this.prefs.deviceName.trim()
@@ -1075,7 +1163,7 @@ export class HostService extends EventEmitter {
 
   /** 当前会话的媒体 token（最后一次握手的那台设备）。 */
   get mediaToken(): string | null {
-    return this.sessionSecret ? this.sessionSecret.toString("base64") : null;
+    return this.sessionSecret ? deriveMediaToken(this.sessionSecret).toString("base64") : null;
   }
 
   /**
@@ -1089,7 +1177,7 @@ export class HostService extends EventEmitter {
     for (const peer of this.store.listPeers()) {
       try {
         const secret = deriveSessionSecret(this.identity, fromB64(peer.publicKeyBase64));
-        next.add(secret.toString("base64"));
+        next.add(deriveMediaToken(secret).toString("base64"));
       } catch {
         // 单个设备密钥坏了不影响其他设备
       }
@@ -1131,14 +1219,57 @@ export class HostService extends EventEmitter {
     this.loadDeepSeekKey();
   }
 
+  private deepseekKeyBindingPath(): string {
+    return this.paths.deepseekKeyPath + ".binding";
+  }
+
+  private deepseekBindingValue(key: string, baseUrl: string): string {
+    return createHash("sha256").update(key, "utf8").digest("hex") + "\n" + normalizeDeepSeekBaseUrl(baseUrl) + "\n";
+  }
+
+  private deepseekKeyIsBoundTo(baseUrl: string): boolean {
+    return Boolean(
+      this.deepseekApiKey && this.deepseekKeyBaseUrl &&
+      this.deepseekKeyBaseUrl === normalizeDeepSeekBaseUrl(baseUrl),
+    );
+  }
+
   private loadDeepSeekKey(): void {
     try {
       this.deepseekApiKey = existsSync(this.paths.deepseekKeyPath)
         ? readFileSync(this.paths.deepseekKeyPath, "utf8").trim()
         : "";
+      this.deepseekKeyBaseUrl = "";
+      if (!this.deepseekApiKey) return;
+      const bindingPath = this.deepseekKeyBindingPath();
+      const configuredBase = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+      if (!existsSync(bindingPath)) {
+        // Legacy keys can be safely migrated only when the old configuration still
+        // points at the official default. Custom historical endpoints require re-entry.
+        if (configuredBase !== DEFAULT_DEEPSEEK_BASE_URL) {
+          log(this.paths, "DeepSeek 旧密钥缺少接口绑定记录；为防止历史 prefs 重定向，要求重新输入 API 密钥");
+          return;
+        }
+        writeFileSync(bindingPath, this.deepseekBindingValue(this.deepseekApiKey, configuredBase), {
+          encoding: "utf8", mode: 0o600,
+        });
+        this.deepseekKeyBaseUrl = configuredBase;
+        return;
+      }
+      const [expectedHash = "", boundBase = ""] = readFileSync(bindingPath, "utf8").trimEnd().split("\n");
+      const actualHash = createHash("sha256").update(this.deepseekApiKey, "utf8").digest("hex");
+      const validHash = /^[a-f0-9]{64}$/.test(expectedHash) &&
+        timingSafeEqual(Buffer.from(expectedHash, "hex"), Buffer.from(actualHash, "hex"));
+      const invalidBase = validateDeepSeekBaseUrl(boundBase);
+      if (!validHash || invalidBase || !boundBase) {
+        log(this.paths, "DeepSeek 密钥与接口绑定记录无效；为保护密钥，要求重新输入 API 密钥");
+        return;
+      }
+      this.deepseekKeyBaseUrl = normalizeDeepSeekBaseUrl(boundBase);
     } catch (error) {
       this.deepseekApiKey = "";
-      log(this.paths, "读取 DeepSeek 翻译密钥失败：" + String(error));
+      this.deepseekKeyBaseUrl = "";
+      log(this.paths, "读取 DeepSeek 翻译密钥或接口绑定记录失败：" + String(error));
     }
   }
 
@@ -1160,30 +1291,43 @@ export class HostService extends EventEmitter {
     delete raw.translationDeepseekApiKey;
   }
 
-  private saveDeepSeekKey(raw: string): void {
+  private saveDeepSeekKey(raw: string, baseUrl = this.prefs.translationDeepseekBaseUrl): void {
     const key = raw.trim();
+    const bindingPath = this.deepseekKeyBindingPath();
     if (!key) {
+      // Revoke in-memory use immediately, even if removing a file fails.
       this.deepseekApiKey = "";
-      if (existsSync(this.paths.deepseekKeyPath)) {
-        try {
-          unlinkSync(this.paths.deepseekKeyPath);
-        } catch (error) {
-          log(this.paths, "清除 DeepSeek 翻译密钥失败：" + String(error));
-          throw new TranslationError("清除 DeepSeek API 密钥失败，请检查数据目录权限");
+      this.deepseekKeyBaseUrl = "";
+      try {
+        for (const file of [this.paths.deepseekKeyPath, bindingPath]) {
+          if (existsSync(file)) unlinkSync(file);
         }
+      } catch (error) {
+        log(this.paths, "清除 DeepSeek 翻译密钥失败：" + String(error));
+        throw new TranslationError("清除 DeepSeek API 密钥失败，请检查数据目录权限");
       }
+      this.deepseekApiKey = "";
+      this.deepseekKeyBaseUrl = "";
       log(this.paths, "DeepSeek 翻译密钥已清除");
       return;
     }
     if (key.length > 512) throw new TranslationError("DeepSeek API 密钥太长");
+    const normalizedBase = normalizeDeepSeekBaseUrl(baseUrl);
+    const invalidBase = validateDeepSeekBaseUrl(normalizedBase);
+    if (invalidBase) throw new TranslationError(invalidBase, 400);
     try {
+      // The sidecar includes the key digest. A partial update/crash therefore fails
+      // closed instead of pairing an old endpoint with a newly written secret.
       writeFileSync(this.paths.deepseekKeyPath, key, { encoding: "utf8", mode: 0o600 });
+      writeFileSync(bindingPath, this.deepseekBindingValue(key, normalizedBase), { encoding: "utf8", mode: 0o600 });
     } catch (error) {
-      log(this.paths, "保存 DeepSeek 翻译密钥失败：" + String(error));
+      this.deepseekKeyBaseUrl = "";
+      log(this.paths, "保存 DeepSeek 翻译密钥或接口绑定失败：" + String(error));
       throw new TranslationError("保存 DeepSeek API 密钥失败，请检查数据目录权限");
     }
     this.deepseekApiKey = key;
-    log(this.paths, "DeepSeek 翻译密钥已更新");
+    this.deepseekKeyBaseUrl = normalizedBase;
+    log(this.paths, "DeepSeek 翻译密钥已更新并绑定到当前接口地址");
   }
 
   async savePrefs(patch: HostPrefs): Promise<HostPrefs> {
@@ -1191,15 +1335,34 @@ export class HostService extends EventEmitter {
     const deepseekPatch = incoming.translationDeepseek;
     delete incoming.translationDeepseek;
     delete incoming.translationDeepseekApiKey;
-    if (deepseekPatch && typeof deepseekPatch === "object") {
-      const ds = deepseekPatch as Record<string, unknown>;
-      const apiKey = typeof ds.apiKey === "string" ? ds.apiKey.trim() : "";
-      // apiKey 留空 = 保留已保存的密钥；clearKey=true 才清除。密钥只写独立文件，不进 settings.json
-      if (apiKey) this.saveDeepSeekKey(apiKey);
-      else if (ds.clearKey === true) this.saveDeepSeekKey("");
-      if (typeof ds.baseUrl === "string") incoming.translationDeepseekBaseUrl = ds.baseUrl;
-      if (typeof ds.model === "string") incoming.translationDeepseekModel = ds.model;
+    const ds = deepseekPatch && typeof deepseekPatch === "object"
+      ? deepseekPatch as Record<string, unknown>
+      : null;
+    const apiKey = typeof ds?.apiKey === "string" ? ds.apiKey.trim() : "";
+    const clearKey = ds?.clearKey === true;
+    const requestedBaseUrl = typeof ds?.baseUrl === "string"
+      ? ds.baseUrl
+      : typeof incoming.translationDeepseekBaseUrl === "string"
+        ? incoming.translationDeepseekBaseUrl
+        : null;
+    const currentBaseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+    if (requestedBaseUrl !== null) {
+      const invalidBase = validateDeepSeekBaseUrl(requestedBaseUrl);
+      if (invalidBase) throw new TranslationError(invalidBase, 400);
     }
+    const nextBaseUrl = requestedBaseUrl === null
+      ? currentBaseUrl
+      : normalizeDeepSeekBaseUrl(requestedBaseUrl);
+    // A saved key is bound to the endpoint selected when that key was entered.
+    // Changing the endpoint without replacing/clearing the key would forward the
+    // host's existing secret to a new destination on the next translation request.
+    if (this.deepseekApiKey && nextBaseUrl !== currentBaseUrl && !apiKey && !clearKey) {
+      throw new TranslationError("更换 DeepSeek 接口地址必须重新输入 API 密钥", 400);
+    }
+    if (apiKey) this.saveDeepSeekKey(apiKey, nextBaseUrl);
+    else if (clearKey) this.saveDeepSeekKey("");
+    if (typeof ds?.baseUrl === "string") incoming.translationDeepseekBaseUrl = ds.baseUrl;
+    if (typeof ds?.model === "string") incoming.translationDeepseekModel = ds.model;
     this.prefs = { ...this.prefs, ...(incoming as HostPrefs) };
     this.normalizePrefs();
     try {
@@ -1233,9 +1396,10 @@ export class HostService extends EventEmitter {
 
   /** 给界面/手机看的 DeepSeek 配置状态（不含密钥，只露末 4 位）。 */
   private deepseekPublicView(): NonNullable<HostPrefs["translationDeepseek"]> {
+    const keyIsUsable = this.deepseekKeyIsBoundTo(normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl));
     return {
-      hasKey: this.deepseekApiKey.length > 0,
-      keyHint: deepseekKeyHint(this.deepseekApiKey),
+      hasKey: keyIsUsable,
+      keyHint: keyIsUsable ? deepseekKeyHint(this.deepseekApiKey) : "",
       baseUrl: normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl),
       model: normalizeDeepSeekModel(this.prefs.translationDeepseekModel),
     };
@@ -1246,9 +1410,10 @@ export class HostService extends EventEmitter {
   }
 
   private deepseekConfig(): { apiKey: string; baseUrl: string; model: string } {
+    const baseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
     return {
-      apiKey: this.deepseekApiKey,
-      baseUrl: normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl),
+      apiKey: this.deepseekKeyIsBoundTo(baseUrl) ? this.deepseekApiKey : "",
+      baseUrl,
       model: normalizeDeepSeekModel(this.prefs.translationDeepseekModel),
     };
   }
@@ -1264,7 +1429,13 @@ export class HostService extends EventEmitter {
     const typedBase = typeof input.baseUrl === "string" ? input.baseUrl.trim() : "";
     const invalidBase = validateDeepSeekBaseUrl(typedBase);
     if (invalidBase) throw new TranslationError(invalidBase);
-    const baseUrl = normalizeDeepSeekBaseUrl(typedBase || this.prefs.translationDeepseekBaseUrl);
+    const savedBaseUrl = normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl);
+    const baseUrl = normalizeDeepSeekBaseUrl(typedBase || savedBaseUrl);
+    // Never send the host's saved secret to a caller-selected endpoint.
+    if (!typedKey && this.deepseekApiKey &&
+        (baseUrl !== savedBaseUrl || !this.deepseekKeyIsBoundTo(baseUrl))) {
+      throw new TranslationError("当前 DeepSeek 密钥未绑定到该接口地址，请重新输入 API 密钥", 400);
+    }
     const typedModel = typeof input.model === "string" ? input.model.trim() : "";
     const model = normalizeDeepSeekModel(typedModel || this.prefs.translationDeepseekModel);
     try {
@@ -1329,17 +1500,39 @@ export class HostService extends EventEmitter {
 
   // ---------------- 生命周期 ----------------
 
-  async start(): Promise<void> {
-    if (this.state === "running" || this.state === "starting") return;
+  start(): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error("HostService 已释放"));
+    if (this.stopPromise) return this.stopPromise.then(() => this.start());
+    if (this.startPromise) return this.startPromise;
+    if (this.state === "running") return Promise.resolve();
+    this.stopRequested = false;
+    const pending = Promise.resolve().then(() => this.startInternal());
+    this.startPromise = pending;
+    void pending.then(
+      () => { if (this.startPromise === pending) this.startPromise = null; },
+      () => { if (this.startPromise === pending) this.startPromise = null; },
+    );
+    return pending;
+  }
+
+  private async startInternal(): Promise<void> {
+    // dispose() can win the microtask race after start() has queued this task.
+    // Treat that as a cancelled start so stop() can still release all resources.
+    if (this.disposed || this.stopRequested) return;
+    if (this.state === "running") return;
     this.state = "starting";
     this.lastError = null;
     this.publish("status");
     try {
       this.lanIp = lanAddress();
+      this.tlsIdentity = await loadOrCreateHostTlsIdentity(this.paths.root);
       await this.startWs();
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.mediaServer = new MediaHttpServer({
+        tls: this.requireTlsIdentity(),
         store: this.store,
         mediaDir: this.paths.mediaDir,
+        storage: this.mediaStorage,
       listStickers: () => this.store.listStickers(),
       removeCustom: (id) => this.removeCustom(id),
       addSticker: (name, mediaId) => this.addSticker(name, mediaId),
@@ -1360,9 +1553,11 @@ export class HostService extends EventEmitter {
         decoDir: this.decoDir,
       });
       await this.mediaServer.start(this.mediaPort);
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.mediaPort = this.mediaServer.port;
       this.apiServer = new LocalApiServer(this);
       await this.apiServer.start(this.apiPort);
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.apiPort = this.apiServer.port;
       this.state = "running";
       log(this.paths, "服务已启动 ws=" + this.wsPort + " media=" + this.mediaPort + " api=" + this.apiPort + " lan=" + this.lanIp);
@@ -1371,34 +1566,56 @@ export class HostService extends EventEmitter {
         this.ensureCalendarHorizon();
         await this.calendarTick();
       } catch (error) {
+        if (this.stopRequested || this.disposed) throw error;
         log(this.paths, "日历启动初始化失败: " + String(error));
       }
+      if (this.stopRequested || this.disposed) throw new Error("HostService 启动已取消");
       this.startCalendarScheduler();
       // 节假日/节气数据：先同步载入内置+缓存，后台检查更新（不阻塞启动；vitest 环境默认不联网）
       void this.holiday.load().catch((error) => log(this.paths, "日历节日数据加载失败：" + String(error)));
     } catch (error) {
-      this.state = "failed";
-      this.lastError = String(error);
-      log(this.paths, "服务启动失败: " + String(error));
-      await this.stop();
+      const cancelled = this.stopRequested || this.disposed;
+      this.state = cancelled ? "stopped" : "failed";
+      this.lastError = cancelled ? null : String(error);
+      if (!cancelled) log(this.paths, "服务启动失败: " + String(error));
+      // Do not call stop(): stop() waits for this startPromise, which would deadlock.
+      await this.stopInternal();
     }
     this.publish("status");
   }
 
-  async stop(): Promise<void> {
-    this.stopCalendarScheduler();
+  stop(): Promise<void> {
+    if (this.disposed && this.disposePromise) return this.disposePromise;
+    if (this.stopPromise) return this.stopPromise;
+    this.stopRequested = true;
+    const starting = this.startPromise;
+    const pending = Promise.resolve().then(async () => {
+      // A start may still be binding WS/media/API listeners. Wait for it to
+      // either finish or roll back before taking the server references down.
+      if (starting) await starting;
+      await this.stopInternal();
+    });
+    this.stopPromise = pending;
+    void pending.then(
+      () => { if (this.stopPromise === pending) this.stopPromise = null; },
+      () => { if (this.stopPromise === pending) this.stopPromise = null; },
+    );
+    return pending;
+  }
+
+  private async stopInternal(): Promise<void> {
+    await this.stopCalendarScheduler();
     this.shutdownTranslations();
     this.holiday.close();
     this.uiOnline = false;
     this.calendar.shutdown();
-    try {
-      this.socket?.close();
-    } catch {
-      // 已断开
-    }
-    this.socket = null;
-    this.channel = null;
-    this.phoneOnline = false;
+    // A host may have several paired phones plus unauthenticated handshakes.
+    // Closing only this.socket (the most recently attached socket) can leave
+    // other clients alive and make WebSocketServer.close() wait forever.
+    this.closeWebSocketClients();
+    // Finish already-accepted frames before callers dispose the SQLite store.
+    // The queue catches individual failures, so awaiting it is safe during shutdown.
+    await this.frameQueue;
     await new Promise<void>((resolve) => {
       if (!this.wss) return resolve();
       this.wss.close(() => resolve());
@@ -1417,21 +1634,37 @@ export class HostService extends EventEmitter {
     this.publish("status");
   }
 
-  dispose(): void {
-    this.stopCalendarScheduler();
-    this.shutdownTranslations();
-    this.calendar.shutdown();
-    this.holiday.close();
-    this.uiOnline = false;
-    this.apiServer?.stop();
-    this.mediaServer?.stop();
-    this.wss?.close();
-    this.wsServer?.close();
-    this.store.close();
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    this.disposed = true;
+    const pending = this.stop().then(() => {
+      this.store.close();
+    });
+    this.disposePromise = pending;
+    return pending;
+  }
+
+  /** Immediately release every tracked and not-yet-authenticated WebSocket client. */
+  private closeWebSocketClients(): void {
+    for (const client of this.wss?.clients ?? []) {
+      try {
+        client.close(1001, "host-shutdown");
+        client.terminate();
+      } catch {
+        // The peer may already be gone.
+      }
+    }
+    this.connections.clear();
+    this.socket = null;
+    this.channel = null;
+    this.sessionSecret = null;
+    this.phoneOnline = false;
+    this.peerTyping = false;
   }
 
   private async startWs(): Promise<void> {
-    const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const tls = this.requireTlsIdentity();
+    const server = createHttpsServer({ key: tls.key, cert: tls.cert, minVersion: "TLSv1.2" }, (request: IncomingMessage, response: ServerResponse) => {
       response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       response.end("whalechat-ws");
     });
@@ -1440,7 +1673,10 @@ export class HostService extends EventEmitter {
       wss.handleUpgrade(request, socket, head, (ws) => this.attach(ws));
     });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
       server.listen(this.wsPort, "0.0.0.0", () => {
         const address = server.address();
         if (address && typeof address === "object") this.wsPort = address.port;
@@ -1459,6 +1695,7 @@ export class HostService extends EventEmitter {
       wsPort: this.wsPort,
       publicKeyBase64: this.publicKeyBase64,
       deviceName: this.deviceName,
+      tlsCertSha256Fingerprint: this.requireTlsIdentity().fingerprint,
     });
     this.pairing = session;
     this.publish("pairing");
@@ -1475,16 +1712,22 @@ export class HostService extends EventEmitter {
     if (!deviceId) {
       this.store.clearPeer();
       this.refreshMediaTokens();
+      // Unpairing every device must close every paired socket, not only the
+      // most recently attached connection stored in this.socket.
+      const sockets = new Set(this.connections.keys());
+      if (this.socket) sockets.add(this.socket);
+      for (const socket of sockets) {
+        try {
+          socket.close(1008, "unpaired");
+        } catch {
+          // 已断开
+        }
+      }
       this.connections.clear();
       this.peer = null;
       this.channel = null;
       this.sessionSecret = null;
       this.phoneOnline = false;
-      try {
-        this.socket?.close();
-      } catch {
-        // 已断开
-      }
       this.socket = null;
       this.publish("peer");
       return;
@@ -1525,7 +1768,8 @@ export class HostService extends EventEmitter {
   private attach(socket: WebSocket): void {
     this.socket = socket;
     this.channel = null;
-    this.frameQueue = Promise.resolve();
+    // Keep the host-wide queue across socket attaches: resetting it here can let
+    // frames from an older connection continue concurrently with a new connection.
     socket.on("message", (data: Buffer) => {
       this.frameQueue = this.frameQueue
         .then(() => this.onSocketData(socket, data.toString()))
@@ -1557,16 +1801,46 @@ export class HostService extends EventEmitter {
     }
     try {
       if ("e" in json && "c" in json) {
-        const channel = this.connections.get(socket)?.channel ?? this.channel;
-        if (!channel) {
+        const entry = this.connections.get(socket);
+        if (!entry) {
           this.rawSend(socket, { v: 1, type: "error", body: { code: "unpaired", message: "设备未配对" } });
+          socket.close();
           return;
         }
-        const clear = channel.open(json);
+        const clear = entry.channel.open(json);
         await this.onFrame(socket, frameFromJson(clear));
         return;
       }
-      await this.onFrame(socket, frameFromJson(json));
+      const rawType = typeof json.type === "string" ? json.type : "";
+      const rawBody = json.body && typeof json.body === "object" && !Array.isArray(json.body)
+        ? json.body as Record<string, unknown>
+        : {};
+      const helloMissingProof = rawType === "hello" &&
+        (typeof rawBody.clientNonce !== "string" || !rawBody.clientNonce ||
+          typeof rawBody.proof !== "string" || !rawBody.proof);
+      const pairingMissingNonce = rawType === "pair.request" &&
+        (typeof rawBody.clientNonce !== "string" || !rawBody.clientNonce);
+      if (helloMissingProof || pairingMissingNonce) {
+        this.rawSend(socket, {
+          v: 1,
+          type: "error",
+          body: {
+            code: "client_upgrade_required",
+            message: "客户端版本过旧。请同时升级 Windows 主机与 Android 到 v1.5.0，再重新扫描二维码配对。",
+          },
+        });
+        socket.close(4001, "client_upgrade_required");
+        return;
+      }
+      const frame = frameFromJson(json);
+      // Only hello / pair.request are allowed in clear text. Every operational frame
+      // must be authenticated by this socket's own paired SecureChannel.
+      if (this.connections.has(socket) || (frame.type !== "hello" && frame.type !== "pair.request")) {
+        this.rawSend(socket, { v: 1, type: "error", body: { code: "unauthorized", message: "操作帧必须使用已配对设备的加密通道" } });
+        socket.close();
+        return;
+      }
+      await this.onFrame(socket, frame);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log(this.paths, "协议错误: " + message);
@@ -1575,6 +1849,35 @@ export class HostService extends EventEmitter {
   }
 
   private async onFrame(socket: WebSocket, frame: WireFrame): Promise<void> {
+    const connection = this.connections.get(socket);
+    const deletionSyncPending = Boolean(
+      connection && (
+        connection.fullSyncRequired ||
+        (connection.deletionSyncRequired &&
+          (!connection.deletionSnapshotAcked || connection.deletionSnapshotId !== null))
+      ),
+    );
+    if (
+      deletionSyncPending &&
+      frame.type !== "deletion.snapshot.ack" &&
+      frame.type !== "deletions.ack" &&
+      frame.type !== "ack" &&
+      frame.type !== "sync.req" &&
+      frame.type !== "sync.complete" &&
+      frame.type !== "ping"
+    ) {
+      log(this.paths, "删除同步屏障拒绝帧 type=" + frame.type +
+        " fullSyncRequired=" + String(connection?.fullSyncRequired ?? false) +
+        " deletionSyncRequired=" + String(connection?.deletionSyncRequired ?? false) +
+        " snapshotAcked=" + String(connection?.deletionSnapshotAcked ?? false) +
+        " snapshotPending=" + String(connection?.deletionSnapshotId !== null));
+      this.sendToSocket(socket, {
+        type: "error",
+        code: "deletion_sync_required",
+        message: "请先完成删除记录同步，再发送消息或执行更改",
+      });
+      return;
+    }
     switch (frame.type) {
       case "hello":
         await this.onHello(socket, frame);
@@ -1588,26 +1891,119 @@ export class HostService extends EventEmitter {
       case "ack":
         this.onAck(frame, socket);
         return;
-      case "delete":
-        // 手机删掉一条：主机也跟着删，并广播给其它端
-        this.deleteMessage(frame.messageId);
+      case "delete": {
+        const deviceId = this.connections.get(socket)?.peer.deviceId;
+        const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
+        if (!deviceId || !messageId) {
+          this.sendToSocket(socket, { type: "error", code: "message_delete_invalid", message: "删除请求无效" });
+          return;
+        }
+        const target = this.findMessage(messageId);
+        if (target && !this.canDeviceDeleteMessage(target, deviceId)) {
+          this.sendToSocket(socket, { type: "error", code: "message_delete_denied", message: "只能删除当前设备发送的消息" });
+          return;
+        }
+        // A repeated delete is already fully represented by the durable tombstone.
+        // Do not reopen the snapshot barrier or create a second delivery cycle.
+        if (!target && this.store.hasDeletion(messageId)) return;
+        // Unknown IDs must not let one paired device create deletion tombstones for another.
+        if (!target) {
+          this.sendToSocket(socket, { type: "error", code: "message_delete_not_found", message: "消息不存在或不属于当前设备" });
+          return;
+        }
+        this.deleteMessage(messageId, deviceId);
         return;
+      }
+      case "deletions.ack": {
+        const deviceId = this.connections.get(socket)?.peer.deviceId;
+        if (deviceId) this.store.acknowledgeDeletions(deviceId, frame.ids);
+        return;
+      }
+      case "deletion.snapshot.ack": {
+        const entry = this.connections.get(socket);
+        if (!entry || entry.deletionSnapshotId !== frame.snapshotId) return;
+        const accepted = this.store.acknowledgeDeletionCursor(
+          entry.peer.deviceId,
+          frame.generation,
+          frame.through,
+        );
+        if (!accepted) {
+          this.pushDeletionSnapshot(socket);
+          return;
+        }
+        entry.deletionSnapshotId = null;
+        const state = this.store.deletionLedgerState();
+        if (frame.generation === state.generation && frame.through >= state.currentSequence) {
+          entry.deletionSnapshotAcked = true;
+          // A full-history reset is a separate barrier. Keep ordinary requests gated
+          // until the final sync page has been acknowledged by the host.
+          entry.deletionSyncRequired = entry.fullSyncRequired;
+        } else {
+          entry.deletionSnapshotAcked = false;
+          entry.deletionSyncRequired = true;
+          this.pushDeletionSnapshot(socket);
+        }
+        return;
+      }
+      case "sync.complete": {
+        const entry = this.connections.get(socket);
+        if (!entry || !entry.fullSyncRequired || !entry.historySyncReady || !entry.deletionSnapshotAcked ||
+            frame.generation !== this.store.deletionLedgerState().generation ||
+            frame.cursor !== entry.historySyncTarget || frame.cursor > this.maxSeq) return;
+        entry.fullSyncRequired = false;
+        entry.historySyncStarted = false;
+        entry.historySyncReady = false;
+        entry.historySyncCursor = 0;
+        // This completion is accepted only after the current snapshot ACK and the
+        // final contiguous history page. Close the complete barrier as one transition.
+        entry.deletionSnapshotId = null;
+        entry.deletionSnapshotAcked = true;
+        entry.deletionSyncRequired = false;
+        this.sendToSocket(socket, {
+          type: "sync.complete.ack",
+          generation: frame.generation,
+          cursor: frame.cursor,
+        });
+        return;
+      }
       case "typing":
         this.peerTyping = frame.typing;
         this.publish("typing");
         return;
       case "sync.req": {
+        const entry = this.connections.get(socket);
+        if (entry?.fullSyncRequired && frame.after === 0) {
+          entry.historySyncStarted = true;
+          entry.historySyncReady = false;
+          entry.historySyncCursor = 0;
+        }
+        if (entry?.fullSyncRequired &&
+            (!entry.historySyncStarted || frame.after !== entry.historySyncCursor)) {
+          entry.historySyncReady = false;
+          this.sendToSocket(socket, {
+            type: "error",
+            code: "full_sync_cursor_invalid",
+            message: "全量历史同步分页游标不连续，请从头重新同步",
+          });
+          return;
+        }
         const found = this.store.after(frame.after, frame.limit);
-        this.send({
+        const cursor = found.length ? found[found.length - 1]!.seq : frame.after;
+        const hasMore = found.length >= frame.limit;
+        if (entry?.fullSyncRequired) {
+          entry.historySyncCursor = cursor;
+          entry.historySyncReady = !hasMore;
+        }
+        this.sendToSocket(socket, {
           type: "sync.res",
           messages: found,
-          cursor: found.length ? found[found.length - 1]!.seq : frame.after,
-          hasMore: found.length >= frame.limit,
+          cursor,
+          hasMore,
         });
         return;
       }
       case "space":
-        await this.onSpace(frame.op, frame.payload);
+        await this.onSpace(frame.op, frame.payload, socket);
         return;
       case "deco":
         await this.onDeco(frame.op, frame.payload, socket);
@@ -1616,7 +2012,7 @@ export class HostService extends EventEmitter {
         await this.onCalendarFrame(socket, frame.op, frame.payload);
         return;
       case "ping":
-        this.send({ type: "pong" });
+        this.sendToSocket(socket, { type: "pong" });
         return;
       case "conversation.create": {
         // 手机端建会话：群聊已经删掉，只建 AI 会话。参数可能平铺，也可能在 body 里
@@ -1627,7 +2023,7 @@ export class HostService extends EventEmitter {
           String(src.role ?? ""),
           conversationFieldsFrom(src),
         );
-        this.send({ type: "conversation.created", conversation: created });
+        this.sendToSocket(socket, { type: "conversation.created", conversation: created });
         await this.pushConversations();
         return;
       }
@@ -1637,18 +2033,44 @@ export class HostService extends EventEmitter {
   }
 
   /** 手机上的空间：一条 space 帧处理所有读写。 */
-  private async onSpace(op: string, payload: Record<string, unknown>): Promise<void> {
+  private async onSpace(op: string, payload: Record<string, unknown>, socket: WebSocket): Promise<void> {
     log(this.paths, "space op=" + op);
+    if (op === "conversation.delete") {
+      this.sendToSocket(socket, {
+        type: "error",
+        code: "conversation_delete_denied",
+        message: "请在电脑端删除 AI 会话，以便为所有设备写入永久删除记录",
+      });
+      return;
+    }
     if (op === "message.edit") {
       const id = typeof payload.id === "string" ? payload.id : "";
       const body = typeof payload.text === "string" ? payload.text : "";
-      if (id && body.trim()) this.editMessage(id, body);
+      const deviceId = this.connections.get(socket)?.peer.deviceId;
+      if (!id || !body.trim() || !deviceId) {
+        this.sendToSocket(socket, { type: "error", code: "message_edit_invalid", message: "编辑请求无效" });
+        return;
+      }
+      const updated = this.editMessage(id, body, deviceId);
+      if (!updated) {
+        this.sendToSocket(socket, { type: "error", code: "message_edit_denied", message: "无法编辑这条消息" });
+      }
       return;
     }
     if (op === "message.undo") {
       const raw = payload.ids;
       const ids = Array.isArray(raw) ? raw.filter((id): id is string => typeof id === "string") : [];
-      this.undoDelete(ids);
+      const deviceId = this.connections.get(socket)?.peer.deviceId;
+      if (!deviceId) {
+        this.sendToSocket(socket, { type: "error", code: "message_undo_invalid", message: "无法识别当前设备" });
+        return;
+      }
+      const result = this.undoDelete(ids, deviceId);
+      if (result.denied) {
+        this.sendToSocket(socket, { type: "error", code: "message_undo_denied", message: "只能撤销当前设备执行的删除" });
+        return;
+      }
+      this.sendToSocket(socket, { type: "space", op: "message.undo", payload: { restored: result.restored } });
       return;
     }
     if (op === "conversation.create") {
@@ -1676,7 +2098,16 @@ export class HostService extends EventEmitter {
         deleteConversation: (id: string) => this.deleteConversation(id),
         pushConversations: () => this.pushConversations(),
         prefsJson: () => this.prefsJson(),
-        savePrefs: (patch: Record<string, unknown>) => this.savePrefs(patch),
+        savePrefs: (patch: Record<string, unknown>) => {
+          // Update trust and saved DeepSeek credentials/endpoints are desktop-only settings.
+          // A paired phone must never redirect Host translation traffic or alter its secret.
+          const safePatch = { ...patch };
+          delete safePatch.updateFeed;
+          delete safePatch.translationDeepseek;
+          delete safePatch.translationDeepseekApiKey;
+          delete safePatch.translationDeepseekBaseUrl;
+          return this.savePrefs(safePatch as HostPrefs);
+        },
       },
       op,
       payload,
@@ -1793,6 +2224,32 @@ export class HostService extends EventEmitter {
     }
   }
 
+  private rotateDeletionGenerationForRecovery(): void {
+    this.store.rotateDeletionGenerationForRestore();
+    for (const [socket, connection] of this.connections) {
+      connection.deletionSyncRequired = true;
+      connection.deletionSnapshotAcked = false;
+      connection.fullSyncRequired = true;
+      connection.historySyncStarted = false;
+      connection.historySyncReady = false;
+      connection.historySyncCursor = 0;
+      connection.historySyncTarget = this.maxSeq;
+      this.sendToSocket(socket, {
+        type: "welcome",
+        serverName: this.deviceName,
+        cursor: this.maxSeq,
+        paired: true,
+        deletionGeneration: this.store.deletionLedgerState().generation,
+        deletionSequence: this.store.deletionLedgerState().currentSequence,
+        deletionFence: this.store.deletionLedgerState().compactedThrough,
+        deletionSyncRequired: true,
+        fullSyncRequired: true,
+        preserveLocalHistory: true,
+      });
+      this.pushDeletionSnapshot(socket);
+    }
+  }
+
   private async onHello(socket: WebSocket, hello: HelloFrame): Promise<void> {
     const known = this.store.findPeer(hello.deviceId) ?? (this.peer?.deviceId === hello.deviceId ? this.peer : null);
     if (!known) {
@@ -1809,26 +2266,164 @@ export class HostService extends EventEmitter {
       socket.close();
       return;
     }
-    const channel = check.channel;
+    let clientNonce: Buffer;
+    try {
+      clientNonce = fromB64(hello.clientNonce ?? "");
+      if (clientNonce.length !== 32) throw new Error("client nonce length");
+    } catch {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "handshake", message: "客户端握手随机数无效，请升级客户端" } });
+      socket.close(1008, "invalid-client-nonce");
+      return;
+    }
+    let proofValid = false;
+    try {
+      proofValid = verifyClientHelloProof(
+        check.secret,
+        hello.deviceId,
+        clientNonce,
+        fromB64(hello.proof ?? ""),
+      );
+    } catch {
+      proofValid = false;
+    }
+    if (!proofValid) {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "unauthorized", message: "设备身份验证失败，请重新配对" } });
+      socket.close(1008, "invalid-device-proof");
+      return;
+    }
+    const nonceHash = createHash("sha256").update(clientNonce).digest("base64");
+    if (!this.store.consumeDeviceHelloNonce(known.deviceId, nonceHash)) {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "replay", message: "检测到重复的设备握手，请重新连接" } });
+      socket.close(1008, "replayed-client-nonce");
+      return;
+    }
+    const sessionKey = randomBytes(64);
+    const wrapped = wrapSessionSecret(check.secret, sessionKey, clientNonce);
+    const channel = SecureChannel.forHost(sessionKey);
+    const appVersion = hello.appVersion ?? "";
+    // Every accepted v1.5 handshake proves possession of the paired secret and includes
+    // the nonce/proof fields required by the deletion snapshot protocol. Never downgrade
+    // this security capability based on the peer-controlled appVersion string.
+    const usesDeletionBarrier = true;
+    let ledger = this.store.deletionLedgerState();
+    let validation = usesDeletionBarrier
+      ? this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0)
+      : null;
+    const messageCursorAhead = Number.isSafeInteger(hello.since) && hello.since > this.maxSeq;
+    const messageAtClientCursor = Number.isSafeInteger(hello.since) && hello.since > 0
+      ? this.store.messageIdAtSeq(hello.since)
+      : null;
+    const messageCursorIdentityMismatch = Boolean(
+      hello.lastMessageId && hello.lastMessageId !== messageAtClientCursor,
+    );
+    const forgedDeletionCursor =
+      validation?.reason === "ahead-of-ack" && hello.deletionGeneration === ledger.generation;
+    if (usesDeletionBarrier && (messageCursorAhead || forgedDeletionCursor || messageCursorIdentityMismatch)) {
+      // A host DB restored from an older backup, or a peer claiming a cursor the
+      // host never delivered, starts a new epoch. Preserve permanent deleted IDs
+      // and force every modern peer through a fresh full snapshot.
+      this.rotateDeletionGenerationForRecovery();
+      ledger = this.store.deletionLedgerState();
+      validation = this.store.validateDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0);
+    }
+    const fullSyncRequired = usesDeletionBarrier && (
+      !validation?.valid || messageCursorAhead || forgedDeletionCursor ||
+      messageCursorIdentityMismatch || hello.fullSyncPending === true
+    );
+    const deletionSyncRequired = usesDeletionBarrier && (fullSyncRequired || (hello.deletionCursor ?? 0) < ledger.currentSequence);
+    if (usesDeletionBarrier && validation?.valid && hello.deletionGeneration) {
+      // A client may have committed the snapshot locally while its ACK was lost.
+      // Accept that cursor only when it does not exceed a snapshot actually sent by this host.
+      this.store.acknowledgeDeletionCursor(known.deviceId, hello.deletionGeneration, hello.deletionCursor ?? 0);
+    }
     this.sessionSecret = check.secret;
     this.peer = known;
     this.refreshMediaTokens();
     this.channel = channel;
-    this.connections.set(socket, { peer: known, channel });
-    this.peerAppVersion = hello.appVersion ?? "";
     this.phoneOnline = true;
+    this.connections.set(socket, {
+      peer: known,
+      channel,
+      appVersion,
+      deletionSyncRequired,
+      deletionSnapshotId: null,
+      deletionSnapshotAcked: false,
+      fullSyncRequired,
+      historySyncStarted: false,
+      historySyncReady: false,
+      historySyncCursor: 0,
+      historySyncTarget: this.maxSeq,
+    });
     this.publish("status");
-    this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions();
+    this.rawSend(socket, {
+      v: 1,
+      type: "session.init",
+      body: {
+        clientNonce: hello.clientNonce,
+        nonce: wrapped.nonce,
+        ciphertext: wrapped.ciphertext,
+        tag: wrapped.tag,
+      },
+    });
+    this.sendToSocket(socket, {
+      type: "welcome",
+      serverName: this.deviceName,
+      cursor: this.maxSeq,
+      paired: true,
+      ...(usesDeletionBarrier ? {
+        deletionGeneration: ledger.generation,
+        deletionSequence: ledger.currentSequence,
+        deletionFence: ledger.compactedThrough,
+        deletionSyncRequired,
+        fullSyncRequired,
+        preserveLocalHistory: fullSyncRequired,
+      } : {}),
+    });
+    if (usesDeletionBarrier) {
+      if (deletionSyncRequired) this.pushDeletionSnapshot(socket);
+    } else {
+      this.pushDeletions(socket);
+    }
     this.pushConversations();
     this.pushDecoState();
   }
 
   /** 把删过的消息 id 告诉对端，别让它本地一直挂着已经删掉的副本。 */
-  private pushDeletions(): void {
-    const ids = this.store.deletedMessageIds();
-    if (ids.length === 0) return;
-    this.send({ type: "deletions", ids });
+  /** Send a generation-bound, paged snapshot; no per-ID compaction is enabled. */
+  private pushDeletionSnapshot(socket: WebSocket): void {
+    const entry = this.connections.get(socket);
+    if (!entry) return;
+    const state = this.store.deletionLedgerState();
+    const ids = this.store.allDeletedMessageIds();
+    const pages = Math.max(1, Math.ceil(ids.length / 500));
+    const snapshotId = randomUUID();
+    if (!this.store.markDeletionEventsDelivered(entry.peer.deviceId, state.generation, state.currentSequence)) return;
+    entry.deletionSyncRequired = true;
+    entry.deletionSnapshotAcked = false;
+    entry.deletionSnapshotId = snapshotId;
+    for (let page = 0; page < pages; page += 1) {
+      this.sendToSocket(socket, {
+        type: "deletion.snapshot",
+        snapshotId,
+        generation: state.generation,
+        through: state.currentSequence,
+        page,
+        pages,
+        ids: ids.slice(page * 500, (page + 1) * 500),
+      });
+    }
+  }
+
+  private pushDeletions(socket: WebSocket, includeHistory = false): void {
+    const deviceId = this.connections.get(socket)?.peer.deviceId;
+    if (!deviceId) return;
+    // A fresh pairing gets the full deletion ledger because its new device ID has
+    // no ACK history, while previously paired devices only need pending tombstones.
+    const ids = includeHistory ? this.store.allDeletedMessageIds() : this.store.deletedMessageIds(deviceId);
+    // Bound frame size; each batch remains pending for this device until its own ACK arrives.
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      this.sendToSocket(socket, { type: "deletions", ids: ids.slice(offset, offset + 500) });
+    }
   }
 
   private async onPairRequest(socket: WebSocket, request: PairRequestFrame): Promise<void> {
@@ -1838,6 +2433,18 @@ export class HostService extends EventEmitter {
       socket.close();
       return;
     }
+    let clientNonce: Buffer;
+    try {
+      clientNonce = fromB64(request.clientNonce ?? "");
+      if (clientNonce.length !== 32) throw new Error("client nonce length");
+    } catch {
+      this.rawSend(socket, { v: 1, type: "error", body: { code: "handshake", message: "客户端握手随机数无效，请升级客户端" } });
+      socket.close(1008, "invalid-client-nonce");
+      return;
+    }
+    const sessionKey = randomBytes(64);
+    const wrapped = wrapSessionSecret(check.secret, sessionKey, clientNonce);
+    const channel = SecureChannel.forHost(sessionKey);
     const peerKey = check.peerKey;
     const nextPeer: Peer = {
       deviceId: "dev_" + randomToken(6),
@@ -1849,17 +2456,55 @@ export class HostService extends EventEmitter {
     this.refreshMediaTokens();
     this.peer = nextPeer;
     this.sessionSecret = check.secret;
-    this.channel = check.channel;
-    this.connections.set(socket, { peer: nextPeer, channel: this.channel });
+    this.channel = channel;
+    const appVersion = request.appVersion ?? "";
+    const usesDeletionBarrier = true;
+    await this.addOutgoing({ type: "system", text: nextPeer.name + " 已和这台电脑配对", code: "paired" }, { chatId: "chat" });
+    this.connections.set(socket, {
+      peer: nextPeer,
+      channel,
+      appVersion,
+      deletionSyncRequired: usesDeletionBarrier,
+      deletionSnapshotId: null,
+      deletionSnapshotAcked: false,
+      fullSyncRequired: usesDeletionBarrier,
+      historySyncStarted: false,
+      historySyncReady: false,
+      historySyncCursor: 0,
+      historySyncTarget: this.maxSeq,
+    });
     this.pairing = null;
     this.phoneOnline = true;
     this.rawSend(socket, {
       v: 1, type: "pair.ok",
-      body: { deviceId: nextPeer.deviceId, serverPublicKey: this.publicKeyBase64, pairedAt: nextPeer.pairedAt },
+      body: {
+        deviceId: nextPeer.deviceId,
+        serverPublicKey: this.publicKeyBase64,
+        pairedAt: nextPeer.pairedAt,
+        clientNonce: request.clientNonce,
+        nonce: wrapped.nonce,
+        ciphertext: wrapped.ciphertext,
+        tag: wrapped.tag,
+      },
     });
     this.publish("peer");
-    this.send({ type: "welcome", serverName: this.deviceName, cursor: this.maxSeq, paired: true });
-    this.pushDeletions();
+    const ledger = this.store.deletionLedgerState();
+    this.sendToSocket(socket, {
+      type: "welcome",
+      serverName: this.deviceName,
+      cursor: this.maxSeq,
+      paired: true,
+      ...(usesDeletionBarrier ? {
+        deletionGeneration: ledger.generation,
+        deletionSequence: ledger.currentSequence,
+        deletionFence: ledger.compactedThrough,
+        deletionSyncRequired: true,
+        fullSyncRequired: true,
+        preserveLocalHistory: true,
+      } : {}),
+    });
+    if (usesDeletionBarrier) this.pushDeletionSnapshot(socket);
+    else this.pushDeletions(socket, true);
     this.pushConversations();
     this.pushDecoState();
     await this.addOutgoing({ type: "system", text: nextPeer.name + " 已和这台电脑配对", code: "paired" }, { chatId: "chat" });
@@ -1877,22 +2522,8 @@ export class HostService extends EventEmitter {
 
   send(frame: WireFrame): void {
     const json = frameToJson(frame);
-    if (this.connections.size === 0) {
-      const socket = this.socket;
-      if (!socket) return;
-      const channel = this.channel;
-      if (!channel) {
-        this.rawSend(socket, json);
-        return;
-      }
-      try {
-        const sealed: SealedFrame = channel.seal(json);
-        socket.send(JSON.stringify(sealed));
-      } catch (error) {
-        log(this.paths, "发送失败: " + String(error));
-      }
-      return;
-    }
+    // Only sockets that completed pairing and have an authenticated connection entry
+    // may receive host broadcasts. A raw WebSocket upgrade is not an authenticated peer.
     for (const [socket, entry] of this.connections) {
       try {
         const sealed: SealedFrame = entry.channel.seal(json);
@@ -1946,7 +2577,7 @@ export class HostService extends EventEmitter {
       sender: options.sender,
       senderId: options.senderId,
       ts: Date.now(),
-      seq: ++this.maxSeq,
+      seq: (this.maxSeq = this.store.nextSeq()),
       replyTo: options.replyTo,
       status: "sent",
       payload,
@@ -1989,14 +2620,9 @@ export class HostService extends EventEmitter {
     return first!;
   }
 
-  /** 媒体文件落盘（内容寻址，同内容只存一份）。 */
+  /** All internal media producers share the same quota/atomic writer as HTTP uploads. */
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
-    const id = sha256Hex(bytes);
-    const file = path.join(this.paths.mediaDir, id);
-    if (!existsSync(file)) writeFileSync(file, bytes);
-    const record: MediaRecord = { id, name, mime, size: bytes.length };
-    this.store.saveMedia(record);
-    return record;
+    return this.mediaStorage.saveMedia(bytes, name, mime);
   }
 
   mediaPathFor(mediaId: string): string {
@@ -2009,9 +2635,44 @@ export class HostService extends EventEmitter {
 
   private async onIncomingMessage(incoming: WhaleMessage, deviceId?: string): Promise<void> {
     if (incoming.sender !== "mobile") return;
+    // Revocation can happen while link-preview/media enrichment is awaiting I/O.
+    // Never accept a frame from a device that is no longer in the paired-device registry.
+    if (deviceId && !this.store.findPeer(deviceId)) return;
+
+    // A mobile client may retransmit when an ACK was lost. Treat message IDs as idempotency keys:
+    // replay the canonical stored message and ACK without allocating a new sequence or unread count.
+    const existing = this.store.messageById(incoming.id);
+    if (existing) {
+      this.send({ type: "msg", message: existing });
+      this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
+      return;
+    }
+
     const senderId = deviceId ?? incoming.senderId ?? "mobile";
     const chatId = incoming.chatId || "chat";
     const payloads = await this.enrichPayloads(incoming.payload);
+
+    // Revalidate after asynchronous enrichment: an administrator may have revoked
+    // this device while the network operation was in flight. The mobile client can
+    // re-pair and retry under a new device identity if it is still authorized.
+    if (deviceId && !this.store.findPeer(deviceId)) return;
+
+    // A delete may arrive while link-preview enrichment is awaiting network I/O.
+    // Never let that stale in-flight message recreate a row behind its tombstone.
+    if (this.store.hasDeletion(incoming.id)) {
+      this.deleteMessage(incoming.id);
+      this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
+      return;
+    }
+
+    // Re-check after async enrichment: two concurrent retransmissions can both pass the first check.
+    const raced = this.store.messageById(incoming.id);
+    if (raced) {
+      this.send({ type: "msg", message: raced });
+      this.send({ type: "ack", messageId: incoming.id, status: "delivered" });
+      return;
+    }
+
     this.unread += 1;
     this.unreadByChat[chatId] = (this.unreadByChat[chatId] ?? 0) + 1;
     const inserted: WhaleMessage[] = [];
@@ -2021,7 +2682,7 @@ export class HostService extends EventEmitter {
         id: index === 0 ? incoming.id : newMessageId(),
         senderId,
         chatId,
-        seq: ++this.maxSeq,
+        seq: (this.maxSeq = this.store.nextSeq()),
         status: "delivered",
         payload: payloads[index]!,
         replyTo: index === 0 ? incoming.replyTo : undefined,
@@ -2095,30 +2756,47 @@ export class HostService extends EventEmitter {
   }
 
   sendTyping(typing: boolean, chatId = this.activeChatId): void {
-    if (!this.socket) return;
+    // Multi-device sessions are tracked in connections; this.socket is only
+    // the most recently attached socket and may have been unpaired meanwhile.
+    if (this.connections.size === 0) return;
     this.send({ type: "typing", chatId, typing });
   }
 
   /** 刚删掉的消息留 10 秒，够点一次「撤销」 */
-  private undoBuffer = new Map<string, { message: WhaleMessage; timer: ReturnType<typeof setTimeout> }>();
+  private undoBuffer = new Map<string, { message: WhaleMessage; timer: ReturnType<typeof setTimeout>; deletedByDeviceId?: string }>();
 
-  private rememberForUndo(message: WhaleMessage): void {
+  private rememberForUndo(message: WhaleMessage, deletedByDeviceId?: string): void {
     const existing = this.undoBuffer.get(message.id);
     if (existing) clearTimeout(existing.timer);
     const timer = setTimeout(() => this.undoBuffer.delete(message.id), 10_000);
     timer.unref?.();
-    this.undoBuffer.set(message.id, { message, timer });
+    this.undoBuffer.set(message.id, { message, timer, deletedByDeviceId });
+  }
+
+  /** A paired phone may delete only messages authored by that exact device. */
+  private canDeviceDeleteMessage(message: WhaleMessage, deviceId: string): boolean {
+    // Host/AI messages remain deletable from a paired phone as in the existing
+    // single-account chat model. Isolation applies between independently paired phones.
+    if (message.sender !== "mobile") return true;
+    if (message.senderId) return message.senderId === deviceId;
+    // Legacy messages predate per-device sender IDs. They are attributable only
+    // while exactly one device is paired; once multi-device, fail closed.
+    const peers = this.store.listPeers();
+    return peers.length === 1 && peers[0]?.deviceId === deviceId;
   }
 
   /** 编辑自己发的文字消息：改库、改内存、推给对端。 */
-  editMessage(id: string, text: string): WhaleMessage | null {
+  editMessage(id: string, text: string, actorDeviceId?: string): WhaleMessage | null {
     const body = text.trim();
     if (!body) return null;
-    const target = this.messages.find((m) => m.id === id);
+    const target = this.findMessage(id);
+    // Desktop-local calls have no actorDeviceId. A paired phone may edit only
+    // messages authored by that exact authenticated device.
+    if (actorDeviceId !== undefined && (target?.sender !== "mobile" || target.senderId !== actorDeviceId)) return null;
     const payload = target?.payload;
     const kind = payload ? (payload as { type?: string }).type : undefined;
     if (payload && kind !== "text" && !(payload as { text?: string }).text) return null;
-    const updated = this.store.updateText(id, body);
+    const updated = this.store.updateText(id, body, (this.maxSeq = this.store.nextSeq()));
     if (!updated) return null;
     this.messages = this.messages.map((m) => (m.id === id ? updated : m));
     this.publish("message-edit", updated);
@@ -2131,19 +2809,38 @@ export class HostService extends EventEmitter {
   }
 
   /** 撤销删除：把消息写回库里，并让它重新出现在对端的消息流里。 */
-  undoDelete(ids: string[]): { restored: number } {
+  undoDelete(ids: string[], actorDeviceId?: string): { restored: number; denied?: boolean } {
+    // A paired phone may undo only deletions initiated by that same authenticated device.
+    // Desktop-local callers omit actorDeviceId and retain the existing local undo behavior.
+    if (actorDeviceId !== undefined) {
+      const denied = ids.some((id) => {
+        const entry = this.undoBuffer.get(id);
+        return entry !== undefined && entry.deletedByDeviceId !== actorDeviceId;
+      });
+      if (denied) return { restored: 0, denied: true };
+    }
     const restored: string[] = [];
+    const restoredMessages: WhaleMessage[] = [];
     for (const id of ids) {
       const entry = this.undoBuffer.get(id);
       if (!entry) continue;
       clearTimeout(entry.timer);
       this.undoBuffer.delete(id);
-      this.store.insert(entry.message);
-      this.store.forgetDeletion(id);
-      this.send({ type: "msg", message: entry.message });
+      // Give the restored message a fresh sequence so offline peers whose cursor
+      // already passed the original sequence can receive it through incremental sync.
+      const restoredMessage = { ...entry.message, seq: (this.maxSeq = this.store.nextSeq()) };
+      this.store.restoreDeletedMessage(restoredMessage);
+      restoredMessages.push(restoredMessage);
       restored.push(id);
     }
     if (restored.length > 0) {
+      // Require a fresh deletion snapshot first; it carries the restoration fence
+      // and prevents a peer with a stale checkpoint from sending through the gap.
+      for (const [socket, connection] of this.connections) {
+        connection.deletionSyncRequired = true;
+        this.pushDeletionSnapshot(socket);
+      }
+      for (const message of restoredMessages) this.send({ type: "msg", message });
       this.messages = this.store.recent(500);
       this.publish("messages-restored", { ids: restored });
       void this.pushConversations();
@@ -2151,30 +2848,23 @@ export class HostService extends EventEmitter {
     return { restored: restored.length };
   }
 
-  deleteMessage(id: string): void {
+  deleteMessage(id: string, actorDeviceId?: string, allowUndo = true): void {
     const target = this.messages.find((m) => m.id === id);
-    this.store.delete(id);
+    this.store.deleteAndRecordDeletion(id);
     this.cancelTranslationJobsForMessage(id);
     this.emitTranslation({ chatId: target?.chatId ?? "", messageId: id, status: "removed" });
-    this.store.recordDeletion(id);
-    if (target) this.rememberForUndo(target);
+    if (target && allowUndo) this.rememberForUndo(target, actorDeviceId);
     this.messages = this.messages.filter((m) => m.id !== id);
     this.publish("message-delete", { id });
     // 就算本机已经没有这条（比如手机上还留着上次的副本），也要把 delete 帧发过去，
     // 不然手机端会一直挂着一条主机早就删掉的消息。
-    if (this.supportsDeleteFrame()) {
-      this.send({ type: "delete", messageId: id, chatId: target?.chatId ?? "" });
+    for (const [socket, entry] of this.connections) {
+      this.sendToSocket(socket, { type: "delete", messageId: id, chatId: target?.chatId ?? "" });
+      entry.deletionSyncRequired = true;
+      this.pushDeletionSnapshot(socket);
     }
     // 删完最后一条，会话列表里的预览也要跟着回退
     void this.pushConversations();
-  }
-
-  /** 0.3.0 起的客户端才处理 delete 帧，老 Flutter 端发了会报协议错。 */
-  private supportsDeleteFrame(): boolean {
-    const version = this.peerAppVersion.trim();
-    if (!version) return false;
-    const [major = 0, minor = 0] = version.split(".").map((part) => Number.parseInt(part, 10) || 0);
-    return major > 0 || minor >= 3;
   }
 
   // ---------------- 对话翻译（#5） ----------------
@@ -2410,7 +3100,9 @@ export class HostService extends EventEmitter {
     }
     if (this.hasPendingTranslation(message.id)) return { ok: true, pending: true };
     if (this.translationProvider === "deepseek") {
-      if (!this.deepseekApiKey) throw new TranslationError("请先在设置中填写 DeepSeek API 密钥", 503);
+      if (!this.deepseekKeyIsBoundTo(normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl))) {
+        throw new TranslationError("请重新输入 DeepSeek API 密钥并确认接口地址", 503);
+      }
     } else if (!this.pluginOnline) {
       throw new TranslationError("翻译需要 DSH 插件在线", 503);
     }
@@ -2423,7 +3115,7 @@ export class HostService extends EventEmitter {
     const chat = this.findConversation(message.chatId);
     if (!chat || !autoTranslationEnabled(chat)) return;
     if (this.translationProvider === "deepseek") {
-      if (!this.deepseekApiKey) return;
+      if (!this.deepseekKeyIsBoundTo(normalizeDeepSeekBaseUrl(this.prefs.translationDeepseekBaseUrl))) return;
     } else if (!this.pluginOnline) {
       return;
     }
@@ -2524,11 +3216,28 @@ export class HostService extends EventEmitter {
   async deleteConversation(id: string): Promise<void> {
     // 电脑 ↔ 手机这条对话是主对话，默认不允许删；只有 AI 会话能删
     if (!id.startsWith("ai:")) return;
-    this.store.deleteConversation(id);
+    // Conversation rows, translations and every message tombstone commit atomically.
+    const messageIds = this.store.deleteConversationAndRecordDeletions(id);
     this.cancelTranslationJobsForChat(id);
-    this.conversations = this.conversations.filter((c) => c.id !== id);
-    this.messages = this.messages.filter((m) => m.chatId !== id);
+    for (const messageId of messageIds) {
+      const pendingUndo = this.undoBuffer.get(messageId);
+      if (pendingUndo) clearTimeout(pendingUndo.timer);
+      this.undoBuffer.delete(messageId);
+      this.emitTranslation({ chatId: id, messageId, status: "removed" });
+      this.publish("message-delete", { id: messageId });
+    }
+    this.messages = this.messages.filter((message) => message.chatId !== id);
     if (this.activeChatId === id) this.activeChatId = "chat";
+    for (const [socket, entry] of this.connections) {
+      for (const messageId of messageIds) {
+        this.sendToSocket(socket, { type: "delete", messageId, chatId: id });
+      }
+      if (messageIds.length > 0) {
+        entry.deletionSyncRequired = true;
+        this.pushDeletionSnapshot(socket);
+      }
+    }
+    this.conversations = this.conversations.filter((conversation) => conversation.id !== id);
     this.publish("conversations");
     await this.pushConversations();
   }
@@ -2597,8 +3306,7 @@ export class HostService extends EventEmitter {
       this.noteMediaReject("没有带 token");
       return false;
     }
-    if (this.mediaTokens.has(candidate)) return true;
-    if (this.mediaToken === candidate) return true;
+    if (matchesMediaToken(candidate, this.mediaTokens)) return true;
     this.noteMediaReject("token 不属于任何已配对设备");
     return false;
   }
@@ -2632,7 +3340,26 @@ export class HostService extends EventEmitter {
 
   authorizeMediaRequest(request: IncomingMessage): boolean {
     const url = new URL(request.url ?? "/", "http://localhost");
-    return this.authorizeMedia(request.headers, url.searchParams.get("token") ?? undefined);
+    // Query credentials are unavoidable for native video playback, but must
+    // never authorize uploads or control endpoints. Keep them read-only and
+    // scoped to one content-addressed media resource. Reject duplicate or
+    // unrelated query parameters so credentials cannot be smuggled ambiguously.
+    const isMediaRead =
+      request.method === "GET" &&
+      /^\/media\/[a-f0-9]{64}$/.test(url.pathname);
+    const queryEntries = [...url.searchParams.entries()];
+    const queryTokens = url.searchParams.getAll("token");
+    // Ordinary header-authenticated requests may carry their functional
+    // parameters (for example upload name/mime). Only apply the strict
+    // single-token rule when a URL credential is actually present.
+    if (queryTokens.length === 0) return this.authorizeMedia(request.headers);
+    if (
+      !isMediaRead ||
+      queryEntries.length !== 1 ||
+      queryTokens.length !== 1 ||
+      !queryTokens[0]
+    ) return false;
+    return this.authorizeMedia(request.headers, queryTokens[0]);
   }
 
   // ---------------- 状态快照 ----------------

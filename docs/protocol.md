@@ -8,9 +8,9 @@
 
 | 通道 | 端口 | 内容 |
 |---|---|---|
-| WebSocket | 47800 | JSON 控制帧 + 二进制媒体分片 |
-| HTTP | 47801 | 媒体上传 `POST /upload`、下载 `GET /media/<id>` |
-| HTTP（本机） | 47802 | 桌面界面 / DSH 插件用的本地 API，仅绑 `127.0.0.1` |
+| WebSocket Secure（WSS） | 47800 | TLS 传输；TLS 证书 SHA-256 指纹由配对二维码固定；控制帧与二进制媒体分片在安全通道内传输 |
+| HTTPS | 47801 | 媒体上传 `POST /upload`、下载 `GET /media/<id>`；Android 必须使用固定证书的客户端 |
+| HTTP（本机） | 47802 | 桌面界面 / DSH 插件用的本地 API，仅绑 `127.0.0.1`，使用本机 token |
 
 ## 2. 控制帧
 
@@ -22,10 +22,10 @@
 
 | type | 方向 | body |
 |---|---|---|
-| `hello` | 手机 → PC | `deviceId, deviceName, platform, appVersion, since` |
-| `welcome` | PC → 手机 | `serverName, cursor, paired` |
-| `pair.request` | 手机 → PC | `token, deviceName, devicePublicKey` |
-| `pair.ok` | PC → 手机 | `deviceId, serverPublicKey, pairedAt` |
+| `hello` | 手机 → PC | `deviceId, deviceName, platform, appVersion, since, clientNonce, proof, lastMessageId?, deletionGeneration?, deletionCursor?, fullSyncPending?` |
+| `welcome` | PC → 手机 | `serverName, cursor, paired, deletionGeneration, deletionSequence, fullSyncRequired, deletionSyncRequired, preserveLocalHistory?` |
+| `pair.request` | 手机 → PC | `token, deviceName, devicePublicKey, appVersion` |
+| `pair.ok` / `session.init` | PC → 手机 | 配对身份、公钥及绑定本次客户端随机数的加密通道密钥包装数据 |
 | `msg` | 双向 | 一条完整消息（见下） |
 | `ack` | 双向 | `messageId, status`（`delivered` / `read`） |
 | `typing` | 双向 | `chatId, typing` |
@@ -85,17 +85,21 @@ header = {"t":"<transferId>","i":<index>,"n":<total>}
 
 ## 5. 配对与加密
 
-1. PC 生成 X25519 密钥对，展示二维码：`whale://pair?host=<ip>&port=47800&token=<一次性>&fp=<指纹>`
-2. 手机扫码 → 连 WS → 发 `pair.request`（token + 自己的公钥）
-3. PC 校验 token（一次性、5 分钟过期）→ 存对端公钥 → 回 `pair.ok`，双方各自推导共享密钥
-4. 之后所有帧用 AES-256-GCM 封装；未配对设备直接断开
-5. 私钥：Windows 用 DPAPI，Android 用 Keystore；**多台手机各持一份密钥，删一台不影响别的**
+1. PC 生成长期 X25519 主机身份与持久 TLS 身份，展示包含主机地址、一次性配对 token 和证书 SHA-256 指纹的二维码。
+2. 手机必须先通过二维码指纹验证 WSS 证书，再发送 `pair.request`；Host 校验一次性 token（5 分钟过期）并保存设备公钥。
+3. 每次 WSS 连接，Android 生成新的 32 字节 `clientNonce`，使用设备长期共享秘密计算绑定 `deviceId + clientNonce` 的 HMAC-SHA256 `proof`。Host 恒定时间验证 proof，并将 nonce 哈希持久化去重。
+4. Host 每次生成新的 64 字节随机会话密钥，通过 HKDF 派生的独立包装密钥和 AES-256-GCM 包装；包装 AAD 绑定客户端随机数。初次配对通过 `pair.ok`，重连通过 `session.init` 交付。
+5. 业务帧用新会话密钥封装，发送/接收方向分离且计数器递增；媒体 Bearer token 使用独立 HKDF info 派生，不复用 WebSocket 长期共享秘密。
+6. Windows 使用 DPAPI 保护主机私钥；Android 使用 Keystore 加密设备身份。媒体 API 使用 HTTPS，Android 全部媒体请求都经二维码证书固定客户端。
+
+**兼容性：** 新握手要求 `clientNonce`、`proof` 和 TLS 指纹。旧版 Android 不发送这些字段，无法与新版 Host 建立安全通道；新版 Android 也不能连接旧版 Host。协议帧版本号目前仍标记为 v1，但握手语义不兼容，不能据此推断旧客户端可继续使用。请同时更新 Windows Host 与 Android，随后重新扫描二维码配对；不要降级回旧明文握手。
 
 ## 6. 离线与同步
 
-- PC 存全量并维护 `seq`；手机存最近历史
-- 手机连上先发 `hello.since = 本机最大 seq`，PC 回 `welcome.cursor`；落后就 `sync.req` 分页补齐
-- 媒体不随同步下发，聊天页按需 HTTP 拉取
+- PC 存全量并维护 `seq`；手机保留本地历史与同步游标。
+- 手机 `hello` 除 `since` 外，还发送 `lastMessageId`（游标处消息身份）；Host 检查 seq 与消息 ID 是否一致，以检测备份恢复后“数值游标追平但消息内容已分叉”的情况。
+- Host 要求全量同步时会明确标记 `preserveLocalHistory`；Android 不会先无条件清空本地消息，而是保留本地副本并合并 Host 快照。
+- 媒体不随同步下发，聊天页按需通过 HTTPS 拉取。
 
 ## 7. 日历同步（`calendar` 帧）
 

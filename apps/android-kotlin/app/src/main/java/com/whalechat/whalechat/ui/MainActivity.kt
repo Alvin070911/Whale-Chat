@@ -207,14 +207,6 @@ class MainActivity : ComponentActivity() {
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED ||
-            checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(
-                arrayOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.CAMERA),
-                1002,
-            )
-        }
         Whale.client.onIncoming = { message ->
             if (!Whale.inForeground) {
                 val title = Whale.client.conversations.value
@@ -475,6 +467,19 @@ internal fun ChatScreen(
     var flightGhost by remember { mutableStateOf<FlightGhost?>(null) }
     val recorderContext = LocalContext.current
     val recorder = remember { VoiceRecorder(recorderContext) }
+    val requestMicrophonePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted && client.connected && recorder.start()) {
+            recording = true
+        } else if (!granted) {
+            Toast.makeText(recorderContext, "需要麦克风权限才能录制语音", Toast.LENGTH_SHORT).show()
+        } else if (!client.connected) {
+            Toast.makeText(recorderContext, "没连上主机，先等连接好", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(recorderContext, "无法启动录音，请检查麦克风权限或设备状态", Toast.LENGTH_SHORT).show()
+        }
+    }
     DisposableEffect(Unit) { onDispose { recorder.cancel() } }
 
     val messages = remember(allMessages, chatId) { allMessages.filter { it.chatId == chatId } }
@@ -1250,10 +1255,12 @@ internal fun ChatScreen(
                         } else {
                             if (!client.connected) {
                                 Toast.makeText(context, "没连上主机，先等连接好", Toast.LENGTH_SHORT).show()
+                            } else if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                requestMicrophonePermission.launch(android.Manifest.permission.RECORD_AUDIO)
                             } else if (recorder.start()) {
                                 recording = true
                             } else {
-                                Toast.makeText(context, "没拿到麦克风权限，去系统设置里开一下", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "无法启动录音，请检查麦克风权限或设备状态", Toast.LENGTH_SHORT).show()
                             }
                         }
                     },

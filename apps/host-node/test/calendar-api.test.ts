@@ -41,7 +41,11 @@ interface SseClient {
 /** 直接读 /events 或 /plugin/events 的 SSE 文本流（隔离端口，随机端口=0）。 */
 async function openSse(route: string): Promise<SseClient> {
   const controller = new AbortController();
-  const response = await fetch(base + route, { signal: controller.signal, headers: { accept: "text/event-stream" } });
+  const separator = route.includes("?") ? "&" : "?";
+  const response = await fetch(base + route + separator + "token=" + encodeURIComponent(host.apiToken), {
+    signal: controller.signal,
+    headers: { accept: "text/event-stream" },
+  });
   expect(response.ok).toBe(true);
   const events: { type: string; data?: any }[] = [];
   const reader = response.body!.getReader();
@@ -142,7 +146,7 @@ afterEach(async () => {
 });
 
 describe("REST /calendar", () => {
-  it("非 GET 必须带 x-whale-token；GET /calendar 免 token 且返回 {items,undated}", async () => {
+  it("所有日历数据接口都必须带 x-whale-token", async () => {
     const denied = await call("POST", "/calendar", { kind: "event", title: "x", date: today() }, false);
     expect(denied.status).toBe(401);
     expect(denied.body.error).toContain("x-whale-token");
@@ -156,7 +160,10 @@ describe("REST /calendar", () => {
     });
     expect(deniedClaim.status).toBe(401);
 
-    const list = await call("GET", "/calendar", undefined, false);
+    const deniedList = await call("GET", "/calendar", undefined, false);
+    expect(deniedList.status).toBe(401);
+
+    const list = await call("GET", "/calendar");
     expect(list.status).toBe(200);
     expect(Object.keys(list.body).sort()).toEqual(["days", "items", "undated"]);
     expect(Array.isArray(list.body.days)).toBe(true);

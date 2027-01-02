@@ -6,6 +6,7 @@
  */
 
 import { languageDisplayName } from "./translation.js";
+import { fetchPinned, isPrivateIp } from "./link-preview.js";
 
 export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
@@ -31,7 +32,7 @@ export function normalizeDeepSeekBaseUrl(raw: unknown): string {
   if (!value) return DEFAULT_DEEPSEEK_BASE_URL;
   try {
     const url = new URL(value);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return DEFAULT_DEEPSEEK_BASE_URL;
+    if (url.protocol !== "https:") return DEFAULT_DEEPSEEK_BASE_URL;
     let pathname = url.pathname.replace(/\/+$/, "");
     if (pathname.toLowerCase().endsWith("/chat/completions")) {
       pathname = pathname.slice(0, -"chat/completions".length - 1);
@@ -48,8 +49,16 @@ export function validateDeepSeekBaseUrl(raw: unknown): string | null {
   if (!value) return null;
   try {
     const url = new URL(value);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return "接口地址需要以 http:// 或 https:// 开头";
+    if (url.protocol !== "https:") return "DeepSeek 接口地址必须使用 HTTPS";
     if (!url.hostname) return "接口地址缺少主机名";
+    if (url.username || url.password || url.search || url.hash) return "接口地址不能包含凭据、查询参数或片段";
+    const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
+      return "DeepSeek 接口不能指向本机或本地域名";
+    }
+    if (/^[0-9a-f:.]+$/i.test(hostname) && isPrivateIp(hostname)) {
+      return "DeepSeek 接口不能指向内网或特殊用途 IP";
+    }
     return null;
   } catch {
     return "接口地址不是有效的网址";
@@ -168,6 +177,10 @@ export function deepseekHttpErrorMessage(status: number, apiMessage = ""): strin
   return "DeepSeek 请求失败（" + status + "）" + detail;
 }
 
+function redactSecret(value: string, secret: string): string {
+  return secret ? value.split(secret).join("[REDACTED]") : value;
+}
+
 function describeNetworkError(error: unknown): string {
   const err = error as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
   const parts: string[] = [];
@@ -201,7 +214,10 @@ export async function deepseekChat(messages: DeepSeekMessage[], options: DeepSee
   if (!apiKey) throw new DeepSeekError("请先填写 DeepSeek API 密钥", 400);
   const baseUrl = normalizeDeepSeekBaseUrl(options.baseUrl);
   const model = normalizeDeepSeekModel(options.model);
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  // Production calls use DNS-validated, address-pinned HTTPS. Tests may inject a
+  // deterministic fetch implementation, but runtime traffic never uses raw global fetch.
+  const fetchImpl: typeof fetch = options.fetchImpl ?? ((input, init) =>
+    fetchPinned(input as string | URL | Request, init, false));
   if (typeof fetchImpl !== "function") throw new DeepSeekError("当前环境不支持网络请求", 502);
   const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)
@@ -236,7 +252,8 @@ export async function deepseekChat(messages: DeepSeekMessage[], options: DeepSee
     let data: { error?: { message?: unknown }; model?: unknown; choices?: { message?: { content?: unknown } }[] } | null = null;
     try { data = rawText ? JSON.parse(rawText) : null; } catch { data = null; }
     if (!response.ok) {
-      const apiMessage = typeof data?.error?.message === "string" ? data.error.message.trim().slice(0, 160) : "";
+      const apiMessageRaw = typeof data?.error?.message === "string" ? data.error.message.trim().slice(0, 160) : "";
+      const apiMessage = redactSecret(apiMessageRaw, apiKey);
       throw new DeepSeekError(deepseekHttpErrorMessage(response.status, apiMessage), response.status);
     }
     if (!data) throw new DeepSeekError("DeepSeek 返回的不是 JSON，请检查接口地址", 502);
@@ -247,7 +264,7 @@ export async function deepseekChat(messages: DeepSeekMessage[], options: DeepSee
     if (error instanceof DeepSeekError) throw error;
     if (timedOut) throw new DeepSeekError("DeepSeek 请求超时（" + Math.round(timeoutMs / 1000) + " 秒）", 504, true);
     if (outer?.aborted) throw new DeepSeekError("翻译已取消", 502);
-    throw new DeepSeekError("无法连接 DeepSeek：" + describeNetworkError(error), 502);
+    throw new DeepSeekError("无法连接 DeepSeek：" + redactSecret(describeNetworkError(error), apiKey), 502);
   } finally {
     clearTimeout(timer);
     if (outer) outer.removeEventListener("abort", onAbort);

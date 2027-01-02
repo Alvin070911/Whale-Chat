@@ -157,6 +157,14 @@ describe("主机集成：直链文件 / 图片 / 视频", () => {
       status: "sending",
       payload: { type: "text", text: "看这个 https://example.com/doc.pdf 给你" },
     };
+    // onIncomingMessage now revalidates the authenticated device registry after async work.
+    // Model the same paired-device precondition as the WebSocket ingress path.
+    host.store.savePeer({
+      deviceId: "dev1",
+      name: "链接预览测试设备",
+      publicKeyBase64: "test-device-key",
+      pairedAt: Date.now(),
+    });
     await (host as any).onIncomingMessage(incoming, "dev1");
     const added = serverMessages().slice(before);
     expect(added.map((m) => m.payload.type)).toEqual(["text", "file", "text"]);

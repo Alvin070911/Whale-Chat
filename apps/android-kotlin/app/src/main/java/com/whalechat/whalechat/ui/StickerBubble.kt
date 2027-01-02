@@ -16,8 +16,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.net.WhaleClient
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * 表情包渲染。
@@ -58,14 +56,7 @@ private suspend fun withContextIO(block: () -> Drawable?): Drawable? =
 
 private fun loadStickerDrawable(context: android.content.Context, client: WhaleClient, mediaId: String): Drawable? {
     return runCatching {
-        val url = URL(client.mediaUrl(mediaId))
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            setRequestProperty("Authorization", client.authHeader() ?: "")
-            connectTimeout = 4000
-            readTimeout = 8000
-        }
-        val raw = connection.inputStream.use { it.readBytes() }
-        connection.disconnect()
+        val raw = client.downloadMediaBytes(mediaId) ?: return null
         val payload = unwrapWstk(raw) ?: raw
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // 动图（GIF / 动画 WebP）要用 ImageDecoder 才能动起来

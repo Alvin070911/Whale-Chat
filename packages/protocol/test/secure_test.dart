@@ -97,6 +97,7 @@ void main() {
         port: 47800,
         token: 'abc123',
         publicKeyBase64: base64.encode(List<int>.filled(32, 7)),
+        tlsCertSha256Fingerprint: List<String>.filled(32, 'cd').join(),
         name: 'ALVIN-PC',
       );
       final parsed = PairingPayload.parse(payload.encode());
@@ -105,6 +106,7 @@ void main() {
       expect(parsed.token, 'abc123');
       expect(parsed.name, 'ALVIN-PC');
       expect(parsed.publicKeyBase64, payload.publicKeyBase64);
+      expect(parsed.tlsCertSha256Fingerprint, payload.tlsCertSha256Fingerprint);
     });
 
     test('坏二维码被拒绝', () {

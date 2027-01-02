@@ -53,7 +53,19 @@ object Wire {
         put("body", body)
     }
 
-    fun hello(deviceId: String, name: String, platform: String, appVersion: String, since: Long): String =
+    fun hello(
+        deviceId: String,
+        name: String,
+        platform: String,
+        appVersion: String,
+        since: Long,
+        clientNonceBase64: String,
+        proofBase64: String,
+        lastMessageId: String? = null,
+        deletionGeneration: String? = null,
+        deletionCursor: Long = 0L,
+        fullSyncPending: Boolean = false,
+    ): String =
         frame(
             "hello",
             buildJsonObject {
@@ -62,16 +74,30 @@ object Wire {
                 put("platform", JsonPrimitive(platform))
                 put("appVersion", JsonPrimitive(appVersion))
                 put("since", JsonPrimitive(since))
+                put("clientNonce", JsonPrimitive(clientNonceBase64))
+                put("proof", JsonPrimitive(proofBase64))
+                if (lastMessageId != null) put("lastMessageId", JsonPrimitive(lastMessageId))
+                if (deletionGeneration != null) put("deletionGeneration", JsonPrimitive(deletionGeneration))
+                put("deletionCursor", JsonPrimitive(deletionCursor))
+                if (fullSyncPending) put("fullSyncPending", JsonPrimitive(true))
             },
         ).toString()
 
-    fun pairRequest(token: String, deviceName: String, publicKeyBase64: String): String =
+    fun pairRequest(
+        token: String,
+        deviceName: String,
+        publicKeyBase64: String,
+        clientNonceBase64: String,
+        appVersion: String = "1.5.0",
+    ): String =
         frame(
             "pair.request",
             buildJsonObject {
                 put("token", JsonPrimitive(token))
                 put("deviceName", JsonPrimitive(deviceName))
                 put("devicePublicKey", JsonPrimitive(publicKeyBase64))
+                put("appVersion", JsonPrimitive(appVersion))
+                put("clientNonce", JsonPrimitive(clientNonceBase64))
             },
         ).toString()
 
@@ -126,6 +152,24 @@ object Wire {
             },
         ).toString()
 
+    fun deletionsAck(ids: List<String>): String =
+        frame(
+            "deletions.ack",
+            buildJsonObject {
+                put("ids", kotlinx.serialization.json.JsonArray(ids.map { JsonPrimitive(it) }))
+            },
+        ).toString()
+
+    fun deletionSnapshotAck(snapshotId: String, generation: String, through: Long): String =
+        frame(
+            "deletion.snapshot.ack",
+            buildJsonObject {
+                put("snapshotId", JsonPrimitive(snapshotId))
+                put("generation", JsonPrimitive(generation))
+                put("through", JsonPrimitive(through))
+            },
+        ).toString()
+
     fun typing(chatId: String, typing: Boolean): String =
         frame(
             "typing",
@@ -141,6 +185,15 @@ object Wire {
             buildJsonObject {
                 put("after", JsonPrimitive(after))
                 put("limit", JsonPrimitive(limit))
+            },
+        ).toString()
+
+    fun syncComplete(generation: String, cursor: Long): String =
+        frame(
+            "sync.complete",
+            buildJsonObject {
+                put("generation", JsonPrimitive(generation))
+                put("cursor", JsonPrimitive(cursor))
             },
         ).toString()
 

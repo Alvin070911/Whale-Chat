@@ -5,10 +5,10 @@ import {
 } from "../src/index.js";
 
 const samples: WireFrame[] = [
-  { type: "hello", deviceId: "dev-1", deviceName: "手机", platform: "android", appVersion: "0.1.0", since: 42 },
+  { type: "hello", deviceId: "dev-1", deviceName: "手机", platform: "android", appVersion: "1.5.0", since: 42, clientNonce: "client-nonce", proof: "client-proof", fullSyncPending: true },
   { type: "welcome", serverName: "ALVIN-PC", cursor: 128, paired: true },
-  { type: "pair.request", token: "t1", deviceName: "手机", devicePublicKey: "abc" },
-  { type: "pair.ok", deviceId: "dev-1", serverPublicKey: "srv", pairedAt: 1763000000000 },
+  { type: "pair.request", token: "t1", deviceName: "手机", devicePublicKey: "abc", clientNonce: "client-nonce" },
+  { type: "pair.ok", deviceId: "dev-1", serverPublicKey: "srv", pairedAt: 1763000000000, clientNonce: "client-nonce", nonce: "nonce", ciphertext: "ciphertext", tag: "tag" },
   {
     type: "msg",
     message: {
@@ -17,9 +17,13 @@ const samples: WireFrame[] = [
     },
   },
   { type: "ack", messageId: "m1", status: "read" },
+  { type: "deletions", ids: ["m1", "m2"] },
+  { type: "deletions.ack", ids: ["m1", "m2"] },
   { type: "typing", chatId: "chat", typing: true },
   { type: "sync.req", after: 10, limit: 200 },
   { type: "sync.res", messages: [], cursor: 10, hasMore: false },
+  { type: "sync.complete", generation: "host-generation", cursor: 128 },
+  { type: "sync.complete.ack", generation: "host-generation", cursor: 128 },
   {
     type: "conversations",
     conversations: [
@@ -79,6 +83,12 @@ describe("控制帧", () => {
 
   it("未知帧类型拒绝", () => {
     expect(() => frameFromJson({ v: 1, type: "telepathy", body: {} })).toThrow();
+  });
+
+  it("sync.req 拒绝负游标和超出上限的分页大小", () => {
+    expect(() => frameFromJson({ v: 1, type: "sync.req", body: { after: -1, limit: 200 } })).toThrow();
+    expect(() => frameFromJson({ v: 1, type: "sync.req", body: { after: 0, limit: 2_001 } })).toThrow();
+    expect(frameFromJson({ v: 1, type: "sync.req", body: { after: 0, limit: 2_000 } }).type).toBe("sync.req");
   });
 
   it("ack 只接受 delivered/read", () => {

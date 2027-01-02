@@ -1,8 +1,9 @@
 import { build } from "esbuild";
-import { cpSync } from "node:fs";
+import { cpSync, mkdirSync } from "node:fs";
 import path from "node:path";
 const repo = path.resolve(process.cwd(), "..", "..");
 const outDir = path.join(repo, "build", "WhaleChat-win32-x64", "resources");
+mkdirSync(outDir, { recursive: true });
 await build({
   entryPoints: [path.join(repo, "apps", "host-node", "src", "bin.ts")],
   outfile: path.join(outDir, "host.mjs"),
@@ -11,6 +12,9 @@ await build({
   format: "esm",
   target: "node22",
   external: ["ws", "bufferutil", "utf-8-validate"],
+  // CJS dependencies such as selfsigned may call require("node:crypto").
+  // Provide createRequire to the ESM bundle instead of esbuild's throwing shim.
+  banner: { js: "import { createRequire as __whaleHostCreateRequire } from 'node:module'; const require = __whaleHostCreateRequire(import.meta.url);" },
   logLevel: "warning",
 });
 // 装扮资源跟着主机走，主机在 host.mjs 同级找 deco/

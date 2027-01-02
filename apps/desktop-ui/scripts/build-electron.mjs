@@ -11,6 +11,11 @@ await build({
   format: "cjs",
   target: "node20",
   external: ["electron"],
+  define: {
+    __WHALECHAT_EXPECTED_SIGNER_THUMBPRINT__: JSON.stringify(
+      process.env.WHALECHAT_WINDOWS_SIGNER_THUMBPRINT ?? "",
+    ),
+  },
   logLevel: "warning",
 });
 

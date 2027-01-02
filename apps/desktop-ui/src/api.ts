@@ -440,15 +440,24 @@ export function mediaUrl(mediaId: string): string {
 }
 
 export function subscribe(handler: (event: HostEvent) => void): () => void {
-  const source = new EventSource(apiBase + "/events");
-  source.onmessage = (message) => {
-    try {
-      handler(JSON.parse(message.data) as HostEvent);
-    } catch {
-      // 坏事件忽略
-    }
+  let source: EventSource | null = null;
+  let closed = false;
+  // EventSource 不支持自定义请求头，因此等待本机令牌就绪后通过受限的 SSE 查询参数鉴权。
+  void ensureToken().then(() => {
+    if (closed) return;
+    source = new EventSource(apiBase + "/events?token=" + encodeURIComponent(apiToken));
+    source.onmessage = (message) => {
+      try {
+        handler(JSON.parse(message.data) as HostEvent);
+      } catch {
+        // 坏事件忽略
+      }
+    };
+  });
+  return () => {
+    closed = true;
+    source?.close();
   };
-  return () => source.close();
 }
 
 export function isPayloadType(value: string): value is Payload["type"] {

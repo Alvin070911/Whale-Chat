@@ -1,6 +1,6 @@
 import {
-  KeyObject, createCipheriv, createDecipheriv, createPrivateKey, createPublicKey,
-  diffieHellman, hkdfSync, randomBytes,
+  KeyObject, createCipheriv, createDecipheriv, createHmac, createPrivateKey, createPublicKey,
+  diffieHellman, hkdfSync, randomBytes, timingSafeEqual,
 } from "node:crypto";
 
 import { ProtocolError } from "./errors.js";
@@ -72,6 +72,107 @@ export function deriveSessionSecret(
   });
   const derived = hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from(SESSION_INFO), 64);
   return Buffer.from(derived);
+}
+
+const CLIENT_HELLO_INFO = "whalechat/client-hello/v2";
+
+export function createClientHelloProof(
+  masterKey: Uint8Array,
+  deviceId: string,
+  clientNonce: Uint8Array,
+): Buffer {
+  if (masterKey.length !== 64 || !deviceId.trim() || clientNonce.length !== 32) {
+    throw new ProtocolError("客户端身份验证参数无效", "helloProof");
+  }
+  return createHmac("sha256", masterKey)
+    .update(Buffer.from(CLIENT_HELLO_INFO + "\0", "utf8"))
+    .update(Buffer.from(deviceId, "utf8"))
+    .update(Buffer.from([0]))
+    .update(Buffer.from(clientNonce))
+    .digest();
+}
+
+export function verifyClientHelloProof(
+  masterKey: Uint8Array,
+  deviceId: string,
+  clientNonce: Uint8Array,
+  proof: Uint8Array,
+): boolean {
+  if (proof.length !== 32) return false;
+  const expected = createClientHelloProof(masterKey, deviceId, clientNonce);
+  return timingSafeEqual(expected, Buffer.from(proof));
+}
+
+const SESSION_WRAP_INFO = "whalechat/session-wrap/v2";
+const MEDIA_TOKEN_INFO = "whalechat/media/v1";
+
+/**
+ * Derive a media-only bearer credential. Never use the X25519 master secret
+ * itself as an HTTP credential: media transport is separate from WS encryption.
+ */
+export function deriveMediaToken(masterKey: Uint8Array): Buffer {
+  if (masterKey.length !== 64) throw new ProtocolError("会话密钥应为 64 字节", "sessionKey");
+  return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), Buffer.from(MEDIA_TOKEN_INFO), 32));
+}
+
+export interface WrappedSessionSecret {
+  nonce: string;
+  ciphertext: string;
+  tag: string;
+}
+
+/**
+ * Wrap a fresh per-connection 64-byte channel key using the long-term shared
+ * secret. The random GCM nonce is independent of SecureChannel's per-connection
+ * frame counter; clientNonce is authenticated as AAD to reject stale handshakes.
+ */
+export function wrapSessionSecret(
+  masterKey: Uint8Array,
+  sessionKey: Uint8Array,
+  clientNonce: Uint8Array,
+): WrappedSessionSecret {
+  if (masterKey.length !== 64 || sessionKey.length !== 64 || clientNonce.length !== 32) {
+    throw new ProtocolError("会话握手参数长度无效", "handshake");
+  }
+  const wrappingKey = Buffer.from(hkdfSync(
+    "sha256", masterKey, Buffer.alloc(0), Buffer.from(SESSION_WRAP_INFO), 32,
+  ));
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", wrappingKey, nonce);
+  cipher.setAAD(Buffer.from(clientNonce));
+  const encrypted = Buffer.concat([cipher.update(Buffer.from(sessionKey)), cipher.final()]);
+  return {
+    nonce: nonce.toString("base64"),
+    ciphertext: encrypted.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+  };
+}
+
+export function unwrapSessionSecret(
+  masterKey: Uint8Array,
+  clientNonce: Uint8Array,
+  wrapped: WrappedSessionSecret,
+): Buffer {
+  if (masterKey.length !== 64 || clientNonce.length !== 32) {
+    throw new ProtocolError("会话握手参数长度无效", "handshake");
+  }
+  const nonce = fromB64(wrapped.nonce);
+  const ciphertext = fromB64(wrapped.ciphertext);
+  const tag = fromB64(wrapped.tag);
+  if (nonce.length !== 12 || tag.length !== 16 || ciphertext.length !== 64) {
+    throw new ProtocolError("会话握手密文长度无效", "handshake");
+  }
+  const wrappingKey = Buffer.from(hkdfSync(
+    "sha256", masterKey, Buffer.alloc(0), Buffer.from(SESSION_WRAP_INFO), 32,
+  ));
+  const decipher = createDecipheriv("aes-256-gcm", wrappingKey, nonce);
+  decipher.setAAD(Buffer.from(clientNonce));
+  decipher.setAuthTag(tag);
+  try {
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    throw new ProtocolError("会话握手验证失败", "handshake");
+  }
 }
 
 export interface SealedFrame { c: number; e: string; m: string }

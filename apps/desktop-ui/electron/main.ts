@@ -5,8 +5,22 @@ import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
+import { homedir } from "node:os";
+import { resolveHostDataDir } from "./host-data-dir.js";
+import { fileURLToPath } from "node:url";
+import {
+  isOfficialReleaseFeedUrl,
+  isTrustedGitHubAssetResponseUrl,
+  normalizeSignerThumbprint,
+  validateUpdateManifest,
+} from "./update-security.js";
 
 declare const __dirname: string;
+declare const __WHALECHAT_EXPECTED_SIGNER_THUMBPRINT__: string;
+
+const EXPECTED_WINDOWS_SIGNER_THUMBPRINT = normalizeSignerThumbprint(
+  __WHALECHAT_EXPECTED_SIGNER_THUMBPRINT__,
+);
 
 app.setName("WhaleChat");
 // 注意：不要再加 --mute-audio 或 setAudioMuted(true)。
@@ -15,7 +29,16 @@ app.setName("WhaleChat");
 
 const API_PORT = Number(process.env.WHALE_API_PORT ?? 47802);
 const apiBase = "http://127.0.0.1:" + API_PORT;
+const hostDataDirectory = resolveHostDataDir(process.platform, process.env, homedir());
 const isDev = process.env.WHALE_DEV === "1";
+
+function readHostApiToken(): string {
+  try {
+    return readFileSync(path.join(hostDataDirectory, "api-token"), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
 
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -91,7 +114,15 @@ function stopHost(): void {
 
 function healthCheck(): Promise<boolean> {
   return new Promise((resolve) => {
-    const request = http.get(apiBase + "/health", { timeout: 1000 }, (response) => {
+    const token = readHostApiToken();
+    if (!token) {
+      resolve(false);
+      return;
+    }
+    const request = http.get(apiBase + "/health", {
+      headers: { "x-whale-token": token },
+      timeout: 1000,
+    }, (response) => {
       response.resume();
       resolve(response.statusCode === 200);
     });
@@ -166,7 +197,7 @@ function createWindow(): void {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       // 语音要点一下才播，不能自动出声
       autoplayPolicy: "user-gesture-required",
     },
@@ -211,8 +242,32 @@ function createWindow(): void {
   win.on("closed", () => {
     win = null;
   });
+  // Renderer navigation must stay inside the app. External destinations are
+  // opened only through an explicit, narrow protocol allowlist.
+  const isAppUrl = (value: string): boolean => {
+    try {
+      const parsed = new URL(value);
+      if (isDev) return parsed.protocol === "http:" && parsed.hostname === "localhost" && parsed.port === "5174";
+      return parsed.protocol === "file:" && path.resolve(fileURLToPath(parsed)) === path.resolve(path.join(appRoot(), "dist", "index.html"));
+    } catch {
+      return false;
+    }
+  };
+  const openApprovedExternalUrl = (value: string): void => {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "mailto:") return;
+      if (parsed.username || parsed.password) return;
+      void shell.openExternal(parsed.toString()).catch(() => undefined);
+    } catch {
+      // Invalid or non-standard URLs are intentionally ignored.
+    }
+  };
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isAppUrl(url)) event.preventDefault();
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url).catch(() => undefined);
+    openApprovedExternalUrl(url);
     return { action: "deny" };
   });
 }
@@ -280,13 +335,7 @@ function quitApp(): void {
 }
 
 function registerIpc(): void {
-  ipcMain.handle("api:token", () => {
-    try {
-      return readFileSync(path.join(app.getPath("userData"), "api-token"), "utf8").trim();
-    } catch {
-      return "";
-    }
-  });
+  ipcMain.handle("api:token", () => readHostApiToken());
 
   ipcMain.handle("app:info", () => ({
     apiBase,
@@ -412,7 +461,17 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
   compressVideo(payload.path, { maxHeight: payload.maxHeight, crf: payload.crf }),
 );
 
-  ipcMain.handle("shell:openExternal", (_event, url: string) => shell.openExternal(url));
+  ipcMain.handle("shell:openExternal", (_event, value: unknown) => {
+    if (typeof value !== "string" || value.length > 4096) return false;
+    try {
+      const parsed = new URL(value);
+      if ((parsed.protocol !== "https:" && parsed.protocol !== "mailto:") ||
+          parsed.username || parsed.password) return false;
+      return shell.openExternal(parsed.toString());
+    } catch {
+      return false;
+    }
+  });
 
   ipcMain.handle("app:loginItem", (_event, enabled: boolean) => {
     app.setLoginItemSettings({ openAtLogin: enabled, path: process.execPath });
@@ -593,26 +652,61 @@ ipcMain.handle("video:compress", (_event, payload: { path: string; maxHeight?: n
 
   ipcMain.handle("update:check", async (_event, feedUrl: string) => {
     try {
-      if (!feedUrl) return { ok: false, reason: "还没填更新地址" };
+      if (!isOfficialReleaseFeedUrl(feedUrl)) {
+        return { ok: false, reason: "更新源必须使用 Whale-Chat 官方 GitHub Releases 地址" };
+      }
+      if (!/^[A-F0-9]{40}$/.test(EXPECTED_WINDOWS_SIGNER_THUMBPRINT)) {
+        return { ok: false, reason: "当前安装包没有内置可信的 Windows 发布者证书指纹，拒绝自动更新" };
+      }
       const response = await fetch(feedUrl, { cache: "no-store" });
       if (!response.ok) return { ok: false, reason: "拉取失败 " + response.status };
-      const info = (await response.json()) as { version?: string; url?: string; sha256?: string; notes?: string };
-      if (!info.version || !info.url) return { ok: false, reason: "latest.json 缺少 version/url" };
+      if (!isTrustedGitHubAssetResponseUrl(response.url || feedUrl)) {
+        return { ok: false, reason: "更新清单响应被重定向到非可信地址" };
+      }
+      const validation = validateUpdateManifest(
+        await response.json(),
+        EXPECTED_WINDOWS_SIGNER_THUMBPRINT,
+      );
+      if (!validation.ok) return { ok: false, reason: validation.reason };
+      const info = validation.manifest;
       const current = app.getVersion();
       if (compareVersion(info.version, current) <= 0) {
         return { ok: true, upToDate: true, version: current };
       }
-      const download = await fetch(info.url);
+      const download = await fetch(info.url, { cache: "no-store" });
       if (!download.ok) return { ok: false, reason: "下载失败 " + download.status };
-      const buffer = Buffer.from(await download.arrayBuffer());
-      if (info.sha256) {
-        const actual = createHash("sha256").update(buffer).digest("hex");
-        if (actual.toLowerCase() !== info.sha256.toLowerCase()) {
-          return { ok: false, reason: "安装包校验失败" };
-        }
+      if (!isTrustedGitHubAssetResponseUrl(download.url || info.url)) {
+        return { ok: false, reason: "安装包下载被重定向到非可信地址" };
       }
+      const buffer = Buffer.from(await download.arrayBuffer());
+      if (buffer.byteLength === 0 || buffer.byteLength > 512 * 1024 * 1024) {
+        return { ok: false, reason: "安装包大小无效" };
+      }
+      const actual = createHash("sha256").update(buffer).digest("hex");
+      if (actual.toLowerCase() !== info.sha256.toLowerCase()) {
+        return { ok: false, reason: "安装包 SHA-256 校验失败" };
+      }
+
       const target = path.join(app.getPath("temp"), "WhaleChatSetup-" + info.version + ".exe");
       writeFileSync(target, buffer);
+      try {
+        if (process.platform !== "win32") throw new Error("Authenticode verification is available only on Windows");
+        const escapedPath = target.replace(/'/g, "''");
+        const expectedThumbprint = EXPECTED_WINDOWS_SIGNER_THUMBPRINT;
+        const command =
+          "$signature = Get-AuthenticodeSignature -LiteralPath '" + escapedPath + "'; " +
+          "if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or " +
+          "$signature.SignerCertificate.Thumbprint.ToUpperInvariant() -ne '" + expectedThumbprint + "') { exit 1 }; exit 0";
+        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+          encoding: "utf8",
+          timeout: 20000,
+          windowsHide: true,
+          stdio: "pipe",
+        });
+      } catch {
+        rmSync(target, { force: true });
+        return { ok: false, reason: "安装包 Authenticode 签名或发布者证书验证失败" };
+      }
       quitting = true;
       spawn(target, ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], { detached: true, stdio: "ignore" }).unref();
       setTimeout(() => quitApp(), 800);

@@ -92,6 +92,8 @@
 
 去 **[Releases](https://github.com/Alvin070911/Whale-Chat/releases)** 下载。
 
+> v1.4.0 是当前已发布版本。PR #7 的 v1.5.0 仍是候选代码，尚未发布；v1.5.0 使用新安全握手，Windows Host 与 Android 必须同时升级，升级后重新扫码配对。不要把 PR CI 或开发构建当成正式安装包。
+
 - 本仓库提供的版本全部采用 **Apache License 2.0** 并重新打包；功能与版本号不变，安装包校验值以 Releases 页面为准。
 - **后续版本**统一采用 Apache License 2.0。
 
@@ -164,8 +166,8 @@ node plugins/dsh-whale-chat-plugin/asr/setup.mjs
 |---|---|
 | 桌面端 | Electron（Node 主机进程 + React 18 / Vite 渲染进程） |
 | 手机端 | Kotlin + Jetpack Compose（minSdk 29 / targetSdk 37） |
-| 协议 | v1：明文 `hello` 握手 → X25519 → HKDF-SHA256 → 64B 会话密钥 → AES-256-GCM 信封 |
-| 端口 | WS `47800` / 媒体 HTTP `47801` / 本机 API `47802`（仅 127.0.0.1 + token） |
+| 协议 | 加密握手：WSS/TLS 证书固定 + clientNonce/HMAC 持有证明 + 每连接随机会话密钥 + AES-256-GCM |
+| 端口 | WSS `47800` / 媒体 HTTPS `47801` / 本机 API HTTP `47802`（仅 127.0.0.1 + token） |
 | 存储 | SQLite（node:sqlite，WAL）+ 媒体目录；协议两端逐字节兼容 |
 | 测试 | 449 个单元测试（协议 20 / 主机 245 / 插件 174 / 桌面 10）+ 57 项冒烟；Android 原生 69 个单测 |
 | 发布 | 打 `v*` 标签 → GitHub Actions 自动测试、打 exe/APK、生成 `latest.json` 并挂 Release |

@@ -1,14 +1,17 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HostService, TranslationError } from "../src/host.js";
 import { resolvePaths } from "../src/paths.js";
+import { fetchTls } from "./tls-test-utils.js";
+import { fetchPinned } from "../src/link-preview.js";
 import {
   cleanDeepSeekTranslation,
   deepseekKeyHint,
   normalizeDeepSeekBaseUrl,
   normalizeDeepSeekModel,
+  validateDeepSeekBaseUrl,
 } from "../src/translation-deepseek.js";
 
 process.env.WHALE_NO_BRIDGE = "1";
@@ -234,7 +237,7 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     let mode: "fail" | "ok" = "fail";
     const { fetchImpl, calls } = makeFetch(() =>
       mode === "fail"
-        ? jsonResponse(401, { error: { message: "Authentication Fails" } })
+        ? jsonResponse(401, { error: { message: "Authentication Fails: " + KEY } })
         : okResponse("今日はとても疲れた"),
     );
     const { host, events } = makeHost({ deepseekFetch: fetchImpl });
@@ -244,6 +247,7 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     const err = await waitFor(() => translations(events).find((t) => t.status === "error" && t.messageId === sent.id), "错误事件");
     expect(err.error).toContain("401");
     expect(err.error).toContain("密钥无效");
+    expect(err.error).not.toContain(KEY);
     expect(host.pendingTranslationCount).toBe(0);
     expect(host.translationsForChat(chat.id)).toEqual([]);
     mode = "ok";
@@ -323,7 +327,7 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     let err2: unknown;
     try { await bare.host.testDeepSeekConnection({ apiKey: KEY, baseUrl: "ftp://x" }); } catch (cause) { err2 = cause; }
     expect(err2).toBeInstanceOf(TranslationError);
-    expect((err2 as TranslationError).message).toContain("http");
+    expect((err2 as TranslationError).message).toContain("HTTPS");
     // 401（已有保存密钥）
     mode = "bad";
     let err3: unknown;
@@ -331,6 +335,75 @@ describe("v1.4 翻译来源：DeepSeek 直连（#5 扩展）", () => {
     expect(err3).toBeInstanceOf(TranslationError);
     expect((err3 as TranslationError).status).toBe(503);
     expect((err3 as TranslationError).message).toContain("401");
+  });
+
+  it("legacy custom endpoint without a key binding fails closed instead of reusing the saved secret", async () => {
+    const { fetchImpl, calls } = makeFetch(() => okResponse("should never be sent", "deepseek-chat"));
+    const dir = mkdtempSync(path.join(tmpdir(), "whale-v14-legacy-deepseek-"));
+    const paths = resolvePaths(dir);
+    writeFileSync(paths.settingsPath, JSON.stringify({
+      translationProvider: "deepseek",
+      translationDeepseekBaseUrl: "https://attacker.example",
+    }), "utf8");
+    writeFileSync(paths.deepseekKeyPath, KEY, { encoding: "utf8", mode: 0o600 });
+    const host = new HostService(paths, { deepseekFetch: fetchImpl });
+    host.init();
+    cleanups.push({ host, dir });
+
+    expect(host.prefsJson().translationDeepseek).toMatchObject({ hasKey: false, keyHint: "" });
+    await expect(host.testDeepSeekConnection({})).rejects.toThrow(/重新输入 API 密钥/);
+    const conversation = await host.createConversation("旧配置安全回归", "", { language: "ja" });
+    const message = await host.sendText("不能外带密钥", { chatId: conversation.id });
+    expect(() => host.requestTranslation(message.id)).toThrow(/重新输入 DeepSeek API 密钥/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("changing a saved DeepSeek endpoint requires re-entering the secret", async () => {
+    const { host, dir } = makeHost();
+    await host.savePrefs({ translationDeepseek: { apiKey: KEY } } as never);
+
+    await expect(host.savePrefs({
+      translationDeepseekBaseUrl: "https://attacker.example",
+    } as never)).rejects.toThrow("必须重新输入 API 密钥");
+    await expect(host.savePrefs({
+      translationDeepseek: { baseUrl: "https://attacker.example" },
+    } as never)).rejects.toThrow("必须重新输入 API 密钥");
+
+    expect(host.prefs.translationDeepseekBaseUrl).toBe("https://api.deepseek.com");
+    expect(readFileSync(path.join(dir, "translation-deepseek.key"), "utf8")).toBe(KEY);
+
+    await host.savePrefs({ translationDeepseek: {
+      apiKey: "sk-explicit-new-endpoint",
+      baseUrl: "https://attacker.example",
+    } } as never);
+    expect(host.prefs.translationDeepseekBaseUrl).toBe("https://attacker.example");
+    expect(readFileSync(path.join(dir, "translation-deepseek.key"), "utf8")).toBe("sk-explicit-new-endpoint");
+  });
+
+  it("saved DeepSeek key cannot be sent to a caller-selected base URL", async () => {
+    const { fetchImpl, calls } = makeFetch(() => okResponse("OK", "deepseek-chat"));
+    const { host } = makeHost({ deepseekFetch: fetchImpl });
+    await host.savePrefs({ translationDeepseek: { apiKey: KEY } } as never);
+    const before = calls.length;
+
+    let error: unknown;
+    try {
+      await host.testDeepSeekConnection({ baseUrl: "https://attacker.example" });
+    } catch (cause) {
+      error = cause;
+    }
+    expect(error).toBeInstanceOf(TranslationError);
+    expect((error as TranslationError).status).toBe(400);
+    expect(calls).toHaveLength(before);
+
+    await host.testDeepSeekConnection({
+      apiKey: "sk-explicit-other-endpoint",
+      baseUrl: "https://api.deepseek.com/v1",
+    });
+    expect(calls).toHaveLength(before + 1);
+    expect(calls.at(-1)?.init.headers).toMatchObject({
+      authorization: "Bearer sk-explicit-other-endpoint",
+    });
   });
 });
 
@@ -385,15 +458,15 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     const { fetchImpl, calls } = makeFetch(() => okResponse("OK"));
     const { host } = await bootApi({ deepseekFetch: fetchImpl });
     (host as unknown as { mediaTokens: Set<string> }).mediaTokens.add("test-media-token");
-    const media = "http://127.0.0.1:" + host.mediaPort;
+    const media = "https://127.0.0.1:" + host.mediaPort;
     const auth = { authorization: "Bearer test-media-token", "content-type": "application/json" };
-    const unauth = await fetch(media + "/translate/test", {
+    const unauth = await fetchTls(media + "/translate/test", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     });
     expect(unauth.status).toBe(401);
-    const ok = await fetch(media + "/translate/test", {
+    const ok = await fetchTls(media + "/translate/test", {
       method: "POST",
       headers: auth,
       body: JSON.stringify({ apiKey: KEY, baseUrl: "https://api.deepseek.com", model: "deepseek-chat" }),
@@ -401,9 +474,46 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ ok: true, model: "deepseek-chat" });
     expect(calls[0].init.headers).toMatchObject({ authorization: "Bearer " + KEY });
-    const missing = await fetch(media + "/translate/test", { method: "POST", headers: auth, body: "{}" });
+    const missing = await fetchTls(media + "/translate/test", { method: "POST", headers: auth, body: "{}" });
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as any).error).toContain("DeepSeek API 密钥");
+
+    // A paired phone possessing a media token must not be able to exfiltrate
+    // the Host's saved DeepSeek key by supplying an attacker-controlled endpoint.
+    await host.savePrefs({ translationDeepseek: { apiKey: KEY } } as never);
+    const callsBeforeAttack = calls.length;
+    const redirected = await fetchTls(media + "/translate/test", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ baseUrl: "https://attacker.example", model: "deepseek-chat" }),
+    });
+    expect(redirected.status).toBe(400);
+    expect(((await redirected.json()) as any).error).toMatch(/重新输入 API 密钥/);
+    expect(calls).toHaveLength(callsBeforeAttack);
+    expect(calls.some((call) => call.init.headers.authorization === "Bearer " + KEY &&
+      call.url.startsWith("https://attacker.example"))).toBe(false);
+  });
+
+  it("DeepSeek transport refuses DNS answers that resolve into private networks", async () => {
+    await expect(
+      fetchPinned(
+        "https://attacker-controlled.example/chat/completions",
+        { method: "POST", body: "{}" },
+        false,
+        async () => [{ address: "127.0.0.1", family: 4 }],
+      ),
+    ).rejects.toThrow(/内网/);
+    await expect(
+      fetchPinned(
+        "https://mixed-answer.example/chat/completions",
+        { method: "POST", body: "{}" },
+        false,
+        async () => [
+          { address: "203.0.113.10", family: 4 },
+          { address: "10.0.0.8", family: 4 },
+        ],
+      ),
+    ).rejects.toThrow(/内网/);
   });
 
   it("工具函数：地址/模型归一化、密钥提示、输出清理", () => {
@@ -412,6 +522,9 @@ describe("v1.4 翻译来源：API / Media / 工具函数", () => {
     expect(normalizeDeepSeekBaseUrl("https://api.deepseek.com/v1/chat/completions")).toBe("https://api.deepseek.com/v1");
     expect(normalizeDeepSeekBaseUrl("not a url")).toBe("https://api.deepseek.com");
     expect(normalizeDeepSeekBaseUrl("ftp://x")).toBe("https://api.deepseek.com");
+    expect(normalizeDeepSeekBaseUrl("http://127.0.0.1:8080")).toBe("https://api.deepseek.com");
+    expect(validateDeepSeekBaseUrl("http://api.deepseek.com")).toContain("HTTPS");
+    expect(validateDeepSeekBaseUrl("https://127.0.0.1:8080")).toContain("内网");
     expect(normalizeDeepSeekModel(" deepseek-chat ")).toBe("deepseek-chat");
     expect(normalizeDeepSeekModel("")).toBe("deepseek-chat");
     expect(normalizeDeepSeekModel("bad model name")).toBe("deepseek-chat");

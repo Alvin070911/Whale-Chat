@@ -1,8 +1,14 @@
-import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, statSync, writeFileSync } from "node:fs";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
+import { timingSafeEqual } from "node:crypto";
+import { closeSync, createReadStream, existsSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import { MessageStore, MediaRecord } from "./store.js";
+import type { Duplex } from "node:stream";
+import { MediaStorage, MediaStorageQuotaExceededError } from "./media-storage.js";
+import { detectMediaMime, sanitizeMediaName } from "./media-utils.js";
+export { detectMediaMime, sanitizeMediaName } from "./media-utils.js";
+export { MediaStorageQuotaExceededError } from "./media-storage.js";
 import {
   PERSONA_REFERENCE_DOWNLOAD_NAME,
   PersonaQuizError,
@@ -12,6 +18,7 @@ import {
 } from "./persona-quiz.js";
 
 export interface MediaOptions {
+  tls: { key: string; cert: string };
   store: MessageStore;
   mediaDir: string;
   authorize: (request: IncomingMessage) => boolean;
@@ -31,32 +38,94 @@ export interface MediaOptions {
   translate?: (messageId: unknown, options?: { force?: boolean }) => unknown;
   /** v1.4：翻译来源连接测试（DeepSeek API）；手机设置页经 47801 调用。 */
   testTranslate?: (input: { apiKey?: unknown; baseUrl?: unknown; model?: unknown }) => Promise<unknown>;
+  /** Total on-disk media budget, including orphan and temporary files. Defaults to 10 GiB. */
+  mediaMaxBytes?: number;
+  /** Shared writer also used by HostService internal media producers. */
+  storage?: MediaStorage;
+}
+
+export function matchesMediaToken(candidate: string, tokens: ReadonlySet<string>): boolean {
+  const supplied = Buffer.from(candidate, "utf8");
+  let matched = false;
+  // Always compare every active device token; do not leak which device matched.
+  for (const token of tokens) {
+    const expected = Buffer.from(token, "utf8");
+    if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) matched = true;
+  }
+  return matched;
+}
+
+export function readMediaMime(file: string): string {
+  const fd = openSync(file, "r");
+  try {
+    const prefix = Buffer.alloc(32);
+    const count = readSync(fd, prefix, 0, prefix.length, 0);
+    return detectMediaMime(prefix.subarray(0, count));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Media IDs are the lowercase SHA-256 digest of uploaded bytes. */
+export function isValidMediaId(id: string): boolean {
+  return /^[a-f0-9]{64}$/.test(id);
 }
 
 /** 47801：手机上传/下载媒体。会话密钥的 base64 当 Bearer token。 */
 export class MediaHttpServer {
-  private server: Server | null = null;
+  private server: HttpsServer | null = null;
+  private readonly sockets = new Set<Duplex>();
   private readonly options: MediaOptions;
+  private readonly storage: MediaStorage;
+  /** Buffering uploads is intentionally serialized: each accepted body may be up to 200 MiB. */
+  private activeUploads = 0;
+  private readonly maxConcurrentUploads = 1;
 
   constructor(options: MediaOptions) {
     this.options = options;
+    this.storage = options.storage ?? new MediaStorage(options);
   }
 
   port = 0;
 
   async start(port: number): Promise<void> {
-    const server = createServer((request, response) => {
+    const server = createHttpsServer({ ...this.options.tls, minVersion: "TLSv1.2" }, (request, response) => {
       this.handle(request, response).catch((error) => {
+        if (response.destroyed || response.writableEnded) return;
         try {
-          response.writeHead(500, { "content-type": "text/plain" });
-          response.end(String(error));
+          if (response.headersSent) {
+            response.destroy();
+            return;
+          }
+          const tooLarge = error instanceof RequestBodyTooLargeError;
+          const malformed = error instanceof SyntaxError;
+          const quotaExceeded = error instanceof MediaStorageQuotaExceededError;
+          const status = tooLarge ? 413 : malformed ? 400 : quotaExceeded ? 507 : 500;
+          response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+          response.end(tooLarge ? "请求体过大" : malformed ? "JSON 格式无效" : quotaExceeded ? "媒体存储空间已达上限" : "服务器内部错误");
         } catch {
           // 连接已断
         }
       });
     });
+    // Bound slow headers, stalled bodies and total sockets so LAN clients cannot
+    // keep unbounded TLS/HTTP resources alive. A 200 MiB upload must complete
+    // within two minutes; the body-size limit remains independently enforced.
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 120_000;
+    server.keepAliveTimeout = 5_000;
+    server.maxConnections = 32;
+    // Track raw TCP sockets as well as HTTP requests. Destroying these on stop
+    // also aborts stalled TLS handshakes and incomplete upload bodies.
+    server.on("connection", (socket) => {
+      this.sockets.add(socket);
+      socket.once("close", () => this.sockets.delete(socket));
+    });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      server.once("error", (error) => {
+        server.close();
+        reject(error);
+      });
       server.listen(port, "0.0.0.0", () => {
         const address = server.address();
         if (address && typeof address === "object") this.port = address.port;
@@ -67,27 +136,27 @@ export class MediaHttpServer {
   }
 
   async stop(): Promise<void> {
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-    });
+    const server = this.server;
     this.server = null;
+    if (!server) return;
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // Abort slow uploads, abandoned keep-alive requests and sockets still in a
+    // TLS handshake. closeAllConnections alone does not cover every raw socket
+    // state, so destroy the tracked transport sockets explicitly as well.
+    server.closeAllConnections();
+    for (const socket of this.sockets) socket.destroy();
+    await closed;
+    this.sockets.clear();
   }
 
   async saveMedia(bytes: Buffer, name: string, mime: string): Promise<MediaRecord> {
-    const id = createHash("sha256").update(bytes).digest("hex");
-    const file = path.join(this.options.mediaDir, id);
-    if (!existsSync(file)) writeFileSync(file, bytes);
-    const record: MediaRecord = { id, name, mime, size: bytes.length };
-    this.options.store.saveMedia(record);
-    return record;
+    return this.storage.saveMedia(bytes, name, mime);
   }
 
   /** 某个媒体 id 是否已经存过（校验用户上传的装饰）。 */
   has(id: string): boolean {
-    const safe = id.replace(/[^A-Za-z0-9_.-]/g, "");
-    if (!safe || safe !== id) return false;
-    return existsSync(path.join(this.options.mediaDir, safe));
+    if (!isValidMediaId(id)) return false;
+    return existsSync(path.join(this.options.mediaDir, id));
   }
 
   /** 手机侧的两个表情包接口：都走同一套 Bearer 鉴权。 */
@@ -107,9 +176,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/sticker" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const text = Buffer.concat(chunks).toString("utf8");
+      const body = await readBody(request, 128 * 1024);
+      const text = body.toString("utf8");
       const payload = (JSON.parse(text || "{}") ?? {}) as { mediaId?: string; name?: string };
       if (payload.mediaId) await this.options.sendSticker?.(payload.mediaId, payload.name ?? "");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -117,9 +185,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/sticker-add" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { mediaId?: string; name?: string };
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { mediaId?: string; name?: string };
       const made = this.options.addSticker?.(payload.name ?? "", payload.mediaId ?? "");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ ok: !!made }));
@@ -132,9 +199,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/deco-delete" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { id?: string };
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { id?: string };
       const ok = this.options.removeCustom?.(payload.id ?? "") ?? false;
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ ok }));
@@ -146,9 +212,8 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/persona" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { markdown?: string };
+      const body = await readBody(request, 128 * 1024);
+      const payload = JSON.parse(body.toString("utf8") || "{}") as { markdown?: string };
       this.options.setPersona?.(typeof payload.markdown === "string" ? payload.markdown : "");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       response.end('{"ok":true}');
@@ -160,10 +225,9 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/persona/quiz" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = await readBody(request, 128 * 1024);
       try {
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        const payload = JSON.parse(body.toString("utf8") || "{}");
         const result = generatePersonaFromQuiz(payload);
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
         response.end(JSON.stringify(result));
@@ -197,10 +261,9 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/translate/test" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = await readBody(request, 128 * 1024);
       try {
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        const payload = JSON.parse(body.toString("utf8") || "{}") as {
           apiKey?: unknown;
           baseUrl?: unknown;
           model?: unknown;
@@ -220,10 +283,9 @@ export class MediaHttpServer {
       return true;
     }
     if (url.pathname === "/translate" && request.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = await readBody(request, 128 * 1024);
       try {
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { messageId?: unknown; force?: unknown };
+        const payload = JSON.parse(body.toString("utf8") || "{}") as { messageId?: unknown; force?: unknown };
         const result = this.options.translate?.(payload.messageId, { force: payload.force === true });
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
         response.end(JSON.stringify(result ?? { ok: false, error: "翻译服务未就绪" }));
@@ -260,7 +322,10 @@ export class MediaHttpServer {
       "cache-control": "public, max-age=31536000, immutable",
       "access-control-allow-origin": "*",
     });
-    createReadStream(file).pipe(response);
+    const stream = createReadStream(file);
+    stream.on("error", () => response.destroy());
+    response.on("close", () => stream.destroy());
+    stream.pipe(response);
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -302,16 +367,39 @@ export class MediaHttpServer {
       return;
     }
     if (request.method === "POST" && url.pathname === "/upload") {
-      const name = url.searchParams.get("name") ?? "file";
-      const mime = url.searchParams.get("mime") ?? "application/octet-stream";
-      const bytes = await readBody(request, 200 * 1024 * 1024);
-      const record = await this.saveMedia(bytes, name, mime);
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ id: record.id, size: record.size, name: record.name }));
+      if (this.activeUploads >= this.maxConcurrentUploads) {
+        response.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": "2",
+        });
+        response.end('{"error":"upload_busy"}');
+        // Drain without buffering so a rejected request cannot hold the socket
+        // open indefinitely or consume application memory.
+        request.resume();
+        return;
+      }
+      this.activeUploads += 1;
+      try {
+        const name = url.searchParams.get("name") ?? "file";
+        const mime = url.searchParams.get("mime") ?? "application/octet-stream";
+        const bytes = await readBody(request, 200 * 1024 * 1024);
+        const record = await this.saveMedia(bytes, name, mime);
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ id: record.id, size: record.size, name: record.name }));
+      } finally {
+        this.activeUploads -= 1;
+      }
       return;
     }
     if (request.method === "GET" && url.pathname.startsWith("/media/")) {
       const id = url.pathname.slice("/media/".length);
+      // Media IDs are content hashes, never arbitrary filesystem path segments.
+      if (!isValidMediaId(id)) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
       const record = this.options.store.getMedia(id);
       const file = path.join(this.options.mediaDir, id);
       if (!record || !existsSync(file)) {
@@ -320,13 +408,23 @@ export class MediaHttpServer {
         return;
       }
       const stat = statSync(file);
+      // Re-detect from disk so legacy database rows cannot reintroduce a
+      // caller-controlled MIME type. Only verified raster images render inline.
+      const mime = readMediaMime(file);
+      const inline = mime === "image/png" || mime === "image/jpeg" ||
+        mime === "image/gif" || mime === "image/webp" || mime === "image/avif";
       response.writeHead(200, {
-        "content-type": record.mime,
+        "content-type": mime,
         "content-length": String(stat.size),
-        // HTTP 头只能是 ASCII，中文名走 RFC 5987 的 filename*
-        "content-disposition": contentDisposition(record.name),
+        "content-disposition": contentDisposition(record.name, inline ? "inline" : "attachment"),
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cache-control": "private, no-store",
       });
-      createReadStream(file).pipe(response);
+      const stream = createReadStream(file);
+      stream.on("error", () => response.destroy());
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
       return;
     }
     response.writeHead(404);
@@ -334,18 +432,30 @@ export class MediaHttpServer {
   }
 }
 
-export function contentDisposition(name: string): string {
-  const ascii = name.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
-  return 'inline; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(name);
+export function contentDisposition(name: string, disposition: "inline" | "attachment" = "attachment"): string {
+  const safeName = sanitizeMediaName(name);
+  const ascii = safeName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+  return disposition + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(safeName);
+}
+
+export class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("请求体过大");
+    this.name = "RequestBodyTooLargeError";
+  }
 }
 
 export async function readBody(request: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Buffer> {
+  const declaredLength = request.headers["content-length"];
+  if (typeof declaredLength === "string" && /^\d+$/.test(declaredLength) && Number(declaredLength) > limit) {
+    throw new RequestBodyTooLargeError();
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of request) {
     const buffer = chunk as Buffer;
     total += buffer.length;
-    if (total > limit) throw new Error("请求体过大");
+    if (total > limit) throw new RequestBodyTooLargeError();
     chunks.push(buffer);
   }
   return Buffer.concat(chunks);

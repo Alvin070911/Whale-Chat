@@ -1,6 +1,7 @@
 package com.whalechat.whalechat.protocol
 
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -26,6 +27,25 @@ object Crypto {
     // ---------------- X25519 ----------------
 
     fun generatePrivateKey(): ByteArray = randomBytes(32)
+
+    /** Decode a stored X25519 private key only when it is a valid 32-byte key. */
+    fun decodePrivateKeyOrNull(encoded: String?): ByteArray? {
+        if (encoded.isNullOrBlank()) return null
+        val decoded = runCatching { Base64.decode(encoded) }.getOrNull() ?: return null
+        return decoded.takeIf { it.size == 32 }
+    }
+
+    /**
+     * Compare the host public key embedded in the pairing QR code with the key
+     * returned by pair.ok. Decode and compare fixed-size key bytes in constant time.
+     */
+    fun publicKeysMatch(expectedBase64: String?, actualBase64: String): Boolean {
+        if (expectedBase64.isNullOrBlank() || actualBase64.isBlank()) return false
+        val expected = runCatching { Base64.decode(expectedBase64) }.getOrNull() ?: return false
+        val actual = runCatching { Base64.decode(actualBase64) }.getOrNull() ?: return false
+        if (expected.size != 32 || actual.size != 32) return false
+        return MessageDigest.isEqual(expected, actual)
+    }
 
     fun publicKey(privateKey: ByteArray): ByteArray {
         require(privateKey.size == 32) { "X25519 私钥应为 32 字节" }
@@ -130,11 +150,67 @@ object Crypto {
         return out
     }
 
+    private const val SESSION_WRAP_INFO = "whalechat/session-wrap/v2"
+    private const val MEDIA_TOKEN_INFO = "whalechat/media/v1"
+
+    /** Prove possession of the paired-device secret before the host accepts a reconnect. */
+    fun createClientHelloProof(masterKey: ByteArray, deviceId: String, clientNonce: ByteArray): ByteArray {
+        if (masterKey.size != 64 || deviceId.isBlank() || clientNonce.size != 32) {
+            throw ProtocolException("客户端身份验证参数无效")
+        }
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(masterKey, "HmacSHA256"))
+        mac.update("whalechat/client-hello/v2\u0000".toByteArray(Charsets.UTF_8))
+        mac.update(deviceId.toByteArray(Charsets.UTF_8))
+        mac.update(0.toByte())
+        mac.update(clientNonce)
+        return mac.doFinal()
+    }
+
+    /** A distinct credential for the HTTP media API; never expose the WS master key as Bearer. */
+    fun deriveMediaToken(masterKey: ByteArray): ByteArray {
+        if (masterKey.size != 64) throw ProtocolException("会话密钥应为 64 字节")
+        return hkdfSha256(masterKey, ByteArray(0), MEDIA_TOKEN_INFO.toByteArray(Charsets.UTF_8), 32)
+    }
+
+    /**
+     * Unwrap the fresh per-connection channel key. The client nonce is authenticated
+     * as GCM AAD so a captured response cannot be replayed into a later connection.
+     */
+    fun unwrapSessionSecret(
+        masterKey: ByteArray,
+        clientNonce: ByteArray,
+        nonce: ByteArray,
+        ciphertext: ByteArray,
+        tag: ByteArray,
+    ): ByteArray {
+        if (masterKey.size != 64 || clientNonce.size != 32 || nonce.size != 12 ||
+            ciphertext.size != 64 || tag.size != 16
+        ) throw ProtocolException("会话握手参数长度无效")
+        val wrappingKey = hkdfSha256(
+            masterKey, ByteArray(0), SESSION_WRAP_INFO.toByteArray(Charsets.UTF_8), 32,
+        )
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrappingKey, "AES"), GCMParameterSpec(128, nonce))
+            cipher.updateAAD(clientNonce)
+            cipher.doFinal(ciphertext + tag)
+        } catch (_: Exception) {
+            throw ProtocolException("会话握手验证失败")
+        }
+    }
+
     // ---------------- AES-256-GCM ----------------
 
-    fun gcmEncrypt(key: ByteArray, nonce: ByteArray, plaintext: ByteArray): Pair<ByteArray, ByteArray> {
+    fun gcmEncrypt(
+        key: ByteArray,
+        nonce: ByteArray,
+        plaintext: ByteArray,
+        aad: ByteArray = ByteArray(0),
+    ): Pair<ByteArray, ByteArray> {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        if (aad.isNotEmpty()) cipher.updateAAD(aad)
         val out = cipher.doFinal(plaintext)
         val body = out.copyOfRange(0, out.size - 16)
         val tag = out.copyOfRange(out.size - 16, out.size)

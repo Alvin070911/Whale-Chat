@@ -219,10 +219,8 @@ export default function SettingsDialog({
   const [quietFrom, setQuietFrom] = useState(String(quiet.from ?? ""));
   const [quietTo, setQuietTo] = useState(String(quiet.to ?? ""));
   const [autoStart, setAutoStart] = useState(false);
-  const [feed, setFeed] = useState(
-    String(prefs.updateFeed ?? "https://github.com/Alvin070911/Whale-Chat/releases/latest/download/latest.json"),
-  );
-  const [busy, setBusy] = useState(false);
+  const feed = "https://github.com/Alvin070911/Whale-Chat/releases/latest/download/latest.json";
+const [busy, setBusy] = useState(false);
   const [catalog, setCatalog] = useState<DecoCatalog | null>(null);
   const [selection, setSelection] = useState<DecoSelection | null>(null);
   const [aiSelection, setAiSelection] = useState<DecoSelection | null>(null);
@@ -485,7 +483,6 @@ export default function SettingsDialog({
         spaceImageMax,
         ai: { maxBubbles, bubbleDelayMs: delay, showReasoning: reasoning, behavior },
         quiet: { from: quietFrom, to: quietTo },
-        updateFeed: feed.trim(),
         motion,
         decoEnabled: decoOn,
         calendarPopup,
@@ -1393,12 +1390,10 @@ export default function SettingsDialog({
                 <button className={"switch" + (autoStart ? " on" : "")} onClick={() => setAutoStart(!autoStart)} aria-label="开机自启" />
               </div>
               <div className="field">
-                <label>自动更新（latest.json 地址）</label>
+                <label>自动更新（官方 Release）</label>
                 <div className="row">
                   <input
                     value={feed}
-                    onChange={(event) => setFeed(event.target.value)}
-                    placeholder="https://…/whalechat/latest.json"
                     style={{ flex: 1 }}
                   />
                   <button

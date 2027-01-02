@@ -1,6 +1,8 @@
 package com.whalechat.whalechat.net
 
 import android.content.Context
+import coil.Coil
+import coil.ImageLoader
 import com.whalechat.whalechat.data.AppPrefs
 import com.whalechat.whalechat.data.MessageStore
 import com.whalechat.whalechat.protocol.Base64
@@ -50,8 +52,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -68,30 +68,94 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.File
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.net.URLEncoder
+import javax.net.ssl.SSLContext
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ClientStatus { Idle, Connecting, Pairing, Connected, Error }
 
 /** 手机端连接：配对、加密收发、断线重连、媒体上传下载。 */
 class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageStore) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val http = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
+    private val rootJob = SupervisorJob()
+    private val scope = CoroutineScope(rootJob + Dispatchers.IO)
+    private val disposed = AtomicBoolean(false)
+    private var http = createHttpClient(prefs.tlsCertSha256Fingerprint)
+    private var imageLoader = installImageLoader(http)
 
     private var socket: WebSocket? = null
     private var channel: SecureChannel? = null
     private var master: ByteArray? = null
     private var pendingPairToken: String? = null
+    private var pendingClientNonce: ByteArray? = null
     private var reconnectJob: Job? = null
     private var retry = 0
     private var closing = false
-    private var maxSeq = 0L
-    private val frameLock = Mutex()
+    private var maxSeq = store.maxSeq()
+    private var syncTargetCursor = 0L
+    private var syncPageCursor = 0L
+    private var deletionSnapshotAckSent = true
+    private var fullHistoryPagesComplete = false
+    private var fullSyncCompletionSent = false
+    private val deletionSnapshotAccumulator = DeletionSnapshotAccumulator()
+    private var pendingFullSyncReset = false
+    private var fullSyncInProgress = false
+    private var fullSyncPreserveLocalHistory = false
+    private var syncTargetGeneration: String? = null
+    private var pendingWelcomeServices = false
+
+    private fun createHttpClient(fingerprint: String?): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+        if (HostCertificatePinning.isValidFingerprint(fingerprint)) {
+            val pin = fingerprint!!
+            val trustManager = HostCertificatePinning.trustManager(pin)
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustManager), SecureRandom())
+            }
+            builder.sslSocketFactory(sslContext.socketFactory, trustManager)
+            // The QR-pinned certificate is the host identity; LAN IP changes do not rotate it.
+            // This verifier independently rechecks validity and the exact DER fingerprint.
+            builder.hostnameVerifier(HostCertificatePinning.hostnameVerifier(pin, prefs.host))
+        }
+        return builder.build()
+    }
+
+    private fun installImageLoader(client: OkHttpClient): ImageLoader {
+        val loader = ImageLoader.Builder(context.applicationContext)
+            .okHttpClient(client)
+            .build()
+        // Every Coil AsyncImage/rememberAsyncImagePainter request must share the same
+        // TLS pinning policy as media downloads and WSS/HTTPS API calls.
+        Coil.setImageLoader(loader)
+        return loader
+    }
+
+    private fun replaceHttpClientForPin(fingerprint: String?) {
+        val previousHttp = http
+        val previousImageLoader = imageLoader
+        val nextHttp = createHttpClient(fingerprint)
+        val nextImageLoader = installImageLoader(nextHttp)
+        http = nextHttp
+        imageLoader = nextImageLoader
+        previousImageLoader.shutdown()
+        previousHttp.dispatcher.cancelAll()
+        previousHttp.connectionPool.evictAll()
+        previousHttp.dispatcher.executorService.shutdown()
+    }
+
+    private fun urlHost(): String {
+        val raw = prefs.host.trim().removePrefix("[").removeSuffix("]")
+        val normalized = raw.replace("%", "%25")
+        return if (normalized.contains(":")) "[$normalized]" else normalized
+    }
+
+    private fun mediaBaseUrl(): String = "https://" + urlHost() + ":" + prefs.mediaPort
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages
@@ -116,6 +180,18 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
+
+    private var secretMigrationReady = true
+
+    init {
+        try {
+            prefs.migrateLegacySecrets()
+        } catch (error: Exception) {
+            secretMigrationReady = false
+            _error.value = "本机密钥迁移失败，已停止连接以保护配对身份：" + (error.message ?: "存储错误")
+            _status.value = ClientStatus.Error
+        }
+    }
 
     private val _hostTyping = MutableStateFlow(false)
     val hostTyping: StateFlow<Boolean> = _hostTyping
@@ -191,6 +267,9 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         }.getOrNull() ?: return
         _calendar.value = cached
         _calendarRange.value = CalendarRange(cached.from, cached.to)
+        // Android cancels this package's alarms on force-stop. Restore reminders from
+        // the durable calendar snapshot on the next explicit app launch, even offline.
+        runCatching { CalendarAlarms.schedule(context, cached) }
     }
 
     /**
@@ -433,7 +512,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
   suspend fun stickers(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
     runCatching {
       val token = authHeader() ?: return@runCatching emptyList()
-      val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/stickers"
+      val url = mediaBaseUrl() + "/stickers"
       val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
       val body = response.body?.string() ?: return@runCatching emptyList()
       val root = kotlinx.serialization.json.Json.parseToJsonElement(body) as JsonObject
@@ -452,7 +531,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/deco-delete"
+        val url = mediaBaseUrl() + "/deco-delete"
         val body = buildJsonObject { put("id", JsonPrimitive(id)) }.toString()
         http.newCall(
           Request.Builder().url(url).header("Authorization", token)
@@ -468,7 +547,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
       runCatching {
         val id = upload(bytes, name, mime)
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/sticker-add"
+        val url = mediaBaseUrl() + "/sticker-add"
         val body = buildJsonObject {
           put("mediaId", JsonPrimitive(id))
           put("name", JsonPrimitive(name))
@@ -486,7 +565,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/sticker?id=" + id
+        val url = mediaBaseUrl() + "/sticker?id=" + id
         http.newCall(Request.Builder().url(url).header("Authorization", token).delete().build()).execute()
       }
     }
@@ -497,7 +576,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/sticker"
+        val url = mediaBaseUrl() + "/sticker"
         val body = buildJsonObject {
           put("mediaId", JsonPrimitive(mediaId))
           put("name", JsonPrimitive(name))
@@ -517,7 +596,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
   suspend fun persona(): String = withContext(Dispatchers.IO) {
     runCatching {
       val token = authHeader() ?: return@runCatching ""
-      val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+      val url = mediaBaseUrl() + "/persona"
       val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
       val body = response.body?.string() ?: return@runCatching ""
       val root = kotlinx.serialization.json.Json.parseToJsonElement(body) as JsonObject
@@ -530,7 +609,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     scope.launch {
       runCatching {
         val token = authHeader() ?: return@runCatching
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+        val url = mediaBaseUrl() + "/persona"
         val body = buildJsonObject { put("markdown", JsonPrimitive(markdown)) }.toString()
         http.newCall(
           Request.Builder()
@@ -552,7 +631,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         scope.launch {
             try {
                 val token = authHeader() ?: return@launch
-                val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translations" +
+                val url = mediaBaseUrl() + "/translations" +
                     (scopeChat?.let { "?chatId=" + URLEncoder.encode(it, "UTF-8") } ?: "")
                 http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute().use { response ->
                     if (response.isSuccessful) {
@@ -586,7 +665,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     ): Result<DeepSeekTestOutcome> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translate/test"
+            val url = mediaBaseUrl() + "/translate/test"
             val payload = buildDeepSeekTestRequest(apiKey, baseUrl, model).toString()
             val response = http.newCall(
                 Request.Builder().url(url).header("Authorization", token)
@@ -622,7 +701,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         scope.launch {
             try {
                 val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-                val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/translate"
+                val url = mediaBaseUrl() + "/translate"
                 val payload = buildJsonObject {
                     put("messageId", JsonPrimitive(messageId))
                     if (force) put("force", JsonPrimitive(true))
@@ -682,7 +761,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     suspend fun personaQuizMeta(): Result<PersonaQuizMeta> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/quiz"
+            val url = mediaBaseUrl() + "/persona/quiz"
             val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
             val text = response.body?.string() ?: ""
             val root = runCatching { Wire.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
@@ -701,7 +780,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     ): Result<PersonaQuizResult> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/quiz"
+            val url = mediaBaseUrl() + "/persona/quiz"
             val body = buildPersonaQuizRequest(meta, mode, name, answers).toString()
             val response = http.newCall(
                 Request.Builder().url(url).header("Authorization", token)
@@ -719,7 +798,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     suspend fun personaTemplate(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona/template"
+            val url = mediaBaseUrl() + "/persona/template"
             val response = http.newCall(Request.Builder().url(url).header("Authorization", token).build()).execute()
             val text = response.body?.string() ?: ""
             if (!response.isSuccessful) throw IllegalStateException("读取参考模板失败（" + response.code + "）")
@@ -732,7 +811,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     suspend fun savePersonaNow(markdown: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-            val url = "http://" + prefs.host + ":" + prefs.mediaPort + "/persona"
+            val url = mediaBaseUrl() + "/persona"
             val body = buildJsonObject { put("markdown", JsonPrimitive(markdown)) }.toString()
             val response = http.newCall(
                 Request.Builder().url(url).header("Authorization", token)
@@ -783,7 +862,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     /** bundled://deco/x.png → 主机上的实际地址。 */
     fun decoUrl(url: String): String {
         if (url.startsWith("bundled://deco/")) {
-            return "http://" + prefs.host + ":" + prefs.mediaPort + "/deco/" + url.substringAfter("bundled://deco/")
+            return mediaBaseUrl() + "/deco/" + url.substringAfter("bundled://deco/")
         }
         return url
     }
@@ -860,6 +939,10 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     val paired: Boolean get() = prefs.paired
 
     fun init() {
+        if (disposed.get()) return
+        runCatching { store.recoverPendingOutgoing() }.onFailure { error ->
+            _error.value = "恢复本地待发送消息失败：" + (error.message ?: "存储错误")
+        }
         val stored = store.recent(500)
         _messages.value = stored
         maxSeq = store.maxSeq()
@@ -869,12 +952,19 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         _conversations.value = conversations
         loadCalendarCache()
         scope.launch {
-            runCatching {
-                val saved = prefs.master()
-                if (saved != null) {
-                    master = saved
-                    channel = SecureChannel(saved, hostSide = false)
-                }
+            val wasPaired = prefs.paired
+            val saved = prefs.master()
+            if (saved != null) {
+                master = saved
+                // A fresh authenticated channel key is negotiated on every socket.
+                channel = null
+            } else if (wasPaired) {
+                // A missing/corrupt session key cannot authenticate encrypted host frames.
+                prefs.clearPairing()
+                replaceHttpClientForPin(null)
+                _status.value = ClientStatus.Error
+                _error.value = "本机会话密钥无效，请重新扫描电脑二维码配对"
+                return@launch
             }
             // 已经配对过就直接连，不用用户再点一次
             if (prefs.paired) connect()
@@ -892,9 +982,41 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     // ---------------- 配对 ----------------
 
     fun pair(payload: PairingPayload) {
+        if (disposed.get()) return
+        // A prior unpair or host-key mismatch must not leave the next socket disabled.
+        closing = false
+        retry = 0
+        reconnectJob?.cancel()
+        reconnectJob = null
+        socket?.cancel()
+        socket = null
+        try {
+            // Resolve any lost Keystore alias before storing the new QR's host identity and pin.
+            prefs.privateKey()
+            secretMigrationReady = true
+        } catch (error: Exception) {
+            _error.value = "无法恢复本机配对密钥：" + (error.message ?: "密钥存储错误")
+            _status.value = ClientStatus.Error
+            return
+        }
+        if (!HostCertificatePinning.isValidFingerprint(payload.tlsCertSha256Fingerprint)) {
+            _error.value = "配对二维码中的 TLS 证书指纹无效，请重新扫描"
+            _status.value = ClientStatus.Error
+            return
+        }
+        socket?.cancel()
+        // Never combine credentials from an older host/device pairing with a newly scanned QR.
+        prefs.clearPairing()
+        master?.fill(0)
+        master = null
+        channel = null
+        pendingClientNonce = null
         prefs.host = payload.host
         prefs.port = payload.port
+        prefs.hostSyncCursor = 0L
         prefs.hostPublicKey = payload.publicKeyBase64
+        prefs.tlsCertSha256Fingerprint = payload.tlsCertSha256Fingerprint
+        replaceHttpClientForPin(payload.tlsCertSha256Fingerprint)
         if (payload.name.isNotEmpty()) _hostName.value = payload.name
         pendingPairToken = payload.token
         _status.value = ClientStatus.Pairing
@@ -905,6 +1027,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     fun unpair() {
         disconnect()
         prefs.clearPairing()
+        replaceHttpClientForPin(null)
         master = null
         channel = null
         _translations.value = emptyMap()
@@ -915,7 +1038,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     // ---------------- 连接 ----------------
 
     fun connect() {
-        if (!prefs.paired) return
+        if (disposed.get() || !secretMigrationReady || !prefs.paired) return
         if (_status.value == ClientStatus.Pairing) return
         if (_status.value == ClientStatus.Connecting || _status.value == ClientStatus.Connected) return
         pendingPairToken = null
@@ -942,6 +1065,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     private fun openSocket() {
+        if (disposed.get()) return
         val host = prefs.host
         if (host.isEmpty()) {
             _error.value = "还没填电脑地址"
@@ -949,45 +1073,83 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             return
         }
         socket?.close(1000, null)
-        val request = Request.Builder().url("ws://" + host + ":" + prefs.port).build()
+        if (!HostCertificatePinning.isValidFingerprint(prefs.tlsCertSha256Fingerprint)) {
+            _error.value = "当前配对信息缺少有效的 TLS 证书指纹，请重新扫描电脑二维码"
+            _status.value = ClientStatus.Error
+            return
+        }
+        val request = Request.Builder().url("wss://" + urlHost() + ":" + prefs.port).build()
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (socket !== webSocket || closing) {
+                    webSocket.close(1000, "stale-connection")
+                    return
+                }
+                channel = null
+                val clientNonce = Crypto.randomBytes(32)
+                pendingClientNonce = clientNonce
                 val token = pendingPairToken
                 if (token != null) {
                     webSocket.send(
-                        Wire.pairRequest(token, prefs.deviceName, prefs.publicKeyBase64()),
+                        Wire.pairRequest(
+                            token, prefs.deviceName, prefs.publicKeyBase64(),
+                            clientNonceBase64 = Base64.encode(clientNonce),
+                        ),
                     )
                     return
                 }
+                val deviceId = prefs.deviceId?.takeIf { it.isNotBlank() }
+                val savedMaster = master ?: prefs.master()
+                if (deviceId == null || savedMaster == null) {
+                    _error.value = "配对身份或密钥缺失，请重新扫码配对"
+                    _status.value = ClientStatus.Error
+                    webSocket.close(1008, "missing-pairing-identity")
+                    return
+                }
+                master = savedMaster
+                val proof = Crypto.createClientHelloProof(savedMaster, deviceId, clientNonce)
+                val deletionCheckpoint = store.deletionCheckpoint()
                 webSocket.send(
                     Wire.hello(
-                        deviceId = prefs.deviceId ?: "",
+                        deviceId = deviceId,
                         name = prefs.deviceName,
                         platform = "android",
-                        appVersion = "0.3.0",
-                        since = maxSeq,
+                        appVersion = "1.5.0",
+                        since = prefs.hostSyncCursor,
+                        clientNonceBase64 = Base64.encode(clientNonce),
+                        proofBase64 = Base64.encode(proof),
+                        lastMessageId = store.messageIdAtSeq(prefs.hostSyncCursor),
+                        deletionGeneration = deletionCheckpoint.generation,
+                        deletionCursor = deletionCheckpoint.sequence,
+                        fullSyncPending = store.fullSyncPending(),
                     ),
                 )
-                val saved = master ?: prefs.master()
-                if (saved != null) {
-                    master = saved
-                    channel = SecureChannel(saved, hostSide = false)
-                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                scope.launch {
-                    frameLock.withLock {
-                        try {
-                            handleRaw(text)
-                        } catch (error: Exception) {
-                            _error.value = error.message
-                        }
-                    }
+                if (socket !== webSocket || closing) return
+                // OkHttp invokes WebSocket message callbacks in wire order. Process each
+                // frame in this callback instead of launching independent coroutines:
+                // coroutine scheduling can reorder welcome/snapshot pages and break the
+                // protocol's ordered state transitions and SQLite checkpoint barriers.
+                if (socket !== webSocket || closing) return
+                try {
+                    handleRaw(text)
+                } catch (error: android.database.sqlite.SQLiteException) {
+                    // Never ACK a deletion/sync frame whose local transaction failed.
+                    // Closing forces a fresh handshake and replay after storage recovers.
+                    _error.value = "本地数据库写入失败，正在重新同步：" + (error.message ?: "SQLite error")
+                    webSocket.close(1011, "local-persistence-failed")
+                } catch (error: ProtocolException) {
+                    _error.value = error.message
+                    webSocket.close(1008, "handshake-or-protocol-failed")
+                } catch (error: Exception) {
+                    _error.value = error.message
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (socket !== webSocket || closing) return
                 _status.value = ClientStatus.Idle
                 _error.value = "连不上电脑：" + (t.message ?: "网络错误")
                 onCalendarDisconnected()
@@ -995,6 +1157,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (socket !== webSocket || closing) return
                 _status.value = ClientStatus.Idle
                 onCalendarDisconnected()
                 scheduleReconnect()
@@ -1003,7 +1166,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     private fun scheduleReconnect() {
-        if (closing || !prefs.paired) return
+        if (disposed.get() || closing || !prefs.paired) return
         reconnectJob?.cancel()
         val wait = minOf(15000L, 2000L + retry * 2000L)
         retry += 1
@@ -1037,7 +1200,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     private fun handleRaw(text: String) {
         val element = Wire.json.parseToJsonElement(text) as? JsonObject ?: return
         if (SecureChannel.isEncrypted(element)) {
-            val current = channel ?: return
+            val current = channel ?: throw ProtocolException("尚未完成安全握手")
             val clear = try {
                 current.open(element)
             } catch (error: ProtocolException) {
@@ -1049,20 +1212,94 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
             handleFrame(Wire.parse(clear))
             return
         }
-        handleFrame(Wire.parse(text))
+        val frame = Wire.parse(text)
+        if (channel != null) {
+            throw ProtocolException("安全通道建立后拒绝明文业务帧")
+        }
+        val pendingNonce = pendingClientNonce
+        if (pendingNonce == null && frame.type != "error") {
+            throw ProtocolException("未发起握手时收到明文帧")
+        }
+        if (pendingNonce != null) {
+            if (frame.type !in setOf("session.init", "pair.ok", "error")) {
+                throw ProtocolException("握手完成前拒绝明文业务帧")
+            }
+            if (frame.type == "pair.ok" && pendingPairToken == null) {
+                throw ProtocolException("非配对流程收到 pair.ok")
+            }
+            if (frame.type == "session.init" && pendingPairToken != null) {
+                throw ProtocolException("配对流程收到无效 session.init")
+            }
+        }
+        handleFrame(frame)
+    }
+
+    private fun handshakeBytes(frame: Frame, field: String): ByteArray {
+        val encoded = frame.str(field) ?: throw ProtocolException("会话握手缺少 " + field)
+        return try {
+            Base64.decode(encoded)
+        } catch (_: Exception) {
+            throw ProtocolException("会话握手字段无效：" + field)
+        }
     }
 
     private fun handleFrame(frame: Frame) {
         when (frame.type) {
+            "session.init" -> {
+                val saved = master ?: prefs.master() ?: throw ProtocolException("缺少长期配对密钥")
+                val clientNonce = pendingClientNonce ?: throw ProtocolException("收到过期的会话握手")
+                val echoedNonce = handshakeBytes(frame, "clientNonce")
+                if (!MessageDigest.isEqual(clientNonce, echoedNonce)) {
+                    throw ProtocolException("会话握手随机数不匹配")
+                }
+                val sessionKey = Crypto.unwrapSessionSecret(
+                    saved,
+                    clientNonce,
+                    handshakeBytes(frame, "nonce"),
+                    handshakeBytes(frame, "ciphertext"),
+                    handshakeBytes(frame, "tag"),
+                )
+                master = saved
+                channel = SecureChannel(sessionKey, hostSide = false)
+                pendingClientNonce = null
+            }
+
             "pair.ok" -> {
                 val serverKey = frame.str("serverPublicKey") ?: return
                 val deviceId = frame.str("deviceId") ?: return
+                // The QR code pins the host identity. Never replace that key with
+                // an unauthenticated key supplied by the WebSocket response.
+                if (!Crypto.publicKeysMatch(prefs.hostPublicKey, serverKey)) {
+                    _error.value = "电脑身份验证失败：返回的公钥与配对二维码不一致，请重新扫码"
+                    pendingPairToken = null
+                    closing = true
+                    prefs.clearPairing()
+                    replaceHttpClientForPin(null)
+                    master = null
+                    channel = null
+                    _status.value = ClientStatus.Error
+                    socket?.close(1008, "host-key-mismatch")
+                    return
+                }
                 val derived = Crypto.deriveSessionSecret(
                     prefs.privateKey(),
                     Base64.decode(serverKey),
                 )
+                val clientNonce = pendingClientNonce ?: throw ProtocolException("配对握手缺少客户端随机数")
+                val echoedNonce = handshakeBytes(frame, "clientNonce")
+                if (!MessageDigest.isEqual(clientNonce, echoedNonce)) {
+                    throw ProtocolException("配对握手随机数不匹配")
+                }
+                val sessionKey = Crypto.unwrapSessionSecret(
+                    derived,
+                    clientNonce,
+                    handshakeBytes(frame, "nonce"),
+                    handshakeBytes(frame, "ciphertext"),
+                    handshakeBytes(frame, "tag"),
+                )
                 master = derived
-                channel = SecureChannel(derived, hostSide = false)
+                channel = SecureChannel(sessionKey, hostSide = false)
+                pendingClientNonce = null
                 prefs.saveMaster(derived)
                 prefs.deviceId = deviceId
                 prefs.hostPublicKey = serverKey
@@ -1077,14 +1314,28 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 retry = 0
                 frame.str("serverName")?.let { _hostName.value = it }
                 val cursor = frame.long("cursor") ?: 0L
-                if (cursor > maxSeq) send(Wire.syncRequest(maxSeq))
-                requestDeco()
-                // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
-                sendSpace("list")
-                // 日历：按当前范围（或默认范围）补拉一次
-                onCalendarConnected()
-                // 翻译：重连后重新拉一次当前有效的译文
-                refreshTranslations(null)
+                syncTargetCursor = cursor
+                syncTargetGeneration = frame.str("deletionGeneration")
+                pendingFullSyncReset = frame.bool("fullSyncRequired") == true
+                fullSyncPreserveLocalHistory = pendingFullSyncReset && (
+                    frame.bool("preserveLocalHistory") == true || cursor < maxSeq
+                )
+                fullSyncInProgress = pendingFullSyncReset
+                if (fullSyncInProgress) store.setFullSyncPending(true)
+                pendingWelcomeServices = frame.bool("deletionSyncRequired") == true
+                deletionSnapshotAckSent = !pendingWelcomeServices
+                fullHistoryPagesComplete = false
+                fullSyncCompletionSent = false
+                if (pendingFullSyncReset) {
+                    syncPageCursor = 0L
+                    send(Wire.syncRequest(syncPageCursor))
+                } else if (cursor > prefs.hostSyncCursor) {
+                    syncPageCursor = prefs.hostSyncCursor
+                    send(Wire.syncRequest(syncPageCursor))
+                }
+                // A 0.4 host gates ordinary requests until the complete deletion
+                // snapshot is committed and ACKed; defer reconnect refreshes until then.
+                if (!pendingWelcomeServices) requestWelcomeServices()
             }
 
             "deco" -> {
@@ -1093,7 +1344,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     "state" -> {
                         // 主机的 deco 帧和 space 同构：payload 里才是 { self, peer }
                         val body = frame.body["payload"] as? JsonObject ?: frame.body
-                        val base = "http://" + prefs.host + ":" + prefs.mediaPort
+                        val base = mediaBaseUrl()
                         val byUser = mutableMapOf<String, com.whalechat.whalechat.ui.deco.Decoration?>()
                         (body["byUser"] as? JsonObject)?.forEach { (key, value) ->
                             byUser[key] = DecoParser.parse(value as? JsonObject, base)
@@ -1164,12 +1415,58 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
             "sync.res" -> {
                 val list = frame.array("messages") ?: return
+                if (pendingFullSyncReset) {
+                    if (!fullSyncPreserveLocalHistory) {
+                        // Only clear when the local store is known to have no newer/unique rows.
+                        store.clearMessagesForFullSync()
+                        _messages.value = emptyList()
+                        maxSeq = 0L
+                    } else {
+                        // The phone may be holding the only surviving copy after host restore.
+                        // Merge the host snapshot into local history; never discard that copy.
+                        android.util.Log.w("WhaleSync", "Host full sync requested; preserving local history before merge")
+                    }
+                    pendingFullSyncReset = false
+                }
                 list.forEach { applyIncoming(ChatMessage.fromJson(it)) }
+                // Keep the pagination cursor separate from maxSeq: live message frames
+                // may advance maxSeq while older history pages are still being fetched.
+                val responseCursor = frame.long("cursor") ?: syncPageCursor
+                syncPageCursor = maxOf(syncPageCursor, responseCursor)
                 if (frame.bool("hasMore") == true) {
-                    send(Wire.syncRequest(maxSeq))
+                    send(Wire.syncRequest(syncPageCursor))
                 } else {
-                    // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
-                    refreshTranslations(null)
+                    // The last active message may have been deleted. Advance to the
+                    // welcome high-water mark so reconnect does not replay the same tail forever.
+                    if (syncTargetCursor > maxSeq) {
+                        maxSeq = syncTargetCursor
+                        store.advanceMessageCursor(syncTargetCursor)
+                    }
+                    // Keep the durable pending marker until the host confirms this
+                    // final page. If the process dies before the ACK, reconnect repeats full sync.
+                    if (fullSyncInProgress) {
+                        fullHistoryPagesComplete = true
+                        sendFullSyncCompleteIfReady()
+                    } else {
+                        // Persist only the Host-confirmed cursor. Local-only rows may
+                        // have larger seq values and must never advance this checkpoint.
+                        prefs.hostSyncCursor = syncTargetCursor
+                        // 全量同步完：译文可能因编辑 / 删除 / 语言变更变了，重新对一次
+                        refreshTranslations(null)
+                    }
+                }
+            }
+
+            "sync.complete.ack" -> {
+                val generation = frame.str("generation")
+                val cursor = frame.long("cursor")
+                if (fullSyncInProgress && generation != null &&
+                    generation == syncTargetGeneration && cursor == syncTargetCursor) {
+                    store.setFullSyncPending(false)
+                    prefs.hostSyncCursor = syncTargetCursor
+                    fullSyncInProgress = false
+                    syncTargetGeneration = null
+                    flushPendingWelcomeServices()
                 }
             }
 
@@ -1178,6 +1475,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 store.delete(id)
                 _messages.value = _messages.value.filterNot { it.id == id }
                 _translations.value = removeTranslations(_translations.value, listOf(id))
+                send(Wire.deletionsAck(listOf(id)))
             }
 
             "deletions" -> {
@@ -1187,12 +1485,16 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                     ?: emptyList()
                 if (ids.isNotEmpty()) {
-                    ids.forEach { store.delete(it) }
+                    store.deleteMany(ids)
                     val drop = ids.toSet()
                     _messages.value = _messages.value.filterNot { it.id in drop }
                     _translations.value = removeTranslations(_translations.value, drop)
+                    // Ack only after the local database and UI have applied these deletions.
+                    send(Wire.deletionsAck(ids))
                 }
             }
+
+            "deletion.snapshot" -> handleDeletionSnapshot(frame)
 
             "calendar" -> handleCalendarFrame(frame)
 
@@ -1205,6 +1507,85 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 if (frame.str("code") == "unpaired") _status.value = ClientStatus.Error
             }
         }
+    }
+
+    /** Apply a complete paged deletion snapshot and ACK only after the final SQLite commit. */
+    private fun handleDeletionSnapshot(frame: Frame) {
+        pendingWelcomeServices = true
+        deletionSnapshotAckSent = false
+        fullSyncCompletionSent = false
+        val snapshotId = frame.str("snapshotId") ?: return
+        val generation = frame.str("generation") ?: return
+        val through = frame.long("through") ?: return
+        val page = frame.int("page") ?: return
+        val pages = frame.int("pages") ?: return
+        val ids = (frame.body["ids"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            ?: emptyList()
+        val result = deletionSnapshotAccumulator.apply(
+            DeletionSnapshotPage(
+                snapshotId = snapshotId,
+                generation = generation,
+                through = through,
+                page = page,
+                pages = pages,
+                ids = ids,
+            ),
+        ) { batch ->
+            // The final page's deletions and the new host cursor commit atomically.
+            // The accumulator only marks a page received after this transaction succeeds.
+            store.applyDeletionBatch(
+                batch.ids,
+                checkpointGeneration = batch.checkpointGeneration,
+                checkpointSequence = batch.checkpointSequence,
+            )
+        }
+        when (result) {
+            DeletionSnapshotResult.Ignored -> return
+            is DeletionSnapshotResult.Duplicate -> {
+                send(Wire.deletionSnapshotAck(result.snapshotId, result.generation, result.through))
+                deletionSnapshotAckSent = true
+                sendFullSyncCompleteIfReady()
+                flushPendingWelcomeServices()
+            }
+            is DeletionSnapshotResult.Applied -> {
+                val drop = result.batch.ids.toSet()
+                if (drop.isNotEmpty()) {
+                    _messages.value = _messages.value.filterNot { it.id in drop }
+                    _translations.value = removeTranslations(_translations.value, drop)
+                }
+                if (result.completed) {
+                    send(Wire.deletionSnapshotAck(snapshotId, generation, through))
+                    deletionSnapshotAckSent = true
+                    sendFullSyncCompleteIfReady()
+                    flushPendingWelcomeServices()
+                }
+            }
+        }
+    }
+
+    private fun sendFullSyncCompleteIfReady() {
+        if (!fullSyncInProgress || !fullHistoryPagesComplete || !deletionSnapshotAckSent || fullSyncCompletionSent) return
+        val generation = syncTargetGeneration ?: return
+        if (sendOrFalse(Wire.syncComplete(generation, syncTargetCursor))) {
+            fullSyncCompletionSent = true
+        }
+    }
+
+    private fun flushPendingWelcomeServices() {
+        if (!pendingWelcomeServices || fullSyncInProgress || !deletionSnapshotAckSent) return
+        pendingWelcomeServices = false
+        requestWelcomeServices()
+    }
+
+    private fun requestWelcomeServices() {
+        requestDeco()
+        // 断线重连后空间那一屏不会自动再问一次，会让「正在加载动态…」一直挂着
+        sendSpace("list")
+        // 日历：按当前范围（或默认范围）补拉一次
+        onCalendarConnected()
+        // 翻译：重连后重新拉一次当前有效的译文
+        refreshTranslations(null)
     }
 
     /** 处理 type="calendar" 帧：op + payload（state / refresh / saved / error）。 */
@@ -1281,6 +1662,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     /** 发帧，返回是否真的发出去了（断线时返回 false）。 */
     private fun sendOrFalse(text: String): Boolean {
+        if (disposed.get()) return false
         val ws = socket ?: return false
         return try {
             val current = channel
@@ -1316,11 +1698,29 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
     }
 
     private fun persistOutgoing(message: ChatMessage) {
-        val ok = sendOrFalse(Wire.message(message).toString())
-        val stored = if (ok) message else message.copy(status = "failed")
-        store.upsert(stored)
-        _messages.value = _messages.value + stored
-        if (ok) watchAck(message.id, ackTimeoutMs(message))
+        val pending = message.copy(status = "sending")
+        try {
+            // Persist first: a process death or lost socket after this point must not
+            // erase the outgoing message. The host deduplicates retries by message ID.
+            store.upsert(pending)
+        } catch (error: Exception) {
+            val reason = "本地存储失败，消息未发送：" + (error.message ?: error.javaClass.simpleName)
+            _error.value = reason
+            onSendError?.invoke(reason)
+            return
+        }
+        _messages.value = _messages.value.filterNot { it.id == pending.id } + pending
+        if (!sendOrFalse(Wire.message(pending).toString())) {
+            val failed = pending.copy(status = "failed")
+            _messages.value = _messages.value.map { if (it.id == failed.id) failed else it }
+            runCatching { store.upsert(failed) }.onFailure { error ->
+                val reason = "消息已保存在本机，但发送状态写入失败：" + (error.message ?: error.javaClass.simpleName)
+                _error.value = reason
+                onSendError?.invoke(reason)
+            }
+        } else {
+            watchAck(pending.id, ackTimeoutMs(pending))
+        }
     }
 
     /**
@@ -1419,14 +1819,33 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun authHeader(): String? {
         val current = master ?: prefs.master() ?: return null
-        return "Bearer " + Base64.encode(current)
+        return "Bearer " + Base64.encode(Crypto.deriveMediaToken(current))
     }
 
-    fun mediaUrl(mediaId: String): String = "http://" + prefs.host + ":" + prefs.mediaPort + "/media/" + mediaId
+    fun mediaUrl(mediaId: String): String = mediaBaseUrl() + "/media/" + mediaId
+
+    /** Download media via the same QR-pinned OkHttp client used by other app media paths. */
+    fun downloadMediaBytes(mediaId: String): ByteArray? {
+        if (!mediaId.matches(Regex("^[A-Za-z0-9_-]{1,128}$"))) return null
+        val token = authHeader() ?: return null
+        val request = Request.Builder()
+            .url(mediaUrl(mediaId))
+            .header("Authorization", token)
+            .get()
+            .build()
+        return runCatching {
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body ?: return@use null
+                if (body.contentLength() > 15L * 1024L * 1024L) return@use null
+                body.bytes()
+            }
+        }.getOrNull()
+    }
 
     suspend fun upload(bytes: ByteArray, name: String, mime: String): String = withContext(Dispatchers.IO) {
         val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-        val url = "http://" + prefs.host + ":" + prefs.mediaPort +
+        val url = mediaBaseUrl() +
             "/upload?name=" + URLEncoder.encode(name, "UTF-8") +
             "&mime=" + URLEncoder.encode(mime, "UTF-8")
         val request = Request.Builder()
@@ -1442,17 +1861,61 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         }
     }
 
-    /** 下载到缓存目录，返回本地文件。 */
+    /** 下载到缓存目录；以内容哈希校验，避免残缺文件或错误缓存被当作有效媒体。 */
     suspend fun download(mediaId: String, name: String): File = withContext(Dispatchers.IO) {
-        val target = File(context.cacheDir, mediaId + "_" + name.replace('/', '_'))
-        if (target.exists() && target.length() > 0) return@withContext target
-        val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
-        val request = Request.Builder().url(mediaUrl(mediaId)).header("Authorization", token).build()
-        http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IllegalStateException("下载失败 " + response.code)
-            target.outputStream().use { output -> response.body?.byteStream()?.copyTo(output) }
+        if (!mediaId.matches(Regex("^[a-f0-9]{64}$"))) {
+            throw IllegalArgumentException("媒体 ID 无效")
         }
-        target
+        // 不把服务端文件名拼入路径，避免路径分隔符和同名文件造成缓存错配。
+        val target = File(context.cacheDir, "media_" + mediaId)
+        if (target.isFile && target.length() > 0 && sha256File(target) == mediaId) {
+            return@withContext target
+        }
+        target.delete()
+        val temporary = File(context.cacheDir, "media_" + mediaId + ".part")
+        temporary.delete()
+        try {
+            val token = authHeader() ?: throw IllegalStateException("还没有和电脑配对")
+            val request = Request.Builder().url(mediaUrl(mediaId)).header("Authorization", token).build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IllegalStateException("下载失败 " + response.code)
+                val body = response.body ?: throw IllegalStateException("下载内容为空")
+                val digest = MessageDigest.getInstance("SHA-256")
+                temporary.outputStream().buffered().use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            digest.update(buffer, 0, count)
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actual != mediaId) throw IllegalStateException("媒体完整性校验失败")
+            }
+            if (!temporary.renameTo(target)) {
+                throw IllegalStateException("无法保存媒体缓存")
+            }
+            target
+        } catch (error: Exception) {
+            temporary.delete()
+            throw error
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun markRead() {
@@ -1496,7 +1959,7 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         val drop = ids.toSet()
         val chatId = activeChatId
         if (connected) drop.forEach { send(Wire.delete(it, chatId)) }
-        drop.forEach { store.delete(it) }
+        store.deleteMany(drop)
         _messages.value = _messages.value.filterNot { it.id in drop }
         _translations.value = removeTranslations(_translations.value, drop)
     }
@@ -1505,7 +1968,24 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
         _error.value = null
     }
 
+    /** Final release for owners that discard this client; disconnect() remains reusable. */
     fun dispose() {
-        disconnect()
+        if (!disposed.compareAndSet(false, true)) return
+        closing = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        socket?.cancel()
+        socket = null
+        channel = null
+        master?.fill(0)
+        master = null
+        pendingPairToken = null
+        _status.value = ClientStatus.Idle
+        onCalendarDisconnected()
+        rootJob.cancel()
+        imageLoader.shutdown()
+        http.dispatcher.cancelAll()
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
     }
 }

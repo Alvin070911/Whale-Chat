@@ -9,6 +9,11 @@ pluginManagement {
             maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
         }
         google()
+        if (System.getenv("CI") == "true") {
+            // Google-hosted Maven Central mirror reduces CI 429 throttling; keep
+            // Maven Central as the canonical fallback for artifacts not mirrored.
+            maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+        }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -23,6 +28,10 @@ dependencyResolutionManagement {
             maven { url = uri("https://maven.aliyun.com/repository/public") }
         }
         google()
+        if (System.getenv("CI") == "true") {
+            // Keep the same mirror order for app/test dependencies as for plugins.
+            maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+        }
         mavenCentral()
     }
 }

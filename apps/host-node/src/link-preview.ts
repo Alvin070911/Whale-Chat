@@ -20,6 +20,9 @@ import type {
 } from "@whale/protocol";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
 import {
   cleanCardUrl,
   cleanText,
@@ -100,37 +103,144 @@ export function isPrivateIp(address: string): boolean {
   const zone = addr.indexOf("%");
   if (zone >= 0) addr = addr.slice(0, zone);
   if (!addr) return true;
+
   if (isIP(addr) === 4) {
     const parts = addr.split(".").map((part) => Number(part));
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
     const [a, b] = parts as [number, number, number, number];
     if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // shared address space
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
-    if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a === 198 && b === 51 && parts[2] === 100) return true;
-    if (a === 203 && b === 0 && parts[2] === 113) return true;
-    if (a >= 224) return true;
+    if (a === 192 && b === 0) return true; // IETF protocol assignments
+    if (a === 192 && b === 88 && parts[2] === 99) return true; // deprecated 6to4 relay anycast
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+    if (a === 198 && b === 51 && parts[2] === 100) return true; // documentation
+    if (a === 203 && b === 0 && parts[2] === 113) return true; // documentation
+    if (a >= 224) return true; // multicast and reserved
     return false;
   }
+
   if (isIP(addr) === 6) {
-    if (addr === "::" || addr === "::1") return true;
-    if (addr.startsWith("::ffff:")) {
-      const mapped = addr.slice(7);
-      if (isIP(mapped) === 4) return isPrivateIp(mapped);
+    // Expand enough of the address to recognize IPv4-compatible and IPv4-mapped
+    // forms even when the embedded IPv4 address is written in hexadecimal.
+    let normalized = addr;
+    if (normalized.includes(".")) {
+      const lastColon = normalized.lastIndexOf(":");
+      const ipv4 = normalized.slice(lastColon + 1);
+      if (isIP(ipv4) !== 4) return true;
+      const octets = ipv4.split(".").map(Number);
+      const high = ((octets[0] ?? 0) << 8) | (octets[1] ?? 0);
+      const low = ((octets[2] ?? 0) << 8) | (octets[3] ?? 0);
+      normalized = normalized.slice(0, lastColon + 1) + high.toString(16) + ":" + low.toString(16);
     }
-    const first = addr.split(":")[0] ?? "";
-    const n = parseInt(first || "0", 16);
-    if (n >= 0xfc00 && n <= 0xfdff) return true; // fc00::/7
-    if (n >= 0xfe80 && n <= 0xfebf) return true; // fe80::/10
-    if (n >= 0xff00) return true; // 组播
-    if (addr.startsWith("2001:db8:")) return true;
+    const halves = normalized.split("::");
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves.length > 1 && halves[1] ? halves[1].split(":") : [];
+    const fill = halves.length > 1 ? 8 - left.length - right.length : 0;
+    const words = (halves.length > 1 ? [...left, ...Array(fill).fill("0"), ...right] : left)
+      .map((word) => Number.parseInt(word || "0", 16));
+    if (words.length !== 8 || words.some((word) => !Number.isInteger(word) || word < 0 || word > 0xffff)) return true;
+
+    const [a, b, c, d, e, f] = words as [number, number, number, number, number, number, number, number];
+    if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0) return true; // ::/96
+    if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) return true; // ::ffff:0:0/96
+    if (a >= 0xfc00 && a <= 0xfdff) return true; // unique-local
+    if (a === 0xfe80 || (a >= 0xfe80 && a <= 0xfebf)) return true; // link-local
+    if (a >= 0xff00) return true; // multicast
+    if (a === 0x2001 && (b <= 0x01ff || b === 0x0db8)) return true; // IETF special-purpose 2001::/23 and documentation
+    if (a === 0x2002) return true; // 6to4 embeds an IPv4 address
+    if (a === 0x0064 && b === 0xff9b && (c === 0 || c === 1)) return true; // NAT64 well-known/local-use
+    // Only global-unicast 2000::/3 is accepted. This rejects unspecified,
+    // loopback, site-local, and other special-purpose IPv6 ranges by default.
+    if (a < 0x2000 || a > 0x3fff) return true;
     return false;
   }
   return true;
+}
+
+/** 返回 Node lookup 在 all 模式下要求的结果形状。 */
+export function pinnedLookupResult(address: string, family: number, all: boolean): string | Array<{ address: string; family: number }> {
+  return all ? [{ address, family }] : address;
+}
+
+/**
+ * 默认网络传输层：先解析并验证全部 DNS 答案，再将 TCP lookup 固定到
+ * 本次验证通过的地址，避免 assertSafeUrl 与 fetch 之间的 DNS rebinding。
+ * 每次请求使用独立连接；重定向仍由 open() 逐跳重新验证。
+ */
+type ResolveAllAddresses = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+async function resolveAllAddresses(hostname: string): Promise<Array<{ address: string; family: number }>> {
+  return await lookup(hostname, { all: true, verbatim: true });
+}
+
+export async function fetchPinned(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  allowPrivate: boolean,
+  resolveHost: ResolveAllAddresses = resolveAllAddresses,
+): Promise<Response> {
+  const originalRequest = input instanceof Request ? input : undefined;
+  const target = new URL(originalRequest?.url ?? input.toString());
+  const hostname = target.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  let pinnedAddress: string | undefined;
+  let pinnedFamily = 0;
+
+  if (isIP(hostname)) {
+    if (!allowPrivate && isPrivateIp(hostname)) throw new Error("内网/本机地址不抓取");
+    pinnedAddress = hostname;
+    pinnedFamily = isIP(hostname);
+  } else {
+    const records = await resolveHost(hostname);
+    if (!records.length) throw new Error("域名解析失败");
+    if (!allowPrivate && records.some((record) => isPrivateIp(record.address))) {
+      throw new Error("内网/本机地址不抓取");
+    }
+    pinnedAddress = records[0]!.address;
+    pinnedFamily = records[0]!.family;
+  }
+
+  const headers = new Headers(init?.headers ?? originalRequest?.headers);
+  const requestHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => { requestHeaders[key] = value; });
+  const requestOptions = {
+    method: init?.method ?? originalRequest?.method ?? "GET",
+    headers: requestHeaders,
+    signal: init?.signal ?? originalRequest?.signal ?? undefined,
+    agent: false as const,
+    ...(isIP(hostname) ? {} : {
+      lookup: ((_name: string, options: { all?: boolean }, callback: (error: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void) => {
+        // Node may request all DNS results even though this lookup is pinned.
+        // Honor that callback shape while returning only the already-validated address.
+        const result = pinnedLookupResult(pinnedAddress!, pinnedFamily, Boolean(options.all));
+        if (Array.isArray(result)) callback(null, result);
+        else callback(null, result, pinnedFamily);
+      }) as never,
+    }),
+  };
+
+  return await new Promise<Response>((resolve, reject) => {
+    const transport = target.protocol === "https:" ? httpsRequest : httpRequest;
+    const request = transport(target, requestOptions, (incoming) => {
+      const responseHeaders = new Headers();
+      for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
+        responseHeaders.append(incoming.rawHeaders[index]!, incoming.rawHeaders[index + 1]!);
+      }
+      const status = incoming.statusCode ?? 502;
+      const body = status === 204 || status === 205 || status === 304
+        ? null
+        : Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+      resolve(new Response(body, {
+        status,
+        statusText: incoming.statusMessage,
+        headers: responseHeaders,
+      }));
+    });
+    request.once("error", reject);
+    request.end();
+  });
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -298,7 +408,7 @@ export class LinkPreviewer {
 
   constructor(options: LinkPreviewOptions) {
     this.saveMedia = options.saveMedia;
-    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetchPinned(input, init, this.allowPrivate));
     this.allowPrivate = Boolean(options.allowPrivate);
     this.cardDeadlineMs = Math.max(500, options.cardDeadlineMs ?? 4000);
     this.resourceTimeoutMs = Math.max(1000, options.resourceTimeoutMs ?? 25000);

@@ -21,7 +21,23 @@ async function main(): Promise<void> {
     }
   });
   await host.start();
-  const health = host.health();
+  if (host.state !== "running") {
+    process.stdout.write(
+      JSON.stringify({
+        ready: false,
+        ws: host.wsPort,
+        media: host.mediaPort,
+        api: host.apiPort,
+        lan: lanAddress(),
+        dataDir: paths.root,
+        state: host.state,
+        error: host.lastError,
+      }) + "\n",
+    );
+    await host.dispose();
+    process.exitCode = 1;
+    return;
+  }
   process.stdout.write(
     JSON.stringify({
       ready: true,
@@ -39,7 +55,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     log(paths, "收到信号 " + signal + "，准备退出");
     await host.stop();
-    host.dispose();
+    await host.dispose();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown("SIGINT"));

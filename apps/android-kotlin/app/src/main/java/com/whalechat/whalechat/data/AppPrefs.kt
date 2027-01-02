@@ -1,12 +1,135 @@
 package com.whalechat.whalechat.data
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import com.whalechat.whalechat.protocol.Base64
 import com.whalechat.whalechat.protocol.Crypto
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /** 本机设置：服务器地址、设备身份、配对状态。 */
 class AppPrefs(context: Context) {
-    private val prefs = context.getSharedPreferences("whalechat", Context.MODE_PRIVATE)
+    private val prefs = context.applicationContext.getSharedPreferences("whalechat", Context.MODE_PRIVATE)
+    private var injectedTestKey: SecretKey? = null
+
+    /** Robolectric unit tests inject a software AES key; device tests use the real Keystore. */
+    internal constructor(context: Context, testKey: SecretKey) : this(context) {
+        injectedTestKey = testKey
+    }
+
+    /**
+     * Device-bound AES-GCM wrapping key. Long-term X25519 private material and the
+     * paired session secret must never be stored as plaintext SharedPreferences values.
+     * Android Keystore keeps this key outside the app's preference file.
+     */
+    private fun keystoreKey(): SecretKey {
+        injectedTestKey?.let { return it }
+        return synchronized(KEY_LOCK) {
+            val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+            (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+                val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
+                generator.init(
+                    KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .setRandomizedEncryptionRequired(true)
+                        .build(),
+                )
+                generator.generateKey()
+            }
+        }
+    }
+
+    private fun encryptSecret(name: String, value: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey())
+        cipher.updateAAD(("whalechat/prefs/" + name + "/v1").toByteArray(Charsets.UTF_8))
+        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        return java.util.Base64.getEncoder().encodeToString(cipher.iv + encrypted)
+    }
+
+    private fun decryptSecret(name: String, value: String): String {
+        val combined = java.util.Base64.getDecoder().decode(value)
+        require(combined.size >= IV_BYTES + GCM_TAG_BYTES) { "加密密钥数据长度无效" }
+        val iv = combined.copyOfRange(0, IV_BYTES)
+        val encrypted = combined.copyOfRange(IV_BYTES, combined.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, keystoreKey(), GCMParameterSpec(128, iv))
+        cipher.updateAAD(("whalechat/prefs/" + name + "/v1").toByteArray(Charsets.UTF_8))
+        return String(cipher.doFinal(encrypted), Charsets.UTF_8)
+    }
+
+    private fun invalidateStoredKeyMaterial() {
+        // A lost wrapping key makes both encrypted identities and paired secrets unrecoverable.
+        // Remove every stale representation before creating a new identity.
+        clearPairingMaterial()
+        check(prefs.edit().remove("identity").remove("identity.enc").commit()) {
+            "无法清除失效的本机身份密钥"
+        }
+        // Robolectric tests inject a software key and must not access the platform
+        // AndroidKeyStore provider. Production always removes the invalidated alias.
+        if (injectedTestKey == null) {
+            synchronized(KEY_LOCK) {
+                val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+                if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+            }
+        }
+    }
+
+    /** Migrate legacy plaintext values once, then keep only authenticated ciphertext. */
+    private fun readSecret(name: String): String? {
+        val encrypted = prefs.getString("$name.enc", null)
+        if (encrypted != null) {
+            return runCatching { decryptSecret(name, encrypted) }.getOrElse {
+                // A missing/invalidated Keystore key or modified ciphertext must not silently
+                // create a new device identity while retaining the old pairing.
+                invalidateStoredKeyMaterial()
+                null
+            }
+        }
+
+        val legacy = prefs.getString(name, null) ?: return null
+        writeSecret(name, legacy)
+        return legacy
+    }
+
+    private fun writeSecret(name: String, value: String?) {
+        val editor = prefs.edit()
+        if (value == null) {
+            editor.remove("$name.enc").remove(name)
+        } else {
+            editor.putString("$name.enc", encryptSecret(name, value)).remove(name)
+        }
+        check(editor.commit()) { "无法安全保存本机密钥材料" }
+    }
+
+    private fun clearPairingMaterial() {
+        prefs.edit()
+            .remove("deviceId")
+            .remove("hostPublicKey")
+            .remove("tlsCertSha256Fingerprint")
+            .remove("masterKey")
+            .remove("masterKey.enc")
+            .remove("hostSyncCursor")
+            .commit()
+    }
+
+    /** Highest Host cursor fully confirmed by this device, independent of local-only rows. */
+    var hostSyncCursor: Long
+        get() = prefs.getLong("hostSyncCursor", 0L).coerceAtLeast(0L)
+        set(value) {
+            check(prefs.edit().putLong("hostSyncCursor", value.coerceAtLeast(0L)).commit()) {
+                "无法保存主机同步游标"
+            }
+        }
 
     var host: String
         get() = prefs.getString("host", "") ?: ""
@@ -22,11 +145,17 @@ class AppPrefs(context: Context) {
 
     var deviceId: String?
         get() = prefs.getString("deviceId", null)
-        set(value) = prefs.edit().putString("deviceId", value).apply()
+        // Identity is required to reconnect to the paired host; persist synchronously.
+        set(value) { prefs.edit().putString("deviceId", value).commit() }
 
     var hostPublicKey: String?
         get() = prefs.getString("hostPublicKey", null)
-        set(value) = prefs.edit().putString("hostPublicKey", value).apply()
+        set(value) { prefs.edit().putString("hostPublicKey", value).commit() }
+
+    /** SHA-256 of the exact host TLS certificate scanned from the pairing QR. */
+    var tlsCertSha256Fingerprint: String?
+        get() = prefs.getString("tlsCertSha256Fingerprint", null)
+        set(value) { prefs.edit().putString("tlsCertSha256Fingerprint", value?.lowercase(java.util.Locale.ROOT)).commit() }
 
     /** 任意键值：给公告已读这类小状态用。 */
     fun getString(key: String, fallback: String): String = prefs.getString(key, fallback) ?: fallback
@@ -37,8 +166,14 @@ class AppPrefs(context: Context) {
 
     /** 64 字节会话密钥（base64），配对后保存，重连时直接用。 */
     var masterKey: String?
-        get() = prefs.getString("masterKey", null)
-        set(value) = prefs.edit().putString("masterKey", value).apply()
+        get() {
+            val hadStoredKey = prefs.contains("masterKey.enc") || prefs.contains("masterKey")
+            val value = readSecret("masterKey")
+            if (value == null && hadStoredKey) clearPairingMaterial()
+            return value
+        }
+        // The session key must survive abrupt process death after pairing, but only as ciphertext.
+        set(value) = writeSecret("masterKey", value)
 
     /** 置顶的会话 id（逗号分隔）。 */
     var pinnedIds: Set<String>
@@ -61,7 +196,7 @@ class AppPrefs(context: Context) {
             if (stored.isNotEmpty()) return stored
             val seed = (deviceId + "whale").hashCode().toLong() and 0x7FFFFFFF
             val value = (seed % 9000000 + 1000000).toString()
-            prefs.edit().putString("whaleId", value).apply()
+            prefs.edit().putString("whaleId", value).commit()
             return value
         }
 
@@ -155,31 +290,45 @@ class AppPrefs(context: Context) {
         set(value) = prefs.edit().putString("calendarAlarmIds", value).apply()
 
     var paired: Boolean
-        get() = !deviceId.isNullOrEmpty() && !hostPublicKey.isNullOrEmpty() && host.isNotEmpty()
+        get() = !deviceId.isNullOrEmpty() && !hostPublicKey.isNullOrEmpty() && host.isNotEmpty() &&
+            tlsCertSha256Fingerprint?.matches(Regex("^[a-f0-9]{64}$")) == true
         set(value) {
             if (!value) {
-                prefs.edit()
-                    .remove("deviceId")
-                    .remove("hostPublicKey")
-                    .remove("masterKey")
-                    .apply()
+                clearPairingMaterial()
             }
         }
 
     val mediaPort: Int get() = port + 1
 
+    /**
+     * Validate and migrate persisted keys at client startup, before a new QR writes fresh
+     * host credentials. This closes the legacy plaintext identity migration window.
+     */
+    fun migrateLegacySecrets() {
+        val identity = readSecret("identity")
+        if (identity != null && Crypto.decodePrivateKeyOrNull(identity) == null) {
+            clearPairingMaterial()
+            writeSecret("identity", null)
+        }
+        val storedMaster = readSecret("masterKey")
+        if (storedMaster != null) {
+            val decoded = runCatching { Base64.decode(storedMaster) }.getOrNull()
+            if (decoded == null || decoded.size != 64) clearPairingMaterial()
+        }
+    }
+
     /** 本机长期私钥，第一次用就生成。 */
     fun privateKey(): ByteArray {
-        val stored = prefs.getString("identity", null)
-        if (stored != null) {
-            return try {
-                Base64.decode(stored)
-            } catch (error: Exception) {
-                Crypto.generatePrivateKey()
-            }
-        }
+        val hadStoredKey = prefs.contains("identity.enc") || prefs.contains("identity")
+        val stored = readSecret("identity")
+        val decoded = Crypto.decodePrivateKeyOrNull(stored)
+        if (decoded != null) return decoded
+
+        // If a persisted key became unreadable (for example after Keystore loss), the old
+        // paired identity cannot be recovered. Clear pairing before creating a new identity.
+        if (hadStoredKey) clearPairingMaterial()
         val created = Crypto.generatePrivateKey()
-        prefs.edit().putString("identity", Base64.encode(created)).apply()
+        writeSecret("identity", Base64.encode(created))
         return created
     }
 
@@ -191,15 +340,27 @@ class AppPrefs(context: Context) {
         masterKey = Base64.encode(master)
     }
 
-    fun master(): ByteArray? = masterKey?.let {
-        try {
-            Base64.decode(it)
-        } catch (error: Exception) {
-            null
+    fun master(): ByteArray? {
+        val encoded = masterKey ?: return null
+        val decoded = runCatching { Base64.decode(encoded) }.getOrNull()
+        if (decoded == null || decoded.size != 64) {
+            // A malformed/partial session key cannot decrypt welcome or any later frame.
+            // Clear it durably so startup can require a fresh, authenticated pairing.
+            masterKey = null
+            return null
         }
+        return decoded
     }
 
     fun clearPairing() {
         paired = false
+    }
+
+    companion object {
+        private const val ANDROID_KEY_STORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "com.whalechat.whalechat.preferences.v1"
+        private const val IV_BYTES = 12
+        private const val GCM_TAG_BYTES = 16
+        private val KEY_LOCK = Any()
     }
 }

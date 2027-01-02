@@ -780,6 +780,16 @@ describe("自动更新调度 / 依赖注入 / 缓存容错", () => {
     calendar.close();
     await vi.advanceTimersByTimeAsync(180_000);
     expect(calls).toHaveLength(4);
+
+    // A HostService instance may be stopped and started again. load() must
+    // recreate the timer and perform a fresh check after close().
+    await calendar.load();
+    expect(calls).toHaveLength(6);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toHaveLength(8);
+    calendar.close();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(calls).toHaveLength(8);
     vi.useRealTimers();
   });
 

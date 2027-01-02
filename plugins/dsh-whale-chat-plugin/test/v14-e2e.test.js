@@ -785,8 +785,8 @@ describe("e2e 节日 / 节气上下文（普通聊天）", () => {
 });
 
 describe("e2e 到点 / 早报：人格基准、关系语言、节日", () => {
-  const today = localDate(new Date());
   it("新会话用本对话人格；带关系/语言；支持 items+festivals 与纯节日；之后聊天复用同一会话", async () => {
+    const today = localDate(new Date());
     const h = await createHarness({
       persona: "全局人格不该出现。",
       conversations: [
@@ -869,6 +869,7 @@ describe("e2e 到点 / 早报：人格基准、关系语言、节日", () => {
   }, 30000);
 
   it("早报只有节日、AI 超时：回退 host 给的纯节日固定文案", async () => {
+    const today = localDate(new Date());
     const h = await createHarness({ config: { calendarTurnTimeoutMs: 250 } });
     await h.waitOnline();
     const fixed = "今天是冬至，愿你今天过得开心。";
@@ -888,6 +889,7 @@ describe("e2e 到点 / 早报：人格基准、关系语言、节日", () => {
   }, 20000);
 
   it("到点/早报也按本对话人格变化重建会话：取消旧 session，新会话带新人格与关系/语言", async () => {
+    const today = localDate(new Date());
     const h = await createHarness({
       persona: "全局人格不该出现。",
       conversations: [
