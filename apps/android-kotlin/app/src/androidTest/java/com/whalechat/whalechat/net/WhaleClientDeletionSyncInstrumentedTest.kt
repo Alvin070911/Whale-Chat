@@ -387,18 +387,27 @@ class WhaleClientDeletionSyncInstrumentedTest {
             val client = WhaleClient(context, prefs, store)
             clientToDispose = client
 
-            // Explicit unpair closes the previous connection state. A valid QR must
-            // still be able to open a fresh WebSocket and send pair.request.
-            client.unpair()
+            // Capture the QR payload before unpairing: the QR is an independent
+            // source of trust, while unpair must erase the locally persisted old pin.
+            val qrTlsFingerprint = prefs.tlsCertSha256Fingerprint
+                ?: error("TLS test fixture did not create a QR fingerprint")
+            assertTrue("TLS test fixture fingerprint must be valid",
+                HostCertificatePinning.isValidFingerprint(qrTlsFingerprint))
             val qrHostKey = Base64.encode(ByteArray(32) { (it + 1).toByte() })
             val payload = PairingPayload(
                 host = "127.0.0.1",
                 port = server.port,
                 token = "first-pair-token",
                 publicKeyBase64 = qrHostKey,
-                tlsCertSha256Fingerprint = prefs.tlsCertSha256Fingerprint ?: "",
+                tlsCertSha256Fingerprint = qrTlsFingerprint,
                 name = "Test Host",
             )
+
+            // Explicit unpair closes the previous connection state and clears its
+            // persisted pin. A fresh scan must still supply the independent QR pin.
+            client.unpair()
+            assertTrue("unpair must clear the persisted TLS pin",
+                prefs.tlsCertSha256Fingerprint == null)
             client.pair(payload)
             assertTrue("pair after unpair did not send pair.request; clientError=${client.error.value}; status=${client.status.value}; requests=${server.requestCount}; host=${prefs.host}; port=${prefs.port}; pinValid=${HostCertificatePinning.isValidFingerprint(prefs.tlsCertSha256Fingerprint)}", firstPairRequest.await(20, TimeUnit.SECONDS))
 
