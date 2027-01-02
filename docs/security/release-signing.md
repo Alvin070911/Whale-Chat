@@ -60,3 +60,5 @@ To switch to signed Windows releases, configure both `WINDOWS_SIGNING_CERT_*` se
 ## Validation boundary
 
 The PR CI workflow cannot prove access to production signing keys because those secrets should not be exposed to untrusted pull-request code. CI continues to test unsigned build/install behavior in isolated runners. Actual production signing and timestamp verification execute only in the trusted Release workflow after the required secrets have been configured.
+
+The Release workflow runs the complete test suite in an Ubuntu `verify` job. Its Windows job runs the protocol tests, the Windows Host TLS/WSS subset and the desktop tests before building, matching the Windows-compatible checks used by CI.
