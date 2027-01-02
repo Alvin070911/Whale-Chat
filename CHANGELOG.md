@@ -19,7 +19,8 @@
 
 > 安全与恢复修复版本，主版本升级。旧版 Android 与新版 Host 的握手不兼容；Windows Host 与 Android 必须同时升级，之后重新扫描二维码配对。不得复用已存在的 v1.4.0 tag。
 
-- 版本：桌面 / 主机 / 安装包 **2.0.0**；Android versionName **2.0.0**、versionCode **11**；协议线上版本号保持 v1，但握手字段和安全传输要求提高。
+- 版本：桌面 / 主机 / 安装包 **2.0.0**；Android versionName **2.0.0**、versionCode **12**；协议线上版本号保持 v1，但握手字段和安全传输要求提高。
+- Android 17 本地网络权限：声明并在启动时申请 `ACCESS_LOCAL_NETWORK`，补充拒绝提示；修复 targetSdk 37 在 Android 17 上局域网连接被系统拦截、但手机浏览器可访问主机端口的问题。
 - P1：统一新版本/tag/运行时版本；补充旧客户端升级和重配对指引；停止 PR CI 上传未签名 EXE 与 Debug APK。
 - P1：修复 Android 解除配对 / 主机身份不匹配后的重新配对状态；修复手机全量同步清库风险与 Host 备份回滚游标碰撞；修复 AI 会话删除的跨设备权限和永久删除账本。
 - P2：贴纸下载统一走 TLS 证书固定客户端；启动时迁移旧密钥；Keystore 失效时先清理旧 identity.enc 再允许新配对。

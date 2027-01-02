@@ -967,7 +967,14 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
                 return@launch
             }
             // 已经配对过就直接连，不用用户再点一次
-            if (prefs.paired) connect()
+            if (prefs.paired) {
+                if (LocalNetworkPermission.isGranted(context)) {
+                    connect()
+                } else {
+                    _status.value = ClientStatus.Idle
+                    _error.value = "需要允许「本地网络」权限才能连接电脑；请在系统设置中允许鲸聊访问本地网络"
+                }
+            }
         }
     }
 
@@ -983,6 +990,11 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun pair(payload: PairingPayload) {
         if (disposed.get()) return
+        if (!LocalNetworkPermission.isGranted(context)) {
+            _error.value = "需要允许「本地网络」权限才能配对电脑；请在系统设置中允许鲸聊访问本地网络"
+            _status.value = ClientStatus.Error
+            return
+        }
         // A prior unpair or host-key mismatch must not leave the next socket disabled.
         closing = false
         retry = 0
@@ -1039,6 +1051,11 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     fun connect() {
         if (disposed.get() || !secretMigrationReady || !prefs.paired) return
+        if (!LocalNetworkPermission.isGranted(context)) {
+            _status.value = ClientStatus.Error
+            _error.value = "需要允许「本地网络」权限才能连接电脑；请在系统设置中允许鲸聊访问本地网络"
+            return
+        }
         if (_status.value == ClientStatus.Pairing) return
         if (_status.value == ClientStatus.Connecting || _status.value == ClientStatus.Connected) return
         pendingPairToken = null
@@ -1066,6 +1083,11 @@ class WhaleClient(val context: Context, val prefs: AppPrefs, val store: MessageS
 
     private fun openSocket() {
         if (disposed.get()) return
+        if (!LocalNetworkPermission.isGranted(context)) {
+            _error.value = "需要允许「本地网络」权限才能连接电脑；请在系统设置中允许鲸聊访问本地网络"
+            _status.value = ClientStatus.Error
+            return
+        }
         val host = prefs.host
         if (host.isEmpty()) {
             _error.value = "还没填电脑地址"

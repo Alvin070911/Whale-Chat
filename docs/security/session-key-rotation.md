@@ -17,7 +17,7 @@
 
 ## 兼容性
 
-该握手需要主机和 Android 客户端同时升级。Android 客户端版本已提升至 versionCode 11 / versionName 2.0.0。旧客户端不会发送握手随机数，无法建立新安全通道，必须升级后再连接；不能为了兼容旧客户端而回退到复用 AES-GCM 密钥/nonce 的旧路径。
+该握手需要主机和 Android 客户端同时升级。Android 客户端版本已提升至 versionCode 12 / versionName 2.0.0。旧客户端不会发送握手随机数，无法建立新安全通道，必须升级后再连接；不能为了兼容旧客户端而回退到复用 AES-GCM 密钥/nonce 的旧路径。
 
 ## 回归验证
 

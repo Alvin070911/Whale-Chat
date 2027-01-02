@@ -6,8 +6,8 @@
 
 ## 平台与版本
 
-- 桌面 / 主机 / 安装包 **2.0.0**；Android **2.0.0**（versionCode **11**）。
-- Android 安装包名称：`whalechat-kotlin-2.0.0.apk`（versionName 2.0.0 / versionCode 11）。
+- 桌面 / 主机 / 安装包 **2.0.0**；Android **2.0.0**（versionCode **12**）。
+- Android 安装包名称：`whalechat-kotlin-2.0.0.apk`（versionName 2.0.0 / versionCode 12）。
 - DSH 插件协议仍使用现有 0.4.0 接口；主机与 Android 安全握手字段已更新。
 
 ## 重要安全与数据修复
@@ -30,6 +30,8 @@
 5. 确认聊天记录、媒体与连接状态正常后再继续日常使用。
 
 **重要：** 不要只升级其中一端。旧版 Android 与新版 Host 不兼容；新版 Android 与旧版 Host 也不兼容。重新配对是新握手的要求，不代表聊天历史应该被清空。
+
+**Android 17：** 系统会要求授予「本地网络」权限，必须允许；否则手机能打开电脑的 HTTPS 页面，但 App 的局域网连接会被系统拦截并显示超时。误点拒绝时可到「系统设置 → 应用 → 鲸聊 → 权限」中重新允许。
 
 ## 发布验证状态
 

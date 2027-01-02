@@ -70,7 +70,7 @@ test("release version guard rejects a stale Android runtime appVersion", (t) => 
 
 test("release version guard rejects reuse of the already released Android versionCode", (t) => {
   const root = makeFixture(t);
-  replaceOnce({ root, relative: "apps/android-kotlin/app/build.gradle.kts" }, "versionCode = 11", "versionCode = 9");
+  replaceOnce({ root, relative: "apps/android-kotlin/app/build.gradle.kts" }, "versionCode = 12", "versionCode = 9");
   const result = runGuard(root);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /versionCode must be at least 10/);

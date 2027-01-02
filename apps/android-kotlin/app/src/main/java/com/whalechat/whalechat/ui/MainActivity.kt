@@ -120,6 +120,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.ui.res.painterResource
 import com.whalechat.whalechat.R
 import com.whalechat.whalechat.net.Notifications
+import com.whalechat.whalechat.net.LocalNetworkPermission
 import com.whalechat.whalechat.net.WhaleClient
 import com.whalechat.whalechat.protocol.ChatMessage
 import com.whalechat.whalechat.protocol.ConversationInfo
@@ -240,6 +241,32 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun WhaleRoot(client: WhaleClient) {
+    val context = LocalContext.current
+    var localNetworkGranted by remember { mutableStateOf(LocalNetworkPermission.isGranted(context)) }
+    val localNetworkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        localNetworkGranted = granted
+        if (granted) {
+            client.connect()
+        } else {
+            Toast.makeText(
+                context,
+                "需要允许「本地网络」权限才能连接电脑；请在系统设置中允许鲸聊访问本地网络",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+    val requestLocalNetwork = {
+        if (!localNetworkGranted) localNetworkLauncher.launch(LocalNetworkPermission.PERMISSION)
+    }
+    LaunchedEffect(Unit) {
+        if (!localNetworkGranted) requestLocalNetwork()
+    }
+    LaunchedEffect(localNetworkGranted) {
+        if (localNetworkGranted) client.connect()
+    }
+
     var paired by remember { mutableStateOf(client.paired) }
     val status by client.status.collectAsState()
     val pending by Whale.pendingPair.collectAsState()
@@ -248,7 +275,8 @@ fun WhaleRoot(client: WhaleClient) {
         if (status == ClientStatus.Connected) paired = true
     }
 
-    LaunchedEffect(pending) {
+    LaunchedEffect(pending, localNetworkGranted) {
+        if (!localNetworkGranted) return@LaunchedEffect
         val uri = pending ?: return@LaunchedEffect
         Whale.pendingPair.value = null
         runCatching { client.pair(PairingPayload.parse(uri)) }
@@ -259,6 +287,8 @@ fun WhaleRoot(client: WhaleClient) {
             ConnectScreen(
                 client = client,
                 onConnected = { paired = true },
+                localNetworkGranted = localNetworkGranted,
+                requestLocalNetwork = requestLocalNetwork,
             )
         } else {
             HomeScreen(client = client, onUnpaired = { paired = false })
@@ -269,7 +299,12 @@ fun WhaleRoot(client: WhaleClient) {
 // ---------------- 连接 / 配对 ----------------
 
 @Composable
-private fun ConnectScreen(client: WhaleClient, onConnected: () -> Unit) {
+private fun ConnectScreen(
+    client: WhaleClient,
+    onConnected: () -> Unit,
+    localNetworkGranted: Boolean,
+    requestLocalNetwork: () -> Unit,
+) {
     val status by client.status.collectAsState()
     val error by client.error.collectAsState()
     var manual by remember { mutableStateOf("") }
@@ -278,6 +313,16 @@ private fun ConnectScreen(client: WhaleClient, onConnected: () -> Unit) {
 
     var scanOpen by remember { mutableStateOf(false) }
     fun acceptCode(contents: String) {
+        if (!localNetworkGranted) {
+            try {
+                PairingPayload.parse(contents)
+                Whale.pendingPair.value = contents
+                requestLocalNetwork()
+            } catch (exception: Exception) {
+                Toast.makeText(context, exception.message ?: "二维码不对", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         try {
             client.pair(PairingPayload.parse(contents))
         } catch (exception: Exception) {
@@ -318,6 +363,17 @@ private fun ConnectScreen(client: WhaleClient, onConnected: () -> Unit) {
 
         Spacer(Modifier.height(34.dp))
 
+        if (!localNetworkGranted) {
+            Text(
+                "Android 17 需要允许「本地网络」权限才能连接电脑",
+                fontSize = 12.sp,
+                color = WhaleColors.current.danger,
+            )
+            Spacer(Modifier.height(8.dp))
+            BigButton(text = "允许访问本地网络") { requestLocalNetwork() }
+            Spacer(Modifier.height(12.dp))
+        }
+
         BigButton(text = "扫码配对", primary = true) {
             scanOpen = true
         }
@@ -354,7 +410,7 @@ private fun ConnectScreen(client: WhaleClient, onConnected: () -> Unit) {
                     Toast.makeText(context, exception.message ?: "配对码不对", Toast.LENGTH_LONG).show()
                 }
             } else if (client.prefs.paired) {
-                client.connect()
+                if (!localNetworkGranted) requestLocalNetwork() else client.connect()
             } else {
                 Toast.makeText(context, "先扫码，或者粘贴完整配对码", Toast.LENGTH_LONG).show()
             }
